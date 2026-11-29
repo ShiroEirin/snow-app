@@ -16,6 +16,10 @@ import {
 
 export type ParsedImageGenArgs = {
   prompt: string;
+  /** 请求显式给出的负向提示词（ComfyUI 等按工作流出图的 provider 才会用）。 */
+  negativePrompt?: string;
+  /** 工作流专属参数（`cfg` / `steps` / 点号键等）：仅用于判断请求是否覆盖了模板值。 */
+  params?: Record<string, unknown>;
   /** 执行模式：auto / sync / async */
   mode?: string;
   /** 逐请求不同提示词（一次调用生成多张不同设计稿）；提供时覆盖 n */
@@ -190,6 +194,17 @@ export const parseImageGenArgs = (args: string): ParsedImageGenArgs | null => {
     }
 
     const result: ParsedImageGenArgs = { prompt: parsed.prompt };
+    if (
+      typeof parsed.negativePrompt === "string" &&
+      parsed.negativePrompt.trim() !== ""
+    ) {
+      result.negativePrompt = parsed.negativePrompt;
+    }
+    if (isRecord(parsed.params) && Object.keys(parsed.params).length > 0) {
+      // 工作流专属参数原样保留：前端只用于「请求是否覆盖模板」的判断与复制，
+      // 不做任何语义推导（采样器 / 调度器仍由 agentControls 单独开放）。
+      result.params = parsed.params;
+    }
     if (typeof parsed.mode === "string") {
       result.mode = parsed.mode;
     }
@@ -528,6 +543,186 @@ export const parseImageGenResult = (
 
 export const truncateLabel = (value: string, max: number): string =>
   value.length > max ? `${value.slice(0, max)}...` : value;
+
+// ---------------------------------------------------------------------------
+// 提示词区（正向 / 负向）
+// ---------------------------------------------------------------------------
+
+/** 提示词来源：请求显式给出，或沿用了工作流模板值。 */
+export type PromptSource = "request" | "template";
+
+export type ResolvedPromptLine = { text: string; source: PromptSource };
+
+/**
+ * 负向提示词判定：生效值优先（引擎从提交图读回），其次请求参数。
+ *
+ * - 生效值与请求值一致 → 请求给的；
+ * - 生效值存在但与请求值不同 → 模板值（请求没覆盖，或覆盖后被工作流改写）；
+ * - 没有生效值（非工作流 provider）→ 退化为请求值。
+ *
+ * 没有负向词时返回 null，调用方不渲染该行（不伪造「空」占位）。
+ */
+export const resolveNegativePrompt = (
+  effective: EffectiveImageParams | undefined,
+  args: ParsedImageGenArgs | null,
+): ResolvedPromptLine | null => {
+  const fromEffective =
+    typeof effective?.negative === "string" ? effective.negative.trim() : "";
+  const fromRequest =
+    typeof args?.negativePrompt === "string" ? args.negativePrompt.trim() : "";
+  if (fromEffective) {
+    return {
+      text: fromEffective,
+      source:
+        fromRequest && fromRequest === fromEffective ? "request" : "template",
+    };
+  }
+  if (fromRequest) {
+    return { text: fromRequest, source: "request" };
+  }
+  return null;
+};
+
+/** 正向提示词来源：工作流模式且请求未给 prompt 覆盖时为模板值。 */
+export const resolvePromptSource = (
+  effective: EffectiveImageParams | undefined,
+  args: ParsedImageGenArgs | null,
+): PromptSource | null => {
+  const fromEffective =
+    typeof effective?.prompt === "string" ? effective.prompt.trim() : "";
+  if (!fromEffective) {
+    return null;
+  }
+  const fromRequest = args?.prompt?.trim() ?? "";
+  return fromRequest && fromRequest === fromEffective ? "request" : "template";
+};
+
+// ---------------------------------------------------------------------------
+// 工作流展示名
+// ---------------------------------------------------------------------------
+
+/**
+ * 工作流展示名：去掉目录与 `.json` / `.api.json` 后缀，只留可读的模型名。
+ *
+ * 消息流里摊一整条绝对路径（`C:\Users\...\comfyui-workflows\anima-t2i.api.json`）
+ * 既占宽又无信息量；完整路径改由 title 承载，需要时悬停可见。
+ */
+export const workflowFileLabel = (workflow: string): string => {
+  const normalized = workflow.replace(/\\/g, "/");
+  const base = normalized.slice(normalized.lastIndexOf("/") + 1) || workflow;
+  return base.replace(/\.(api\.)?json$/i, "") || base;
+};
+
+// ---------------------------------------------------------------------------
+// 并行图集：逐格差异参数
+// ---------------------------------------------------------------------------
+
+/** 图集图注可对比的参数（顺序即展示顺序，保持稳定）。 */
+export type GallerySlotParamName = "seed" | "cfg" | "steps" | "size";
+
+export type GallerySlotInput = {
+  seed?: number | string;
+  cfg?: number;
+  steps?: number;
+  size?: string;
+};
+
+export type GallerySlotParam = { name: GallerySlotParamName; value: string };
+
+/** 验证过的变体种子上限：与 `Math.floor(Math.random() * 2_147_483_647)` 同域。 */
+export const VARIANT_SEED_MAX = 2_147_483_647;
+
+/** 变体种子：注入随机数源便于断言（默认 Math.random）。 */
+export const randomVariantSeed = (random: () => number = Math.random): number =>
+  Math.floor(random() * VARIANT_SEED_MAX);
+
+/**
+ * 变体参数：在原参数上覆盖 seed。
+ *
+ * 只替换 seed 一个字段 —— 尺寸 / 参考图 / 提示词全部沿用原请求，
+ * 这样「生成变体」得到的才是同一次意图的另一个采样，而不是新请求。
+ */
+export const withVariantSeed = (argsJson: string, seed: number): string => {
+  const args: unknown = JSON.parse(argsJson);
+  if (!isRecord(args)) {
+    throw new Error("imagegen arguments must be a JSON object");
+  }
+  return JSON.stringify({ ...args, seed });
+};
+
+/** 从一次调用的请求参数与生效参数里抽出图注要对比的字段（生效值优先）。 */
+export const gallerySlotParams = (
+  args: ParsedImageGenArgs | null,
+  effective?: EffectiveImageParams,
+): GallerySlotInput => {
+  const paramNumber = (key: string): number | undefined => {
+    const value = args?.params?.[key];
+    return typeof value === "number" ? value : undefined;
+  };
+  return {
+    seed: effective?.seed ?? args?.seed,
+    cfg: effective?.cfg ?? paramNumber("cfg"),
+    steps: effective?.steps ?? paramNumber("steps"),
+    size:
+      effective?.width !== undefined && effective?.height !== undefined
+        ? `${effective.width}×${effective.height}`
+        : args?.size,
+  };
+};
+
+/**
+ * 图集逐格差异参数：只有多格之间取值不同的项才返回。
+ *
+ * 单格图注只有一行空间，重复展示「两个格子都一样」的参数毫无意义；
+ * 一致的项交给工具栏的统计行，图注只承担「这一张和别张不一样在哪」。
+ */
+export const galleryVaryingParams = (
+  slots: GallerySlotInput[],
+): GallerySlotParam[][] => {
+  const names: GallerySlotParamName[] = ["seed", "cfg", "steps", "size"];
+  const keyOf = (slot: GallerySlotInput, name: GallerySlotParamName): string =>
+    slot[name] === undefined ? "\u0000" : String(slot[name]);
+  const differing = names.filter((name) => {
+    const values = new Set(slots.map((slot) => keyOf(slot, name)));
+    return values.size > 1;
+  });
+  return slots.map((slot) =>
+    differing
+      .filter((name) => slot[name] !== undefined)
+      .map((name) => ({ name, value: String(slot[name]) })),
+  );
+};
+
+/**
+ * 图集共同参数：所有格子取值一致且已定义的项。
+ *
+ * 与 `galleryVaryingParams` 互补 —— 一致的项提到工具栏统一展示一次，
+ * 差异项落到各自图注，避免同一组参数在页面上出现两遍。
+ */
+export const galleryCommonParams = (
+  slots: GallerySlotInput[],
+): GallerySlotParam[] => {
+  if (slots.length === 0) {
+    return [];
+  }
+  const names: GallerySlotParamName[] = ["seed", "cfg", "steps", "size"];
+  const result: GallerySlotParam[] = [];
+  for (const name of names) {
+    const first = slots[0][name];
+    if (first === undefined) {
+      continue;
+    }
+    const value = String(first);
+    if (
+      slots.every(
+        (slot) => slot[name] !== undefined && String(slot[name]) === value,
+      )
+    ) {
+      result.push({ name, value });
+    }
+  }
+  return result;
+};
 
 // ---------------------------------------------------------------------------
 // 失败原因分类与国际化

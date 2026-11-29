@@ -1429,7 +1429,6 @@ body.is-panel-resizing * {
   opacity: 0.75;
 }
 
-
 /* 浮层宽度贴合面板，避免固定的 260px 超出窄面板；展开/收起沿用下拉动画 */
 .top-bar-todo-menu.is-inline .top-bar-todo-dropdown {
   left: 0;
@@ -22439,6 +22438,7 @@ img.tool-call-plugin-origin-icon {
 
 /* 卡片容器：启用容器查询，超窄图用 100cqw 按真实比例计算限高高度 */
 .tool-call-imagegen-figure {
+  position: relative;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -22536,13 +22536,31 @@ img.tool-call-plugin-origin-icon {
   user-select: none;
 }
 
-/* 图片：填满整个比例卡片，contain 保证完整显示不变形 */
+/* 图片：填满整个比例卡片，contain 保证完整显示不变形。
+   max-width/max-height/margin 必须显式重置：`.ai-message img` 有一条通用
+   max-height: 420px（Markdown 内联图限高），会把相框里的大图钉死在 420px，
+   格子越高四周留白越大。 */
 .tool-call-imagegen-thumb img {
   display: block;
   width: 100%;
   height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
   border-radius: var(--radius-lg);
   object-fit: contain;
+}
+
+/* 缩略图焦点：默认 outline 用的是系统强调色（Windows 上常为橙色大外框），
+   点击灯箱关闭、焦点回到缩略图时非常突兀。这里压掉默认描边，
+   键盘导航时给一圈内描边的主题色提示（不改变布局、不外扩）。 */
+.tool-call-imagegen-thumb:focus {
+  outline: none;
+}
+
+.tool-call-imagegen-thumb:focus-visible {
+  outline: 2px solid var(--focus-ring-color, var(--accent-blue));
+  outline-offset: -2px;
 }
 
 /* 并行生成序号角标：覆盖在图片左上角，轻量区分第几张 */
@@ -22897,6 +22915,182 @@ img.tool-call-plugin-origin-icon {
 
 .tool-call-imagegen-prompts-item code {
   word-break: break-word;
+}
+
+/* ------------------------------------------------------------------
+   提示词区（正向 / 负向分行）
+   ------------------------------------------------------------------ */
+
+/* 行内头信息（图标 / 标签 / 来源徽标 / 复制）走一行，正文独占下一行：
+   提示词通常很长，和标签挤在同一行会被压成一条细缝。 */
+.tool-call-imagegen-prompt-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+}
+
+.tool-call-imagegen-prompt-source {
+  flex-shrink: 0;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--bg-tertiary);
+  color: var(--text-tertiary);
+  font-size: 9.5px;
+  line-height: 15px;
+}
+
+.tool-call-imagegen-prompt-copy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 20px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-tertiary);
+  cursor: pointer;
+}
+
+.tool-call-imagegen-prompt-copy:hover {
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+}
+
+/* 正文：3 行折叠（-webkit-line-clamp），溢出判定由组件按 scrollHeight 实测 */
+.tool-call-imagegen-prompt-text {
+  flex: 1 1 100%;
+  min-width: 0;
+  padding: 3px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+
+.tool-call-imagegen-prompt-text.is-expanded {
+  display: block;
+  -webkit-line-clamp: unset;
+  overflow: visible;
+}
+
+.tool-call-imagegen-prompt-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: 17px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-tertiary);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.tool-call-imagegen-prompt-toggle:hover {
+  color: var(--accent-blue-text);
+}
+
+.tool-call-imagegen-prompt-toggle svg {
+  transition: transform 0.15s ease;
+}
+
+.tool-call-imagegen-prompt-toggle svg.is-flipped {
+  transform: rotate(180deg);
+}
+
+/* 可点击的参数标签（种子复制）：沿用标签外观，只补交互反馈 */
+.tool-call-imagegen-param-tag-button {
+  border: none;
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.tool-call-imagegen-param-tag-button:hover {
+  color: var(--accent-blue-text);
+  background: var(--accent-blue-bg);
+}
+
+/* 请求 → 提交差异：紧凑一行一项，不占用常驻高度 */
+.tool-call-imagegen-diff-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tool-call-imagegen-diff-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  color: var(--text-tertiary);
+}
+
+.tool-call-imagegen-diff-item code {
+  padding: 0 4px;
+  border-radius: 3px;
+  background: var(--bg-tertiary);
+  font-family: var(--font-mono);
+}
+
+.tool-call-imagegen-diff-arrow {
+  color: var(--text-muted, var(--text-tertiary));
+}
+
+/* 逐格悬浮操作（复制 / 保存）：只在 hover 或键盘聚焦时出现 */
+.tool-call-imagegen-slot-actions {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: flex;
+  gap: 4px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s ease;
+}
+
+.tool-call-imagegen-figure:hover .tool-call-imagegen-slot-actions,
+.tool-call-imagegen-figure:focus-within .tool-call-imagegen-slot-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.tool-call-imagegen-slot-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.55);
+  color: #fff;
+  cursor: pointer;
+  backdrop-filter: blur(2px);
+}
+
+.tool-call-imagegen-slot-action:hover {
+  background: rgba(0, 0, 0, 0.72);
+}
+
+.tool-call-imagegen-slot-action:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
 .tool-call-imagegen-remote {
