@@ -1904,7 +1904,8 @@ export const zhCN = {
   "toolCall.toolSearch.failures": "{{count}} 个插件检索失败",
   "toolCall.toolSearch.status.found": "已找到匹配工具",
   "toolCall.toolSearch.status.partial_failure": "部分插件检索失败",
-  "toolCall.toolSearch.status.no_active_plugins": "没有已启用的插件",
+  "toolCall.toolSearch.status.no_active_plugins": "没有可搜索的工具源",
+  "toolCall.toolSearch.status.no_active_servers": "没有可搜索的工具源",
   "toolCall.toolSearch.status.discovery_failed": "插件工具检索失败",
   "toolCall.toolSearch.status.no_available_tools": "没有可搜索的插件工具",
   "toolCall.toolSearch.status.no_match": "没有找到匹配工具",
@@ -2732,6 +2733,21 @@ export const zhCN = {
     "可选择常见 token 规格，也可直接填写自定义值；填写具体数字后不再跟随模型。",
   "settings.apiMaxTokens": "最大输出 tokens",
   "settings.apiMaxTokensHint": "留空则请求时不传该参数。",
+  "settings.formModelOverrides": "模型参数覆盖",
+  "settings.apiModelOverridesHint":
+    "按模型 id 单独覆盖上下文窗口与输出上限；留空的字段沿用档案值。",
+  "settings.apiModelOverridesEmpty":
+    "暂无覆盖。所有模型都使用档案的上下文与输出上限。",
+  "settings.apiModelOverridesModel": "模型 id",
+  "settings.apiModelOverridesModelPlaceholder": "选择模型",
+  "settings.apiModelOverridesContext": "上下文窗口",
+  "settings.apiModelOverridesMaxTokens": "最大输出",
+  "settings.apiModelOverridesInherit": "沿用档案",
+  "settings.apiModelOverridesAdd": "添加模型",
+  "settings.apiModelOverridesRemove": "删除覆盖",
+  "settings.apiModelOverridesFetch": "从模型库填充",
+  "settings.apiModelOverridesFetched": "已从模型库填充。",
+  "settings.apiModelOverridesFetchFailed": "未查询到该模型的参数。",
   "settings.apiToolResultTokenLimit": "工具返回结果限制",
   "settings.apiToolResultTokenLimitHint":
     "限制每个文本工具结果最多占模型上下文的此百分比。图片返回和图片读取不受限制。",
@@ -3331,7 +3347,7 @@ export const zhCN = {
   "settings.mcpBuiltinRefresh": "刷新内置 MCP",
   "settings.mcpBuiltinProjectOptIn": "还需在项目内单独启用",
   "settings.mcpImagegenNotConfigured": "未配置生图渠道",
-  "settings.mcpToolSearchNoPlugins": "当前范围未启用工具插件",
+  "settings.mcpToolSearchNoPlugins": "当前范围未启用工具插件或延迟加载服务器",
   "settings.mcpGlobalListTitle": "全局 MCP 服务",
   "settings.mcpProjectListTitle": "项目 MCP 服务",
   "settings.mcpGlobalTabInfo": "管理所有项目共享的外部 MCP 服务。",
@@ -3459,6 +3475,10 @@ export const zhCN = {
   "settings.mcpOAuthEnabled": "需要 OAuth 授权",
   "settings.mcpOAuthEnabledHint":
     "开启后会为该服务器保存 OAuth 登录态；保存配置后在列表点「OAuth 授权」完成浏览器登录。",
+  "settings.mcpDeferLoading": "延迟加载工具（工具搜索）",
+  "settings.mcpDeferLoadingHint":
+    "开启后该服务器的工具定义不进入请求上下文，由 Agent 通过 toolSearch-discover 按需搜索加载；逐工具禁用仍然生效。",
+  "settings.mcpDeferLoadingShort": "延迟",
   "settings.mcpErrorMissingCommand": "此 MCP 服务器未配置启动命令。",
   "settings.mcpErrorMissingUrl": "此 MCP 服务器未配置 URL。",
   "settings.mcpErrorNotConfigured":
@@ -5151,6 +5171,9 @@ export const zhCN = {
   "projectMcp.modeBadgeCodebase": "索引未启用",
   "projectMcp.modeBadgeCodebaseNoIndex": "无索引数据",
   "projectMcp.toolGlobalDisabled": "全局已禁用",
+  "projectMcp.deferLoading": "延迟",
+  "projectMcp.deferLoadingHint":
+    "延迟加载：工具定义不进入每轮请求，由 Agent 通过工具搜索按需注入。",
   "mcpBuiltinServer.desc.filesystem": "读取、创建与编辑本地文件",
   "mcpBuiltinServer.desc.bash": "执行一次性 shell 命令",
   "mcpBuiltinServer.desc.todo": "管理当前会话的待办事项",
@@ -5999,6 +6022,7 @@ export const zhCN = {
   "rightPanel.svgCodeMode": "以代码查看",
   "rightPanel.fileViewerEmpty": "没有可显示的内容",
   "rightPanel.fileViewerReadOnlyPreview": "只读预览",
+  "rightPanel.officeAddSelectionToInput": "添加到输入框",
   "rightPanel.fileViewerDocumentPreviewHint":
     "显示提取后的文档文本，可搜索和复制；不保留原始排版，也不能覆盖保存原文档。",
   "rightPanel.fileViewerTextPreviewHint":
@@ -6011,6 +6035,8 @@ export const zhCN = {
   "rightPanel.filePreview.reason.read_failed": "文件读取失败",
   "rightPanel.filePreview.mismatch.database": "不是 SQLite 数据库",
   "rightPanel.filePreview.mismatch.docx": "不是有效的 DOCX 文件",
+  "rightPanel.filePreview.mismatch.xlsx": "不是有效的 XLSX 文件",
+  "rightPanel.filePreview.mismatch.pptx": "不是有效的 PPTX 文件",
   "rightPanel.filePreview.fieldName": "名称",
   "rightPanel.filePreview.fieldSize": "大小",
   "rightPanel.filePreview.fieldType": "类型",
@@ -6041,10 +6067,8 @@ export const zhCN = {
   "rightPanel.filePreview.databaseRowLimit": "只读 · 最多 {{count}} 行",
   "rightPanel.filePreview.walPending":
     "存在未合并的 -wal 文件，其中的写入不可见",
-  "rightPanel.filePreview.slideIndex": "第 {{index}} 页",
-  "rightPanel.filePreview.slideHidden": "已隐藏",
-  "rightPanel.filePreview.slideNoText": "无文本",
-  "rightPanel.filePreview.truncatedSlides": "仅显示前 {{count}} 页",
+  "rightPanel.officeDiscardConfirm":
+    "存在未保存的修改，切换到抽取文本将放弃这些修改，是否继续？",
   "rightPanel.fileViewerEdit": "编辑文件",
   "rightPanel.fileViewerExitEdit": "退出编辑模式（Esc）",
   "rightPanel.fileViewerSave": "保存",

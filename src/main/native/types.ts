@@ -965,14 +965,12 @@ export type PreviewGrid = {
   merges: PreviewMerge[];
 };
 
-export type PreviewSlide = {
-  index: number;
-  title: string;
-  blocks: string[];
-  hidden: boolean;
-};
-
-export type FilePreviewKind = "spreadsheet" | "database" | "slides" | "docx";
+export type FilePreviewKind =
+  | "spreadsheet"
+  | "database"
+  | "xlsx"
+  | "docx"
+  | "pptx";
 
 export type FilePreviewReason =
   | "not_found"
@@ -997,10 +995,9 @@ export type FilePreviewResult = {
   truncatedTables: boolean;
   grid?: PreviewGrid | null;
   gridError: string;
-  slides: PreviewSlide[];
-  truncatedSlides: boolean;
   walPending: boolean;
   data?: Uint8Array | null;
+  digest: string;
 };
 
 export type ResolvedFileLink = {
@@ -1040,6 +1037,8 @@ export type McpServerConfigInput = {
   headersJson: string;
   /** HTTP 传输是否走 OAuth 浏览器授权（非 HTTP 传输忽略该标记）。 */
   oauth: boolean;
+  /** 工具延迟加载：工具 schema 不进请求上下文，改为经 toolSearch 按需搜索注入。 */
+  deferLoading: boolean;
   enabled: boolean;
   timeoutMs?: number;
   sortOrder: number;
@@ -2196,6 +2195,8 @@ export type McpProjectServerStatus = {
   globalEnabled: boolean;
   enabled: boolean;
   tools: McpProjectToolStatus[];
+  /** 延迟加载：工具 schema 不进请求上下文，由 toolSearch 按需注入。 */
+  deferred: boolean;
   /** 工具尚未从缓存获得（需要后台发现）；仅快速列表会返回 true。 */
   toolsPending: boolean;
   error?: string;
@@ -2377,6 +2378,11 @@ export type GitStatusResult = {
   untrackedCount: number;
   /** True when the change list was truncated by the configured status limit. */
   statusLimitHit: boolean;
+};
+
+export type GitHeadInfo = {
+  isRepo: boolean;
+  currentBranch: string;
 };
 
 export type GitBranch = {
@@ -3121,12 +3127,14 @@ export type NativeBridge = ImageGenerationNativeApi & {
     replaceExisting: boolean,
   ) => Promise<BatchWorkspaceCopyResult>;
   readFileContent: (filePath: string) => Promise<FileContentResult>;
-  /** 结构化只读预览；section 为工作表名或数据表名，缺省取第一个。 */
+  /** 结构化预览；section 为工作表名或数据表名，缺省取第一个。 */
   readFilePreview: (
     filePath: string,
     section: string | null,
   ) => Promise<FilePreviewResult>;
   writeFileContent: (filePath: string, content: string) => Promise<void>;
+  /** 原子写回 Office 编辑器保存的文档（xlsx / docx / pptx），返回新内容摘要。 */
+  writeOfficeDocument: (filePath: string, data: Buffer) => Promise<string>;
   /** 解析聊天正文中的文件路径引用（绝对 / 相对项目根 / 项目内后缀查找），找不到返回 null。 */
   resolveFileLink: (
     rootDir: string | null,
@@ -3587,6 +3595,12 @@ export type NativeBridge = ImageGenerationNativeApi & {
     serverId: string,
     enabled: boolean,
   ) => Promise<void>;
+  /** 一键设置延迟加载：工具 schema 不进上下文，由 toolSearch 按需注入。 */
+  setMcpProjectServerDeferredLoading: (
+    projectId: string,
+    serverId: string,
+    deferred: boolean,
+  ) => Promise<void>;
   setMcpProjectToolEnabled: (
     projectId: string,
     toolName: string,
@@ -3691,6 +3705,7 @@ export type NativeBridge = ImageGenerationNativeApi & {
     repoPath: string,
     statusLimit: number,
   ) => Promise<GitStatusResult>;
+  getGitHead: (repoPath: string) => Promise<GitHeadInfo>;
   getGitBranches: (repoPath: string) => Promise<GitBranch[]>;
   getGitWorktrees?: (repoPath: string) => Promise<GitWorktree[]>;
   gitStageFiles: (

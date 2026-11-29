@@ -38,6 +38,7 @@ const STORAGE_INDEPENDENT_METHODS = new Set<string>([
   "pluginWsClose",
   // Git（本地仓库子进程操作）
   "getGitStatus",
+  "getGitHead",
   "getGitBranches",
   "getGitIdentity",
   "gitStageFiles",
@@ -69,6 +70,7 @@ const STORAGE_INDEPENDENT_METHODS = new Set<string>([
   "readFileContent",
   "readFilePreview",
   "writeFileContent",
+  "writeOfficeDocument",
   "searchFiles",
   "searchFileContents",
   "sha256File",
@@ -132,6 +134,7 @@ const wrapWithStorageGate = <T extends object>(binding: T): T => {
 const SYNC_UNAVAILABLE_METHODS = new Set<string>([
   "getRemoteControlServerState",
   "getGitStatus",
+  "getGitHead",
   "getGitBranches",
   "getGitIdentity",
   "getGitWorktrees",

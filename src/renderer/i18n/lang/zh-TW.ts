@@ -1905,7 +1905,8 @@ export const zhTW = {
   "toolCall.toolSearch.failures": "{{count}} 個外掛檢索失敗",
   "toolCall.toolSearch.status.found": "已找到符合條件的工具",
   "toolCall.toolSearch.status.partial_failure": "部分外掛檢索失敗",
-  "toolCall.toolSearch.status.no_active_plugins": "沒有已啟用的外掛",
+  "toolCall.toolSearch.status.no_active_plugins": "沒有可搜尋的工具來源",
+  "toolCall.toolSearch.status.no_active_servers": "沒有可搜尋的工具來源",
   "toolCall.toolSearch.status.discovery_failed": "外掛工具檢索失敗",
   "toolCall.toolSearch.status.no_available_tools": "沒有可搜尋的外掛工具",
   "toolCall.toolSearch.status.no_match": "找不到符合條件的工具",
@@ -2733,6 +2734,21 @@ export const zhTW = {
     "可選擇常見 token 規格，也可直接填寫自訂值；填寫具體數字後不再跟隨模型。",
   "settings.apiMaxTokens": "最大輸出 tokens",
   "settings.apiMaxTokensHint": "留空則請求時不傳該參數。",
+  "settings.formModelOverrides": "模型參數覆蓋",
+  "settings.apiModelOverridesHint":
+    "按模型 id 單獨覆蓋上下文視窗與輸出上限；留空的欄位沿用設定的值。",
+  "settings.apiModelOverridesEmpty":
+    "尚無覆蓋。所有模型都使用設定的上下文與輸出上限。",
+  "settings.apiModelOverridesModel": "模型 id",
+  "settings.apiModelOverridesModelPlaceholder": "選擇模型",
+  "settings.apiModelOverridesContext": "上下文視窗",
+  "settings.apiModelOverridesMaxTokens": "最大輸出",
+  "settings.apiModelOverridesInherit": "沿用設定",
+  "settings.apiModelOverridesAdd": "新增模型",
+  "settings.apiModelOverridesRemove": "刪除覆蓋",
+  "settings.apiModelOverridesFetch": "從模型庫填入",
+  "settings.apiModelOverridesFetched": "已從模型庫填入。",
+  "settings.apiModelOverridesFetchFailed": "未查詢到該模型的參數。",
   "settings.apiToolResultTokenLimit": "工具回傳結果限制",
   "settings.apiToolResultTokenLimitHint":
     "限制每個文字工具結果最多佔模型上下文的此百分比。圖片回傳和圖片讀取不受限制。",
@@ -3333,7 +3349,7 @@ export const zhTW = {
   "settings.mcpBuiltinRefresh": "重新整理內建 MCP",
   "settings.mcpBuiltinProjectOptIn": "仍需在專案內個別啟用",
   "settings.mcpImagegenNotConfigured": "尚未設定生圖管道",
-  "settings.mcpToolSearchNoPlugins": "目前範圍未啟用工具外掛",
+  "settings.mcpToolSearchNoPlugins": "目前範圍未啟用工具外掛或延遲載入伺服器",
   "settings.mcpGlobalListTitle": "全域 MCP 服務",
   "settings.mcpProjectListTitle": "專案 MCP 服務",
   "settings.mcpGlobalTabInfo": "管理所有專案共用的外部 MCP 服務。",
@@ -3460,6 +3476,10 @@ export const zhTW = {
   "settings.mcpOAuthEnabled": "需要 OAuth 授權",
   "settings.mcpOAuthEnabledHint":
     "開啟後會為此伺服器儲存 OAuth 登入狀態；儲存設定後在清單點「OAuth 授權」完成瀏覽器登入。",
+  "settings.mcpDeferLoading": "延遲載入工具（工具搜尋）",
+  "settings.mcpDeferLoadingHint":
+    "開啟後此伺服器的工具定義不進入請求上下文，由 Agent 透過 toolSearch-discover 按需搜尋載入；逐工具停用仍然生效。",
+  "settings.mcpDeferLoadingShort": "延遲",
   "settings.mcpErrorMissingCommand": "此 MCP 伺服器未設定啟動命令。",
   "settings.mcpErrorMissingUrl": "此 MCP 伺服器未設定 URL。",
   "settings.mcpErrorNotConfigured":
@@ -5093,6 +5113,9 @@ export const zhTW = {
   "projectMcp.modeBadgeCodebase": "索引未啟用",
   "projectMcp.modeBadgeCodebaseNoIndex": "無索引資料",
   "projectMcp.toolGlobalDisabled": "全域已停用",
+  "projectMcp.deferLoading": "延遲",
+  "projectMcp.deferLoadingHint":
+    "延遲載入：工具定義不進入每輪請求，由 Agent 透過工具搜尋按需注入。",
   "mcpBuiltinServer.desc.filesystem": "讀取、建立與編輯本機檔案",
   "mcpBuiltinServer.desc.bash": "執行一次性 shell 指令",
   "mcpBuiltinServer.desc.todo": "管理工作階段的待辦事項",
@@ -6135,6 +6158,7 @@ export const zhTW = {
   "rightPanel.svgCodeMode": "以程式碼檢視",
   "rightPanel.fileViewerEmpty": "沒有可顯示的內容",
   "rightPanel.fileViewerReadOnlyPreview": "唯讀預覽",
+  "rightPanel.officeAddSelectionToInput": "加入輸入框",
   "rightPanel.fileViewerDocumentPreviewHint":
     "顯示擷取後的文件文字，可搜尋和複製；不保留原始排版，也不能覆寫儲存原文件。",
   "rightPanel.fileViewerTextPreviewHint":
@@ -6147,6 +6171,8 @@ export const zhTW = {
   "rightPanel.filePreview.reason.read_failed": "檔案讀取失敗",
   "rightPanel.filePreview.mismatch.database": "不是 SQLite 資料庫",
   "rightPanel.filePreview.mismatch.docx": "不是有效的 DOCX 檔案",
+  "rightPanel.filePreview.mismatch.xlsx": "不是有效的 XLSX 檔案",
+  "rightPanel.filePreview.mismatch.pptx": "不是有效的 PPTX 檔案",
   "rightPanel.filePreview.fieldName": "名稱",
   "rightPanel.filePreview.fieldSize": "大小",
   "rightPanel.filePreview.fieldType": "類型",
@@ -6177,10 +6203,8 @@ export const zhTW = {
   "rightPanel.filePreview.databaseRowLimit": "唯讀 · 最多 {{count}} 列",
   "rightPanel.filePreview.walPending":
     "存在未合併的 -wal 檔案，其中的寫入不可見",
-  "rightPanel.filePreview.slideIndex": "第 {{index}} 頁",
-  "rightPanel.filePreview.slideHidden": "已隱藏",
-  "rightPanel.filePreview.slideNoText": "無文字",
-  "rightPanel.filePreview.truncatedSlides": "僅顯示前 {{count}} 頁",
+  "rightPanel.officeDiscardConfirm":
+    "存在未儲存的修改，切換到擷取文字將放棄這些修改，是否繼續？",
   "rightPanel.fileViewerEdit": "編輯檔案",
   "rightPanel.fileViewerExitEdit": "退出編輯模式（Esc）",
   "rightPanel.fileViewerSave": "儲存",

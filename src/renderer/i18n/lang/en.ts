@@ -2024,7 +2024,8 @@ export const en = {
   "toolCall.toolSearch.status.found": "Matched tools found",
   "toolCall.toolSearch.status.partial_failure":
     "Some plugins could not be searched",
-  "toolCall.toolSearch.status.no_active_plugins": "No plugins are enabled",
+  "toolCall.toolSearch.status.no_active_plugins": "No searchable tool sources",
+  "toolCall.toolSearch.status.no_active_servers": "No searchable tool sources",
   "toolCall.toolSearch.status.discovery_failed": "Plugin tool discovery failed",
   "toolCall.toolSearch.status.no_available_tools":
     "No plugin tools are available",
@@ -2885,6 +2886,21 @@ export const en = {
   "settings.apiMaxTokens": "Max tokens",
   "settings.apiMaxTokensHint":
     "Leave empty to omit this parameter from requests.",
+  "settings.formModelOverrides": "Model parameter overrides",
+  "settings.apiModelOverridesHint":
+    "Override the context window and max output for specific model IDs; empty fields fall back to the profile values.",
+  "settings.apiModelOverridesEmpty":
+    "No overrides. Every model uses the profile context and output limits.",
+  "settings.apiModelOverridesModel": "Model ID",
+  "settings.apiModelOverridesModelPlaceholder": "Select a model",
+  "settings.apiModelOverridesContext": "Context window",
+  "settings.apiModelOverridesMaxTokens": "Max output",
+  "settings.apiModelOverridesInherit": "Inherit",
+  "settings.apiModelOverridesAdd": "Add model",
+  "settings.apiModelOverridesRemove": "Remove override",
+  "settings.apiModelOverridesFetch": "Fill from model catalog",
+  "settings.apiModelOverridesFetched": "Filled from the model catalog.",
+  "settings.apiModelOverridesFetchFailed": "No parameters found for this model.",
   "settings.apiToolResultTokenLimit": "Tool result limit",
   "settings.apiToolResultTokenLimitHint":
     "Limits each text tool result to this percentage of the model context. Image results and image reads are not limited.",
@@ -3505,7 +3521,7 @@ export const en = {
   "settings.mcpBuiltinRefresh": "Refresh built-in MCP",
   "settings.mcpBuiltinProjectOptIn": "Must also be enabled per project",
   "settings.mcpImagegenNotConfigured": "No image generation channel configured",
-  "settings.mcpToolSearchNoPlugins": "No tool plugins enabled in this scope",
+  "settings.mcpToolSearchNoPlugins": "No tool plugins or deferred servers enabled in this scope",
   "settings.mcpGlobalListTitle": "Global MCP servers",
   "settings.mcpProjectListTitle": "Project MCP servers",
   "settings.mcpGlobalTabInfo":
@@ -3642,6 +3658,10 @@ export const en = {
   "settings.mcpOAuthEnabled": "Require OAuth sign-in",
   "settings.mcpOAuthEnabledHint":
     "When enabled, the OAuth login state is stored for this server. Save the server, then run OAuth sign-in from the server row to finish the browser login.",
+  "settings.mcpDeferLoading": "Defer tool loading (tool search)",
+  "settings.mcpDeferLoadingHint":
+    "When enabled, this server's tool schemas stay out of the request context and the agent loads them on demand through toolSearch-discover; per-tool disabling still applies.",
+  "settings.mcpDeferLoadingShort": "Deferred",
   "settings.mcpErrorMissingCommand":
     "This MCP server has no command configured.",
   "settings.mcpErrorMissingUrl": "This MCP server has no URL configured.",
@@ -5502,6 +5522,9 @@ export const en = {
   "projectMcp.modeBadgeCodebase": "Index not enabled",
   "projectMcp.modeBadgeCodebaseNoIndex": "No index data",
   "projectMcp.toolGlobalDisabled": "Disabled globally",
+  "projectMcp.deferLoading": "Deferred",
+  "projectMcp.deferLoadingHint":
+    "Deferred loading: tool schemas stay out of every request; the agent loads them on demand through tool search.",
   "mcpBuiltinServer.desc.filesystem": "Read, create, and edit local files",
   "mcpBuiltinServer.desc.bash": "Run one-shot shell commands",
   "mcpBuiltinServer.desc.todo": "Manage the session TODO list",
@@ -6401,6 +6424,7 @@ export const en = {
   "rightPanel.svgCodeMode": "View as code",
   "rightPanel.fileViewerEmpty": "No content to display",
   "rightPanel.fileViewerReadOnlyPreview": "Read-only preview",
+  "rightPanel.officeAddSelectionToInput": "Add to input",
   "rightPanel.fileViewerDocumentPreviewHint":
     "Extracted document text can be searched and copied. Original layout is not preserved and the document cannot be overwritten.",
   "rightPanel.fileViewerTextPreviewHint":
@@ -6414,6 +6438,8 @@ export const en = {
   "rightPanel.filePreview.reason.read_failed": "Failed to read file",
   "rightPanel.filePreview.mismatch.database": "Not an SQLite database",
   "rightPanel.filePreview.mismatch.docx": "Not a valid DOCX file",
+  "rightPanel.filePreview.mismatch.xlsx": "Not a valid XLSX file",
+  "rightPanel.filePreview.mismatch.pptx": "Not a valid PPTX file",
   "rightPanel.filePreview.fieldName": "Name",
   "rightPanel.filePreview.fieldSize": "Size",
   "rightPanel.filePreview.fieldType": "Type",
@@ -6444,10 +6470,8 @@ export const en = {
   "rightPanel.filePreview.databaseRowLimit": "Read-only · up to {{count}} rows",
   "rightPanel.filePreview.walPending":
     "Unmerged -wal file present; its writes are not visible",
-  "rightPanel.filePreview.slideIndex": "Slide {{index}}",
-  "rightPanel.filePreview.slideHidden": "Hidden",
-  "rightPanel.filePreview.slideNoText": "No text",
-  "rightPanel.filePreview.truncatedSlides": "Showing first {{count}} slides",
+  "rightPanel.officeDiscardConfirm":
+    "You have unsaved changes. Switching to extracted text discards them. Continue?",
   "rightPanel.fileViewerEdit": "Edit file",
   "rightPanel.fileViewerExitEdit": "Exit edit mode (Esc)",
   "rightPanel.fileViewerSave": "Save",

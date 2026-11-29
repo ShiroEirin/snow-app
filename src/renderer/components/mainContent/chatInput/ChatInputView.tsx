@@ -8,6 +8,7 @@ import {
   useState,
 } from "react";
 import { useI18n } from "../../../i18n";
+import { resolveModelParams } from "../../../../shared/modelParamOverrides";
 import type {
   ChatInputViewProps,
   RollbackWorkflowComposerState,
@@ -22,6 +23,7 @@ import {
 } from "./projectMcpNavigation";
 import { ChatInputToolbar } from "./ChatInputToolbar";
 import { FileMentionPopup } from "./FileMentionPopup";
+import { InputPopover, InputPopoverHost } from "./InputPopover";
 import { RollbackTargetPopup } from "./RollbackTargetPopup";
 import { useRollbackPicker } from "./useRollbackPicker";
 import { useReplyPrediction } from "./useReplyPrediction";
@@ -570,6 +572,10 @@ export const ChatInputView = ({
   );
 
   // 向手机远控桥发布输入区的真实能力，不暴露 API 密钥或地址等配置内容。
+  // 上下文窗口按当前模型取档案覆盖后的生效值，与 Token 用量环同口径。
+  const effectiveMaxContextTokens = runtimeApiConfig
+    ? resolveModelParams(runtimeApiConfig, selectedModel).maxContextTokens
+    : null;
   useEffect(() => {
     const snapshot: SnowRemoteChatInputPublication = {
       conversationId: activeConversationId ?? null,
@@ -589,7 +595,7 @@ export const ChatInputView = ({
       })),
       responsesFastMode,
       responsesFastModeOverride,
-      maxContextTokens: runtimeApiConfig?.maxContextTokens ?? null,
+      maxContextTokens: effectiveMaxContextTokens,
       commands,
       actions: {
         handleSelectModel,
@@ -611,11 +617,16 @@ export const ChatInputView = ({
       chatInput: {
         conversationId: activeConversationId ?? null,
         inputText: value,
-        maxContextTokens: runtimeApiConfig?.maxContextTokens ?? null,
+        maxContextTokens: effectiveMaxContextTokens,
         isLoadingApiConfig,
       },
     });
-  }, [activeConversationId, value, runtimeApiConfig, isLoadingApiConfig]);
+  }, [
+    activeConversationId,
+    value,
+    effectiveMaxContextTokens,
+    isLoadingApiConfig,
+  ]);
 
   // ------------------------------------------------------------------
   // 终端监控模式：拖拽终端到输入框后，实时订阅该终端的日志流
@@ -941,36 +952,6 @@ export const ChatInputView = ({
         onCloseCustomCommands={() => setIsCustomCommandsOpen(false)}
       />
       <div className="input-content" ref={mentionAnchorRef}>
-        <FileMentionPopup
-          ref={mentionPopupRef}
-          visible={isMentionOpen}
-          query={mentionQuery}
-          onClose={handleCloseMention}
-          onSelect={handleMentionSelect}
-          onSelectBatch={handleMentionSelectBatch}
-          textareaRef={textareaRef}
-          onDragStart={handleMentionDragStart}
-          onNavigateTo={handleMentionNavigateTo}
-          projectId={projectId}
-        />
-        <CommandPanel
-          ref={commandPanelRef}
-          commands={commands}
-          query={commandQuery}
-          visible={isCommandOpen}
-          onClose={handleCloseCommand}
-          onSelect={handleCommandSelect}
-        />
-        <RollbackTargetPopup
-          visible={rollbackPicker.isOpen}
-          targets={rollbackPicker.targets}
-          selectedIndex={rollbackPicker.selectedIndex}
-          isLoadingTargets={rollbackPicker.isLoadingTargets}
-          preparingMessageId={rollbackPicker.preparingMessageId}
-          loadError={rollbackPicker.loadError}
-          containerRef={rollbackPicker.containerRef}
-          onSelect={rollbackPicker.select}
-        />
         {isStreaming && (
           <div className="stream-metrics-bar">
             <StreamMetrics
@@ -1079,6 +1060,43 @@ export const ChatInputView = ({
               <Minimize2 size={14} strokeWidth={1.9} aria-hidden="true" />
             </button>
           </div>
+          <InputPopoverHost>
+            <InputPopover>
+              <FileMentionPopup
+                ref={mentionPopupRef}
+                visible={isMentionOpen}
+                query={mentionQuery}
+                onClose={handleCloseMention}
+                onSelect={handleMentionSelect}
+                onSelectBatch={handleMentionSelectBatch}
+                textareaRef={textareaRef}
+                onDragStart={handleMentionDragStart}
+                onNavigateTo={handleMentionNavigateTo}
+                projectId={projectId}
+              />
+            </InputPopover>
+            <InputPopover>
+              <CommandPanel
+                ref={commandPanelRef}
+                commands={commands}
+                query={commandQuery}
+                visible={isCommandOpen}
+                onClose={handleCloseCommand}
+                onSelect={handleCommandSelect}
+              />
+            </InputPopover>
+            <InputPopover>
+              <RollbackTargetPopup
+                visible={rollbackPicker.isOpen}
+                targets={rollbackPicker.targets}
+                selectedIndex={rollbackPicker.selectedIndex}
+                isLoadingTargets={rollbackPicker.isLoadingTargets}
+                preparingMessageId={rollbackPicker.preparingMessageId}
+                loadError={rollbackPicker.loadError}
+                containerRef={rollbackPicker.containerRef}
+                onSelect={rollbackPicker.select}
+              />
+            </InputPopover>
           <div
             ref={textareaRef}
             className="input-field input-field-editable"
@@ -1247,6 +1265,7 @@ export const ChatInputView = ({
             handleSelectThinking={handleSelectThinking}
             handleSelectResponsesFastMode={handleSelectResponsesFastMode}
           />
+          </InputPopoverHost>
         </div>
       </div>
       <HelpSkillDisabledDialog
