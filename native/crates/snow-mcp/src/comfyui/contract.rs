@@ -323,7 +323,10 @@ fn moss_layout_schema() -> Value {
                         "box": {
                             "type": "array",
                             "items": {"type": "integer"},
-                            "x-exactLength": 4
+                            "x-exactLength": 4,
+                            // 坐标语义必须写进 schema：这是 agent 唯一能发现它的地方。
+                            // 曾有调用按 [x, y, w, h] 填写，x2 < x1 被判越界。
+                            "description": "Pixel corners [x1, y1, x2, y2] (top-left, bottom-right), NOT [x, y, width, height]; requires 0 <= x1 < x2 <= canvas width and 0 <= y1 < y2 <= canvas height."
                         }
                     },
                     // label=text 的项必须带 text；object 项不要求。
@@ -1624,6 +1627,15 @@ mod tests {
         assert_eq!(
             schema["properties"]["items"]["items"]["properties"]["box"]["x-exactLength"],
             json!(4)
+        );
+        // 坐标语义必须对 agent 可见，否则会按 [x, y, w, h] 误填。
+        let box_description = schema["properties"]["items"]["items"]["properties"]["box"]
+            ["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            box_description.contains("[x1, y1, x2, y2]"),
+            "{box_description}"
         );
         // 稳定 schema 不需要「从单个样本推断」的告警。
         assert!(

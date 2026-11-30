@@ -1854,7 +1854,7 @@ fn layout_problems(layout: &Value, width: u64, height: u64) -> Vec<String> {
     }
     if out_of_bounds > 0 {
         problems.push(format!(
-            "layout has {out_of_bounds} box(es) outside {width}x{height}; adjust the boxes or size (boxes were not changed automatically)"
+            "layout has {out_of_bounds} box(es) outside {width}x{height}; each box is [x1, y1, x2, y2] with 0 <= x1 < x2 <= {width} and 0 <= y1 < y2 <= {height}; adjust the boxes or size (boxes were not changed automatically)"
         ));
     }
     problems
@@ -2853,6 +2853,29 @@ mod tests {
         let prepared = prepare_graph_unlocked(&template, &map, "a", None, 1024, 1024, 7, None, true);
         let overflow = prepared.layout_overflow.expect("overflow reported");
         assert!(overflow.contains("outside 1024x1024"), "{overflow}");
+    }
+
+    /// 回归：按 [x, y, w, h] 误填的反转 box 必须判越界，且报错写明坐标约定。
+    ///
+    /// 真机（2026-11-30，moss-image-layout-merge）：`[980, 100, 500, 800]` 四个坐标
+    /// 都落在 1536x1024 内，只因 x2 < x1 被拒；原报错只说 outside，看不出原因。
+    #[test]
+    fn explains_box_corner_order_when_a_box_is_inverted() {
+        let inverted = json!({
+            "width": 1536,
+            "height": 1024,
+            "items": [{ "label": "text", "text": "雪", "box": [980, 100, 500, 800] }]
+        });
+        let message = layout_problems(&inverted, 1536, 1024).join("\n");
+        assert!(message.contains("1 box(es) outside 1536x1024"), "{message}");
+        assert!(message.contains("[x1, y1, x2, y2]"), "{message}");
+
+        let corrected = json!({
+            "width": 1536,
+            "height": 1024,
+            "items": [{ "label": "text", "text": "雪", "box": [980, 100, 1480, 900] }]
+        });
+        assert!(layout_problems(&corrected, 1536, 1024).is_empty());
     }
 
     /// box 全部在新画布内时不得误报越界。
