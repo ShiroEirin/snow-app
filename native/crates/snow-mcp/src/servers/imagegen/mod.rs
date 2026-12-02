@@ -695,7 +695,7 @@ impl ImageGenService {
             request_images.iter().map(Vec::as_slice).collect()
         };
 
-        let seed = args.get("seed").and_then(Value::as_u64);
+        let seed = parse_seed(args)?;
         let input_fidelity = args
             .get("inputFidelity")
             .and_then(Value::as_str)
@@ -1118,8 +1118,9 @@ impl McpService for ImageGenService {
                         "description": "OpenAI only: optional safety identifier for content provenance (max 128 characters), sent as safety_identifier. New code never sends a `user` field."
                     },
                     "seed": {
-                        "type": "number",
-                        "description": "Deterministic seed for reproducible results (OpenAI and Gemini both support it)."
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Non-negative integer seed (0-18446744073709551615) for reproducible results. Omit it to keep the default: ComfyUI keeps the workflow's template seed (NOT random); other providers use their own default. For a different result pass a NEW explicit seed — negative values such as -1 are rejected, not treated as random."
                     },
                     "thinkingLevel": {
                         "type": "string",
@@ -2596,6 +2597,15 @@ fn optional_bounded_integer(
     Ok(Some(value))
 }
 
+/// 顶层 `seed`：省略或 `null` = 沿用默认（ComfyUI 保留工作流模板 seed，不是随机）。
+///
+/// 显式给出却不是 u64 范围内的非负整数（`-1`、`7.5`、超大值、字符串）时必须拒绝。
+/// 曾经用 `as_u64()` 直接取值，非法值被当成「没传」，静默回落到模板 seed：
+/// 调用方以为传了 `-1` 拿随机，实际每次都用同一个模板 seed 出同一张图。
+fn parse_seed(args: &Value) -> napi::Result<Option<u64>> {
+    optional_bounded_integer(args, "seed", 0, u64::MAX)
+}
+
 /// GPT Image 2.6 将 GIF 帧排列在 frame sheet 上；不同帧数使用不同的网格，
 /// 未使用的格子同样占用总像素预算。
 fn gif_sheet_layouts(frame_count: u64) -> Vec<(u64, u64)> {
@@ -2916,6 +2926,62 @@ mod tests {
         assert_eq!(settings.channels[0].base_url, "");
         assert_eq!(settings.channels[0].models[0].workflow, "");
         assert_eq!(settings.channels[0].models[0].param_map, "");
+    }
+
+    /// 回归：显式但非法的 `seed` 必须拒绝，不得静默回落到模板 seed。
+    ///
+    /// 真机复现（2026-11-30，anima-t2i）：请求 `seed: -1` 返回 Success，
+    /// 引擎 history 里该 prompt 的 KSampler seed 却是模板值 0，调用方毫无察觉。
+    #[test]
+    fn rejects_explicit_invalid_seed_instead_of_falling_back_to_template() {
+        for raw in [
+            json!(-1),
+            json!(7.5),
+            json!(1.8446744073709552e19),
+            json!("42"),
+            json!(true),
+        ] {
+            let error = parse_seed(&json!({ "seed": raw.clone() }))
+                .expect_err(&format!("explicit seed {raw} must be rejected"));
+            assert!(
+                matches!(error.status, Status::InvalidArg),
+                "{raw}: {}",
+                error.reason
+            );
+            assert!(error.reason.contains("`seed`"), "{}", error.reason);
+        }
+    }
+
+    /// 省略 / `null` 仍沿用模板（API 语义不变），u64 范围内的整数原样返回。
+    #[test]
+    fn keeps_omitted_seed_semantics_and_accepts_the_u64_range() {
+        assert_eq!(parse_seed(&json!({})).unwrap(), None);
+        assert_eq!(parse_seed(&json!({ "seed": null })).unwrap(), None);
+        assert_eq!(parse_seed(&json!({ "seed": 0 })).unwrap(), Some(0));
+        assert_eq!(
+            parse_seed(&json!({ "seed": 3_005_825_288u64 })).unwrap(),
+            Some(3_005_825_288)
+        );
+        assert_eq!(
+            parse_seed(&json!({ "seed": u64::MAX })).unwrap(),
+            Some(u64::MAX)
+        );
+    }
+
+    /// 工具 schema 必须声明非负整数 seed，并写明「省略 = 模板 seed，-1 不是随机」。
+    #[test]
+    fn seed_schema_is_a_non_negative_integer_with_omit_semantics() {
+        let tools = ImageGenService::new().tools();
+        let generate = tools
+            .iter()
+            .find(|tool| tool.name == TOOL_GENERATE)
+            .expect("imagegen-generate tool");
+        let seed = &generate.input_schema["properties"]["seed"];
+        assert_eq!(seed["type"], json!("integer"));
+        assert_eq!(seed["minimum"], json!(0));
+        let description = seed["description"].as_str().unwrap_or_default();
+        assert!(description.contains("template seed"), "{description}");
+        assert!(description.contains("-1"), "{description}");
     }
 
     /// 回归：请求模型项 `.id` 时，严格解析必须返回该模型的规范 `.model`，
