@@ -171,8 +171,32 @@ export const fetchComfyContract = async (
       "comfyui-describe",
       JSON.stringify({ server: channelId, model }),
     );
-    return parseComfyContract(raw);
-  } catch {
+    const parsed = parseComfyContract(raw);
+    if (!parsed) {
+      // 描述能调通但载荷解析不出 contract：把原始返回留下来，否则界面只能
+      // 显示「读不到」，真正原因（包装形状 / 报错文本）会彻底消失。
+      void window.snow.writeLog?.("WARN", {
+        module: "drawing/comfyContract",
+        function: "fetchComfyContract",
+        message: "describe returned no contract",
+        input: `${channelId} | ${model}`,
+        output:
+          typeof raw === "string"
+            ? raw.slice(0, 2000)
+            : String(raw).slice(0, 2000),
+      });
+    }
+    return parsed;
+  } catch (error) {
+    // ComfyUI 未启动 / 工具未注册 / IPC 拒绝都会走到这里。此前静默返回
+    // null，工作台只能退化成「留空沿用工作流」，用户与日志都看不到原因。
+    void window.snow.writeLog?.("WARN", {
+      module: "drawing/comfyContract",
+      function: "fetchComfyContract",
+      message: "describe call failed",
+      input: `${channelId} | ${model}`,
+      output: error instanceof Error ? error.message : String(error),
+    });
     return null;
   }
 };

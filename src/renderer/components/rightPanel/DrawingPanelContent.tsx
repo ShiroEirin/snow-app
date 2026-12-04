@@ -3125,9 +3125,10 @@ export function DrawingPanelContent({
           {capabilities?.workflowDriven &&
             comfyBasicScalars.map(renderComfyScalar)}
 
-          {/* 契约状态：读取中 / 读不到（ComfyUI 未启动）时明确告知当前是保守模式 */}
-          {capabilities?.workflowDriven &&
-          (comfyContractLoading || !comfyControls) ? (
+          {/* 契约状态：读取中显示转圈；读不到时点击重试；**就绪后仍保留入口**。
+              缓存键只含工作流文件名、不含文件内容，改过工作流后不会自动重读，
+              若此时把按钮隐藏就再没有手动重读的地方（只能切模型再切回）。 */}
+          {capabilities?.workflowDriven && (
             <button
               type="button"
               className="ai-drawing-random-count-btn"
@@ -3138,10 +3139,15 @@ export function DrawingPanelContent({
                   ? t("rightPanel.aiDrawing.workflowContractLoading", {
                       defaultValue: "正在读取工作流参数…",
                     })
-                  : t("rightPanel.aiDrawing.workflowContractUnavailable", {
-                      defaultValue:
-                        "读不到工作流参数（ComfyUI 未启动？），当前只提供提示词；点击重试",
-                    })
+                  : comfyControls
+                    ? t("rightPanel.aiDrawing.workflowContractReload", {
+                        defaultValue:
+                          "重新读取工作流参数（改过工作流文件后点这里）",
+                      })
+                    : t("rightPanel.aiDrawing.workflowContractUnavailable", {
+                        defaultValue:
+                          "读不到工作流参数（ComfyUI 未启动？），当前只提供提示词；点击重试",
+                      })
               }
             >
               {comfyContractLoading ? (
@@ -3150,7 +3156,7 @@ export function DrawingPanelContent({
                 <RefreshCw size={14} strokeWidth={1.8} />
               )}
             </button>
-          ) : null}
+          )}
 
           {/* 数量：工作流由模板决定出图张数，改不了就别显示（显示一个改不动的
               控件只会让用户以为它生效）。 */}

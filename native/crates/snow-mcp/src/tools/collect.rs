@@ -2,7 +2,9 @@ use super::*;
 
 use std::path::PathBuf;
 
-use super::super::builtin::{get_builtin_servers_with_tools, get_builtin_tools};
+use super::super::builtin::{
+    get_builtin_servers_with_tools, get_builtin_tools, READONLY_TOOL_NAMES,
+};
 use super::super::servers::skills::SkillsService;
 use super::super::servers::sub_agents::{
     is_sub_agent_reserved_tool, SUB_AGENT_COMMS_TOOL_FULL_NAMES, SUB_AGENT_MAIN_TOOL_FULL_NAMES,
@@ -965,6 +967,14 @@ pub async fn ensure_project_tool_enabled(
     // 拒绝——与 collect 阶段 tool_is_enabled 的无 scope 判定保持一致，防止
     // 绕过工具列表的调用仍被执行。
     if DEFAULT_DISABLED_SERVER_IDS.contains(&server_id) {
+        // ComfyUI 的只读观测工具同时被 app 自身消费（绘画台的实时契约、设置页
+        // 预览）：这些调用没有项目上下文，也不该要求用户为一个「给模型用的排障
+        // 工具面」去 MCP 面板按项目启用。只读集合不写队列、不执行工作流，且
+        // collect 阶段仍不把它们注入模型上下文（模型看不到）。执行类
+        // `comfyui-queue` 继续要求项目显式启用。
+        if server_id == "comfyui" && READONLY_TOOL_NAMES.contains(&tool_name) {
+            return Ok(());
+        }
         let Some(scope) = scope else {
             return Err(Error::new(
                 Status::GenericFailure,

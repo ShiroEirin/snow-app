@@ -128,11 +128,14 @@ pub const READONLY_TOOL_NAMES: &[&str] = &[
     "computer-use-screen",
     "html-render",
     "toolSearch-tool-search",
-    // ComfyUI 只读面（队列控制 comfyui-queue 不在其中，需审批）
+    // ComfyUI 只读面（队列控制 comfyui-queue 不在其中，需审批）。
+    // `comfyui-describe` 也是只读（读工作流图 + object_info，不执行），
+    // 且被绘画台的实时契约直接消费，必须在这里登记。
     "comfyui-status",
     "comfyui-models",
     "comfyui-nodes",
     "comfyui-workflows",
+    "comfyui-describe",
     "comfyui-validate",
     "comfyui-history",
     "context-recall",
@@ -262,5 +265,35 @@ pub fn sanitize_tool_full_name(raw: &str) -> String {
         raw[best_start..best_start + best_len].to_string()
     } else {
         raw.to_string()
+    }
+}
+
+#[cfg(test)]
+mod readonly_tool_tests {
+    use super::READONLY_TOOL_NAMES;
+
+    /// 绘画台的实时契约在**没有项目上下文**时调用 `comfyui-describe`；它必须
+    /// 留在只读名单里，否则 `DEFAULT_DISABLED_SERVER_IDS` 会直接拒绝，工作台
+    /// 只能退化成「留空沿用工作流」。执行类的 `comfyui-queue` 不能进来。
+    #[test]
+    fn comfyui_observation_tools_stay_readonly_without_queue() {
+        for name in [
+            "comfyui-status",
+            "comfyui-models",
+            "comfyui-nodes",
+            "comfyui-workflows",
+            "comfyui-describe",
+            "comfyui-validate",
+            "comfyui-history",
+        ] {
+            assert!(
+                READONLY_TOOL_NAMES.contains(&name),
+                "{name} must stay readonly: the drawing workbench reads the workflow contract without per-project opt-in"
+            );
+        }
+        assert!(
+            !READONLY_TOOL_NAMES.contains(&"comfyui-queue"),
+            "comfyui-queue mutates the engine queue and must stay behind per-project enablement"
+        );
     }
 }
