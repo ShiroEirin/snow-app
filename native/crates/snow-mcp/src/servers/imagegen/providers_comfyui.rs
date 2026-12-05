@@ -494,7 +494,8 @@ impl ImageGenService {
             }
         }
         let requested = Value::Object(requested);
-        // 多请求时彼此只差 seed：摘要取第一张，并标注是起始 seed。
+        // 多请求时摘要只取第一张（`prompts` 数组允许每张提示词都不同，因此
+        // 不能假定它们"只差 seed"）。
         let mut summary: Option<ComfyRequestSummary> = None;
 
         for index in 0..requests {
@@ -925,7 +926,8 @@ async fn run_comfyui_request(
     declared_image_output: bool,
     // 模型项 taskContract.inputs：多参考图的角色声明。
     declared_input_roles: Option<&Value>,
-    // 用户是否**显式**在 paramMap 同时映射了 image 与 image2。
+    // 用户是否**显式**在 paramMap 里声明了参考图槽位（image / image2 / …）：
+    // 只有全部槽位都来自 paramMap 才放开多图，否则保守按 1 张处理。
     explicit_image_slots: bool,
     // 调用方基于**原始** paramMap 计算的锁定目标集合（不能在裁剪后的
     // effective map 上重算，否则会丢失重映射目标）。
@@ -978,9 +980,8 @@ async fn run_comfyui_request(
     let derived = crate::comfyui::convert::semantic_param_map(template);
     // 锁集合由调用方基于**原始映射**传进来：这里可能已经是裁剪后的
     // effective map，重算会丢失被锁语义的显式重映射目标。
-    // R3：顶层参数同样受节点技术边界约束（seed 范围 / 尺寸对齐 / 文本类型）。
-    // 与 `params` 共用 input_bounds —— 策略与技术边界必须同时满足。
-    // R3：顶层参数与 `params` 必须走同一套策略 + 技术边界。
+    // R3：顶层参数与 `params` 必须走同一套策略 + 技术边界（节点 `/object_info`
+    // 的 min/max/step 与 agentControls 同时满足）。
     // 显式值才应用 `agentControls` 的 min/max/options（随机 seed / 默认尺寸
     // 属于引擎隐式值，不能用策略范围去拒绝模板默认）。
     let top_level_writes: [(&str, Value, bool); 5] = [

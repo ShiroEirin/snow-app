@@ -460,6 +460,12 @@ fn with_node_bounds(
     let Some(declaration) = object_info_declaration(info, graph, path) else {
         return schema;
     };
+    // image 输入的 COMBO 是 ComfyUI input 目录里的文件名清单：不进契约。它既是
+    // 本机文件列表（含用户私有图片名），也没有可操作价值 —— 参考图由 `images`
+    // 参数注入，用户不需要从枚举里挑一个服务器上已有的文件。
+    if value_type == "image" {
+        return schema;
+    }
     // COMBO：`[["euler", "dpmpp_2m"]]`
     if let Some(options) = declaration.get(0).and_then(Value::as_array) {
         let mut merged = schema.unwrap_or_else(|| json!({ "type": "string" }));
@@ -1295,6 +1301,36 @@ mod tests {
             .find(|input| input.name == "steps")
             .expect("steps input");
         assert_eq!(steps.value_type, "integer");
+    }
+
+    /// `image` 输入的 COMBO 是 ComfyUI input 目录里的文件名清单，不能进契约：
+    /// 既泄露本机文件列表，也没有可操作价值（参考图走 `images` 注入）。
+    #[test]
+    fn image_input_does_not_leak_the_comfyui_input_directory() {
+        let graph = json!({
+            "4": { "class_type": "LoadImage", "inputs": { "image": "example.png" } }
+        });
+        let object_info = json!({
+            "LoadImage": {
+                "input": { "required": { "image": [["example.png", "private-photo.png"]] } }
+            }
+        });
+        let contract = derive_contract(&graph, Some(&object_info), None);
+        let image = contract
+            .inputs
+            .iter()
+            .find(|input| input.name == "image")
+            .expect("image input");
+        assert_eq!(image.value_type, "image");
+        assert!(
+            image
+                .schema
+                .as_ref()
+                .and_then(|schema| schema.get("enum"))
+                .is_none(),
+            "image enum must not leak the ComfyUI input directory: {:?}",
+            image.schema
+        );
     }
 
     #[test]

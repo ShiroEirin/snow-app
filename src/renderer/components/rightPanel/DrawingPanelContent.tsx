@@ -546,6 +546,11 @@ const DEFAULT_NEGATIVE_PROMPT =
 const resolveImagePlaceholders = (
   prompt: string,
   refCount: number,
+  /**
+   * 引用写法：工作流驱动的模型（Qwen-Image 2.1 等）用 `<imageN>`，
+   * 通用图片模型用 `[Image N]`。写错写法模型就当普通文字，参考图等于白传。
+   */
+  syntax: "bracket" | "angle" = "bracket",
 ): { expanded: string; unresolved: number[] } => {
   const unresolved: number[] = [];
   const expanded = prompt.replace(
@@ -553,7 +558,7 @@ const resolveImagePlaceholders = (
     (match, rawIndex: string) => {
       const n = Number(rawIndex);
       if (n >= 1 && n <= refCount) {
-        return `[Image ${n}]`;
+        return syntax === "angle" ? `<image${n}>` : `[Image ${n}]`;
       }
       unresolved.push(n);
       return match;
@@ -1030,11 +1035,12 @@ export function DrawingPanelContent({
     });
     void fetchComfyContract(selectedEntry.channelId, selectedEntry.id).then(
       (contract) => {
-        // 失败不缓存：ComfyUI 稍后启动时切回来就能拿到。
-        if (contract) {
-          comfyContractCacheRef.current.set(comfyContractKey, contract);
-        }
+        // 过期请求（已切到另一个条目/工作流）不能写缓存：否则下次切回来会
+        // 命中一份属于旧键的结果。失败同样不缓存（ComfyUI 稍后启动可重读）。
         if (!disposed) {
+          if (contract) {
+            comfyContractCacheRef.current.set(comfyContractKey, contract);
+          }
           setComfyContractState({
             key: comfyContractKey,
             contract,
@@ -1579,11 +1585,13 @@ export function DrawingPanelContent({
     if (!rawText || isGenerating) {
       return;
     }
-    // 变量引用注入：提示词中 `{{Image N}}` → `[Image N]`（模型图片引用惯例），
-    // 对应第 N 张参考图；越界/无参考图引用则拦截并提示（不静默丢弃）。
+    // 变量引用注入：提示词中 `{{Image N}}` → 工作流模式 `<imageN>`（Qwen 系列
+    // 的参考图写法）/ 其它模型 `[Image N]`，对应第 N 张参考图；越界/无参考图
+    // 引用则拦截并提示（不静默丢弃）。
     const { expanded, unresolved } = resolveImagePlaceholders(
       rawText,
       refImages.length,
+      capabilities?.workflowDriven === true ? "angle" : "bracket",
     );
     if (unresolved.length > 0) {
       setImportNotice({
@@ -1725,6 +1733,19 @@ export function DrawingPanelContent({
     }
     if (workflowDriven && comfyControls) {
       if (comfyControls.sizeWritable && comfySize) {
+        // 下拉候选来自配置；但持久化的旧值可能不在新工作流的候选里。提交前
+        // 复查成员资格，否则会把一个界面无法表达、执行侧也可能不认的尺寸发出去。
+        if (!comfySizeOptions.includes(comfySize)) {
+          setImportNotice({
+            kind: "error",
+            text: t("rightPanel.aiDrawing.workflowSizeNotAllowed", {
+              defaultValue:
+                "尺寸 {{size}} 不在当前工作流的候选列表里，请重新选择",
+              values: { size: comfySize },
+            }),
+          });
+          return;
+        }
         args.size = comfySize;
       }
       if (comfyControls.negativeWritable && comfyNegative.trim() !== "") {

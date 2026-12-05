@@ -262,10 +262,10 @@ export const ImageGenPromptParams = ({
       ? `${effective.width}×${effective.height}`
       : "";
 
+  // 种子只在顶部工具栏出现一次（可点击复制），这里不再重复。
   const hasEffectiveTags =
     Boolean(workflowLabel) ||
     Boolean(sizeLabel) ||
-    effective?.seed !== undefined ||
     effective?.steps !== undefined ||
     effective?.cfg !== undefined ||
     (effective?.diff?.length ?? 0) > 0;
@@ -348,9 +348,6 @@ export const ImageGenPromptParams = ({
                 {t("toolCall.imagegen.size")}: {sizeLabel}
               </span>
             ) : null}
-            {effective?.seed !== undefined ? (
-              <SeedTag seed={effective.seed} source={effective.seedSource} />
-            ) : null}
             {effective?.steps !== undefined ? (
               <span className="tool-call-imagegen-param-tag">
                 {t("toolCall.imagegen.steps")}: {effective.steps}
@@ -422,41 +419,6 @@ const formatDiffValue = (value: unknown): string => {
     return String(value);
   }
   return JSON.stringify(value) ?? String(value);
-};
-
-/** 种子标签：点击复制（消息流里常要拿 seed 复现同一张图）。 */
-const SeedTag = ({
-  seed,
-  source,
-}: {
-  seed: number | string;
-  source?: "request" | "template";
-}): React.JSX.Element => {
-  const { t } = useI18n();
-  const [copied, copy] = useCopyFeedback();
-  const hint = `${t("toolCall.imagegen.seed")}: ${seed} · ${
-    source === "template"
-      ? t("toolCall.imagegen.seedFromTemplate")
-      : t("toolCall.imagegen.seedFromRequest")
-  } · ${t("toolCall.imagegen.seedCopy")}`;
-  return (
-    <button
-      type="button"
-      className="tool-call-imagegen-param-tag tool-call-imagegen-param-tag-button"
-      title={hint}
-      onClick={() => copy(String(seed))}
-    >
-      {t("toolCall.imagegen.seed")}: {seed}
-      {source === "template"
-        ? ` · ${t("toolCall.imagegen.seedFromTemplate")}`
-        : ""}
-      {copied ? (
-        <Check size={10} aria-hidden="true" />
-      ) : (
-        <Copy size={10} aria-hidden="true" />
-      )}
-    </button>
-  );
 };
 
 /** 请求级标签（服务商 / 模型 / 质量 …）：与生效参数分开，避免两者混为一谈。 */

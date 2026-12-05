@@ -8449,4 +8449,60 @@ export const en = {
   "projectCodebase.embedding.errorAt": "Failed at {{time}}",
   "settings.systemLogsModuleFilter": "Filter by module",
   "settings.systemLogsModuleAll": "All modules",
+  // ---- ComfyUI drawing workbench / settings ----
+  "rightPanel.aiDrawing.workflowRecommended": "Recommended: {{value}}",
+  "rightPanel.aiDrawing.workflowRange": "Allowed range: {{range}}",
+  "rightPanel.aiDrawing.workflowTemplateValue": "Template {{value}}",
+  "rightPanel.aiDrawing.workflowTemplateDefault": "Use template",
+  "rightPanel.aiDrawing.workflowContractRefBlocked":
+    "Workflow parameters aren't available yet, so only a text-only prompt can be submitted. Remove the reference image and retry, or click the refresh button in the parameter area.",
+  "rightPanel.aiDrawing.workflowSize": "Size",
+  "rightPanel.aiDrawing.workflowSizeDefault": "Default {{size}}",
+  "rightPanel.aiDrawing.workflowSizeNotAllowed":
+    "Size {{size}} is not allowed by this workflow; pick another size",
+  "rightPanel.aiDrawing.workflowContractLoading":
+    "Reading workflow parameters…",
+  "rightPanel.aiDrawing.workflowContractReload":
+    "Reload workflow parameters (use after editing the workflow file)",
+  "rightPanel.aiDrawing.workflowContractUnavailable":
+    "Couldn't read the workflow parameters (is ComfyUI running?). Only a text prompt is available — click to retry.",
+  "rightPanel.aiDrawing.workflowNegative": "Negative prompt",
+  "rightPanel.aiDrawing.workflowNegativeTemplate":
+    "Leave empty to keep the template: {{value}}",
+  "rightPanel.aiDrawing.seedPlaceholderWorkflowRandom": "Empty = random",
+  "rightPanel.aiDrawing.seedHintWorkflowRandom":
+    "Empty uses a new random seed every run (see the result parameters); enter a number to pin it for reproducibility",
+  "rightPanel.aiDrawing.workflowLastSeed": "Seed used: {{seed}}",
+  "rightPanel.aiDrawing.workflowPinSeedHint":
+    "Put this into the seed field to reuse it for reproducible runs or when only changing other parameters",
+  "rightPanel.aiDrawing.workflowPinSeed": "Pin this seed",
+  "rightPanel.aiDrawing.workflowUnpinSeedHint":
+    "Clear the seed field to go back to a random seed each run",
+  "rightPanel.aiDrawing.workflowUnpinSeed": "Go random",
+  "settings.imagegenChannelComfyui": "ComfyUI (local)",
+  "settings.imagegenProviderComfyui": "ComfyUI (local)",
+  "settings.imagegenComfyCanvasError":
+    "Failed to list ComfyUI canvas workflows",
+  "settings.imagegenComfyFound": "Workflows found",
+  "settings.imagegenComfyEmpty":
+    "ComfyUI has no canvas workflows and the local workflow library is empty.",
+  "settings.imagegenComfyConverted": "Workflow converted",
+  "settings.imagegenToggleMissingWorkflow":
+    "Pick a ComfyUI workflow (and keep a model id) before enabling this channel.",
+  "settings.imagegenLocalEndpointNoModels":
+    'No model list was returned: this endpoint may not expose /v1/models. If it is a self-hosted OpenAI-compatible workflow endpoint, make sure the Base URL ends with /v1; to use a local ComfyUI instead, switch to the "ComfyUI (native)" channel — that path needs no model list.',
+  "settings.imagegenComfyPulling": "Loading…",
+  "settings.imagegenComfyPull": "Refresh list",
+  "settings.imagegenComfyWorkflow": "ComfyUI workflow",
+  "settings.imagegenComfyPullHint":
+    "Re-read ComfyUI's workflow directory (/userdata/workflows) and the local workflow library",
+  "settings.imagegenComfyPick": "Choose a workflow…",
+  "settings.imagegenComfyHint":
+    "Workflow names come straight from ComfyUI's own directory (/userdata/workflows); the selected one is converted to API format automatically — no bridge plugin required.",
+  "settings.imagegenComfyModelIdHint":
+    "In a ComfyUI channel the model id IS the workflow name: pick a workflow and the model id is set for you.",
+  "settings.imagegenComfyPickModel": "Pick a ComfyUI workflow…",
+  "settings.imagegenComfyWorkflowBound":
+    "Bound by the model selection above; leave empty to use the model name as the workflow id.",
+  "settings.imagegenComfyParamMap": "Parameter map",
 } satisfies Record<string, string>;

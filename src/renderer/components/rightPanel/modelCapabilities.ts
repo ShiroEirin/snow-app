@@ -375,7 +375,8 @@ export const inferModelCapabilities = (
       supportsBackground: false,
       supportsFidelity: false,
       supportsSeed: true,
-      // 负向词在 ComfyUI 走工作流注入；工作台暂不提供编辑（由主窗口 Agent 传）。
+      // 负向词是否可编辑由实时契约决定（workflowNegative 输入）；基线先关，
+      // 契约就绪后 comfyControls.negativeWritable 会把它打开。
       supportsNegativePrompt: false,
       supportsStream: false,
       qualityOptions: [],

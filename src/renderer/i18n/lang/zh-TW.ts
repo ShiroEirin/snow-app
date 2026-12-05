@@ -7934,4 +7934,55 @@ export const zhTW = {
   "projectCodebase.embedding.errorAt": "失敗於 {{time}}",
   "settings.systemLogsModuleFilter": "依模組篩選",
   "settings.systemLogsModuleAll": "全部模組",
+  // ---- ComfyUI 繪圖工作台 / 設定頁 ----
+  "rightPanel.aiDrawing.workflowRecommended": "推薦：{{value}}",
+  "rightPanel.aiDrawing.workflowRange": "允許範圍：{{range}}",
+  "rightPanel.aiDrawing.workflowTemplateValue": "模板 {{value}}",
+  "rightPanel.aiDrawing.workflowTemplateDefault": "沿用模板",
+  "rightPanel.aiDrawing.workflowContractRefBlocked":
+    "工作流參數還沒讀到，暫時只能提交純提示詞；請移除參考圖後重試，或點參數區的重新整理按鈕重新讀取",
+  "rightPanel.aiDrawing.workflowSize": "尺寸",
+  "rightPanel.aiDrawing.workflowSizeDefault": "預設 {{size}}",
+  "rightPanel.aiDrawing.workflowSizeNotAllowed":
+    "尺寸 {{size}} 不在目前工作流的候選清單裡，請重新選擇",
+  "rightPanel.aiDrawing.workflowContractLoading": "正在讀取工作流參數…",
+  "rightPanel.aiDrawing.workflowContractReload":
+    "重新讀取工作流參數（改過工作流檔案後點這裡）",
+  "rightPanel.aiDrawing.workflowContractUnavailable":
+    "讀不到工作流參數（ComfyUI 未啟動？），目前只提供提示詞；點擊重試",
+  "rightPanel.aiDrawing.workflowNegative": "負向詞",
+  "rightPanel.aiDrawing.workflowNegativeTemplate": "留空沿用模板：{{value}}",
+  "rightPanel.aiDrawing.seedPlaceholderWorkflowRandom": "留空隨機",
+  "rightPanel.aiDrawing.seedHintWorkflowRandom":
+    "留空時每次生成都用新的隨機種子（實際值見結果參數）；填寫則固定，便於重現",
+  "rightPanel.aiDrawing.workflowLastSeed": "本次種子 {{seed}}",
+  "rightPanel.aiDrawing.workflowPinSeedHint":
+    "填入種子欄；之後每次生成都用這個種子，便於重現或只改其他參數",
+  "rightPanel.aiDrawing.workflowPinSeed": "固定此種子",
+  "rightPanel.aiDrawing.workflowUnpinSeedHint": "清空種子欄，恢復每次隨機",
+  "rightPanel.aiDrawing.workflowUnpinSeed": "恢復隨機",
+  "settings.imagegenChannelComfyui": "ComfyUI（本機）",
+  "settings.imagegenProviderComfyui": "ComfyUI（本機）",
+  "settings.imagegenComfyCanvasError": "ComfyUI 畫布工作流清單讀取失敗",
+  "settings.imagegenComfyFound": "已找到工作流",
+  "settings.imagegenComfyEmpty": "ComfyUI 沒有畫布工作流，工作流庫也是空的。",
+  "settings.imagegenComfyConverted": "工作流已轉換",
+  "settings.imagegenToggleMissingWorkflow":
+    "啟用這條管道前，請先選擇一個 ComfyUI 工作流（並保留模型 ID）。",
+  "settings.imagegenLocalEndpointNoModels":
+    "沒有拉到模型清單：該端點可能不提供 /v1/models。若它是自建的 OpenAI 相容工作流端點，請確認 Base URL 以 /v1 結尾；若你想連本機 ComfyUI，改用「ComfyUI（原生直連）」管道 —— 那條路不需要模型清單。",
+  "settings.imagegenComfyPulling": "讀取中…",
+  "settings.imagegenComfyPull": "重新整理清單",
+  "settings.imagegenComfyWorkflow": "ComfyUI 工作流",
+  "settings.imagegenComfyPullHint":
+    "重新讀取 ComfyUI 的工作流目錄（/userdata/workflows）與本機工作流庫",
+  "settings.imagegenComfyPick": "選擇工作流…",
+  "settings.imagegenComfyHint":
+    "工作流名稱直接來自 ComfyUI 自己的目錄（/userdata/workflows），選取後自動轉成 API 格式 —— 不需要安裝任何橋接外掛。",
+  "settings.imagegenComfyModelIdHint":
+    "ComfyUI 管道的「模型」就是工作流名稱：選一個工作流，模型 ID 自動就是它。",
+  "settings.imagegenComfyPickModel": "選擇一個 ComfyUI 工作流…",
+  "settings.imagegenComfyWorkflowBound":
+    "已由上面的模型選擇綁定；留空則直接拿模型名稱當工作流識別。",
+  "settings.imagegenComfyParamMap": "參數對映",
 } satisfies Record<string, string>;
