@@ -147,7 +147,7 @@ pub fn derive_contract_with_policy(
             continue;
         };
         let current = value_at(graph, path);
-        let (value_type, schema) = classify(graph, path, current, &name);
+        let (value_type, schema) = classify(graph, object_info, path, current, &name);
         // 节点定义里的范围/枚举必须进契约：Agent 只看到 `integer` 只能猜，
         // 看到 `integer (min=1, max=10000)` 才能一次写对。
         let schema = with_node_bounds(schema, object_info, graph, path, &value_type);
@@ -357,6 +357,7 @@ fn is_moss_layout_node(graph: &Value, path: &str) -> bool {
 /// 类型判定：JSON 字符串会被解析为结构化类型，并生成子 schema。
 fn classify(
     graph: &Value,
+    object_info: Option<&Value>,
     path: &str,
     current: Option<&Value>,
     name: &str,
@@ -367,6 +368,22 @@ fn classify(
     // 已识别的布局节点使用稳定结构契约，不因模板为空串而退化成 string。
     if name == "layout" && is_moss_layout_node(graph, path) {
         return ("object".to_string(), Some(moss_layout_schema()));
+    }
+    // 节点声明优先于模板值：模板里 `cfg: 1` 恰好是整数，不代表这个输入是整数
+    // （KSampler 的 cfg 声明为 FLOAT）。按值定类型会把合法的 `cfg: 1.5` 判成
+    // 「must be integer」，而 4.5 这类模板值又会显示成 number，同一语义两种口径。
+    if matches!(current, None | Some(Value::Number(_))) {
+        if let Some(declared) = object_info
+            .and_then(|info| object_info_declaration(info, graph, path))
+            .and_then(|declaration| declaration.get(0))
+            .and_then(Value::as_str)
+        {
+            match declared {
+                "INT" => return ("integer".to_string(), None),
+                "FLOAT" => return ("number".to_string(), None),
+                _ => {}
+            }
+        }
     }
     let Some(value) = current else {
         return ("string".to_string(), None);
@@ -392,6 +409,41 @@ fn classify(
     }
 }
 
+/// 取某个语义路径在 `/object_info` 里的输入声明（`["INT", {...}]` 这种数组）。
+///
+/// 路径形如 `6.text` / `6.inputs.text`；`images.image_1` 这类带点号的输入名
+/// 必须整体保留，不能按点继续拆。先查 required，再查 optional。
+fn object_info_declaration<'a>(
+    object_info: &'a Value,
+    graph: &Value,
+    path: &str,
+) -> Option<&'a Value> {
+    let parts: Vec<&str> = path.split('.').collect();
+    let node_id = parts.first()?;
+    let class_type = graph
+        .get(*node_id)
+        .and_then(|node| node.get("class_type"))
+        .and_then(Value::as_str)?;
+    let input_name = if parts
+        .get(1)
+        .map(|part| part.eq_ignore_ascii_case("inputs"))
+        .unwrap_or(false)
+    {
+        parts.get(2..)?.join(".")
+    } else {
+        parts.get(1..)?.join(".")
+    };
+    let input = object_info.get(class_type)?.get("input")?;
+    input
+        .get("required")
+        .and_then(|required| required.get(&input_name))
+        .or_else(|| {
+            input
+                .get("optional")
+                .and_then(|optional| optional.get(&input_name))
+        })
+}
+
 /// 把 `/object_info` 里的数值范围 / 枚举并入契约 schema。
 ///
 /// 只补「节点明确声明」的信息；缺定义时保持原样，不猜范围。
@@ -405,32 +457,7 @@ fn with_node_bounds(
     let Some(info) = object_info else {
         return schema;
     };
-    let parts: Vec<&str> = path.split('.').collect();
-    let Some(node_id) = parts.first() else {
-        return schema;
-    };
-    let Some(class_type) = graph
-        .get(*node_id)
-        .and_then(|node| node.get("class_type"))
-        .and_then(Value::as_str)
-    else {
-        return schema;
-    };
-    let input_name = if parts
-        .get(1)
-        .map(|part| part.eq_ignore_ascii_case("inputs"))
-        .unwrap_or(false)
-    {
-        parts[2..].join(".")
-    } else {
-        parts[1..].join(".")
-    };
-    let Some(declaration) = info
-        .get(class_type)
-        .and_then(|node| node.get("input"))
-        .and_then(|input| input.get("required"))
-        .and_then(|required| required.get(&input_name))
-    else {
+    let Some(declaration) = object_info_declaration(info, graph, path) else {
         return schema;
     };
     // COMBO：`[["euler", "dpmpp_2m"]]`
@@ -1228,6 +1255,46 @@ mod tests {
             "/tests/fixtures/moss-image-layout.api.json"
         )))
         .unwrap()
+    }
+
+    /// 模板值恰好是整数不代表输入是整数：`KSampler.cfg` 声明为 FLOAT，
+    /// 模板里写成 `1` 时以前会把契约定成 integer，导致合法的 `cfg: 1.5`
+    /// 在提交前被判为「must be integer」（真机 qwen-image-2.1-edit 即如此）。
+    #[test]
+    fn node_declared_float_overrides_integer_template_value() {
+        let graph = json!({
+            "8": { "class_type": "KSampler", "inputs": { "seed": 42, "cfg": 1, "steps": 25 } }
+        });
+        let object_info = json!({
+            "KSampler": {
+                "input": {
+                    "required": {
+                        "seed": ["INT", { "min": 0, "max": 1_000_000u64 }],
+                        "cfg": ["FLOAT", { "min": 0.0, "max": 100.0, "step": 0.1 }],
+                        "steps": ["INT", { "min": 1, "max": 10000 }]
+                    }
+                }
+            }
+        });
+
+        let contract = derive_contract(&graph, Some(&object_info), None);
+        let cfg = contract
+            .inputs
+            .iter()
+            .find(|input| input.name == "cfg")
+            .expect("cfg input");
+        assert_eq!(cfg.value_type, "number", "cfg is declared FLOAT");
+        assert_eq!(
+            cfg.schema.as_ref().expect("cfg schema")["multipleOf"],
+            json!(0.1)
+        );
+
+        let steps = contract
+            .inputs
+            .iter()
+            .find(|input| input.name == "steps")
+            .expect("steps input");
+        assert_eq!(steps.value_type, "integer");
     }
 
     #[test]

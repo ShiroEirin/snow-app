@@ -1623,13 +1623,27 @@ fn comfyui_effective_controls(
                     Some(channel_default)
                 }
             });
-        match default_size {
-            Some(size) => text.push_str(&format!(
-                "; omitting `size` uses the model default {size} (not the template size)"
-            )),
-            None => text.push_str(
-                "; omitting `size` keeps the workflow's own width/height",
-            ),
+        // 工作流根本没有可写尺寸输入（例如图编辑跟随参考图尺寸）时，说「省略
+        // size 用模型默认尺寸」是错的：那个默认尺寸根本写不进去。
+        let size_writable = ["width", "height"].into_iter().all(|name| {
+            contract
+                .inputs
+                .iter()
+                .any(|input| input.name == name && input.exposed && input.exposure != "locked")
+        });
+        if !size_writable {
+            text.push_str(
+                "; this workflow has no writable width/height input, so `size` is ignored and the workflow decides the output dimensions",
+            );
+        } else {
+            match default_size {
+                Some(size) => text.push_str(&format!(
+                    "; omitting `size` uses the model default {size} (not the template size)"
+                )),
+                None => text.push_str(
+                    "; omitting `size` keeps the workflow's own width/height",
+                ),
+            }
         }
         Some(text)
     }

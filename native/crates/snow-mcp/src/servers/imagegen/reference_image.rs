@@ -48,7 +48,7 @@ fn parse_reference_image_items(
     for item in items {
         // path 引用：服务端按 upload 相对路径读取文件（参考图引用块形式）
         if let Some(path) = item.get("path").and_then(Value::as_str) {
-            let image = load_reference_image_from_path(path, item, database_path)?;
+            let image = load_reference_image_from_path(path, database_path)?;
             images.push(image);
             continue;
         }
@@ -192,7 +192,6 @@ pub(crate) fn parse_mask(
 ///   目录下的文件；拒绝路径穿越（`..`），防止相对路径逃逸出 upload 目录。
 fn load_reference_image_from_path(
     path: &str,
-    item: &Value,
     database_path: &Path,
 ) -> napi::Result<ReferenceImage> {
     const MAX_BASE64_LEN: usize = 20 * 1024 * 1024; // 20MB base64
@@ -244,34 +243,43 @@ fn load_reference_image_from_path(
         ));
     }
 
-    let mime_type = item
-        .get("mimeType")
-        .and_then(Value::as_str)
-        .filter(|value| value.starts_with("image/"))
-        .map(str::to_string)
-        .unwrap_or_else(|| mime_for_path(&normalized));
+    // `path` 允许任意绝对路径（绘画台要能从图库外选图）。只校验大小是不够的：
+    // 不校验内容就成了一条「把本机任意文件读出来再上传」的通道。这里只放行
+    // 真正的图片字节，并让文件头决定 MIME（调用方声明的 mimeType 可能是错的）。
+    let mime_type = detect_image_mime(&bytes).ok_or_else(|| {
+        Error::new(
+            Status::InvalidArg,
+            format!(
+                "Reference image \"{path}\" is not a recognized image file (expected PNG, JPEG, GIF, WEBP or BMP)"
+            ),
+        )
+    })?;
     use base64::Engine;
     let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
-    Ok(ReferenceImage { data, mime_type })
+    Ok(ReferenceImage {
+        data,
+        mime_type: mime_type.to_string(),
+    })
 }
 
-/// 按文件扩展名推断图片 MIME 类型（与 `images.rs` 的推断保持一致）。
-fn mime_for_path(path: &str) -> String {
-    match path
-        .rsplit('.')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "png" => "image/png".to_string(),
-        "jpg" | "jpeg" => "image/jpeg".to_string(),
-        "gif" => "image/gif".to_string(),
-        "webp" => "image/webp".to_string(),
-        "bmp" => "image/bmp".to_string(),
-        "svg" => "image/svg+xml".to_string(),
-        _ => "image/png".to_string(),
+/// 按文件头识别图片格式（只认 ComfyUI / 各家接口真正能消费的几类）。
+fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some("image/png");
     }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.starts_with(b"BM") {
+        return Some("image/bmp");
+    }
+    None
 }
 
 pub(crate) fn decode_base64(data: &str) -> napi::Result<Vec<u8>> {
@@ -309,4 +317,33 @@ pub(crate) fn emit_partial(on_chunk: &BashStreamCallback, index: usize, mime_typ
         },
         ThreadsafeFunctionCallMode::NonBlocking,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::detect_image_mime;
+
+    /// 参考图 `path` 接受任意绝对路径，所以必须按内容认图：否则它就成了
+    /// 「把本机任意文件读出来再上传」的通道。
+    #[test]
+    fn detects_real_image_headers() {
+        assert_eq!(
+            detect_image_mime(b"\x89PNG\r\n\x1a\nrest"),
+            Some("image/png")
+        );
+        assert_eq!(detect_image_mime(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("image/jpeg"));
+        assert_eq!(detect_image_mime(b"GIF89a...."), Some("image/gif"));
+        assert_eq!(
+            detect_image_mime(b"RIFF\x00\x00\x00\x00WEBPVP8 "),
+            Some("image/webp")
+        );
+        assert_eq!(detect_image_mime(b"BM1234"), Some("image/bmp"));
+    }
+
+    #[test]
+    fn rejects_non_image_payloads() {
+        assert_eq!(detect_image_mime(b"{\"secret\": \"token\"}"), None);
+        assert_eq!(detect_image_mime(b"hello world"), None);
+        assert_eq!(detect_image_mime(b""), None);
+    }
 }

@@ -1628,19 +1628,30 @@ pub fn library_dir() -> Result<std::path::PathBuf> {
 /// 把「逻辑标识」解析为磁盘上的工作流文件。
 ///
 /// 依次尝试：
-/// 1. 直接可用的绝对/相对路径（老配置兼容）；
+/// 1. 绝对路径（必须是 `.json`，且拒绝 `..` 穿越）；
 /// 2. 工作流库内的文件名（`anima-t2i.api.json`）；
 /// 3. 工作流库内自动补后缀（`anima-t2i` → `.api.json` / `.json`）。
 ///
 /// 返回 `None` 表示这不是本地文件标识（可能是 ComfyUI 画布工作流名，由调用方走 API 拉取）。
+///
+/// 绝对路径不锁死在库目录（老配置与用户自备工作流要用），改由
+/// `read_workflow_text` 校验内容必须是 API 格式工作流 —— 只读工具不能变成
+/// 「读本机任意 JSON」的通道。
 pub fn resolve_workflow_path(identifier: &str) -> Option<std::path::PathBuf> {
     let trimmed = identifier.trim();
     if trimmed.is_empty() || trimmed.starts_with('{') {
         return None;
     }
+    if trimmed.contains("..") {
+        return None;
+    }
     let direct = std::path::PathBuf::from(trimmed);
-    if direct.is_file() {
-        return Some(direct);
+    if direct.is_absolute() {
+        return if trimmed.ends_with(".json") && direct.is_file() {
+            Some(direct)
+        } else {
+            None
+        };
     }
     let dir = library_dir().ok()?;
     let mut candidates = vec![dir.join(trimmed)];
@@ -1648,6 +1659,24 @@ pub fn resolve_workflow_path(identifier: &str) -> Option<std::path::PathBuf> {
         candidates.push(dir.join(format!("{trimmed}{suffix}")));
     }
     candidates.into_iter().find(|path| path.is_file())
+}
+
+/// 读到的内容必须像 ComfyUI API 格式工作流：对象，且至少一个节点声明了
+/// `class_type`。
+///
+/// `comfyui-describe` / `comfyui-validate` 是免审批的只读工具，不做形状校验
+/// 的话，本机任意 JSON（含密钥的配置文件）都能被读进来并回显到契约的
+/// `example` 字段里。
+fn looks_like_api_workflow(text: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        return false;
+    };
+    let Some(nodes) = value.as_object() else {
+        return false;
+    };
+    nodes
+        .values()
+        .any(|node| node.get("class_type").and_then(Value::as_str).is_some())
 }
 
 /// 读取工作流：内联 JSON 文本，或逻辑标识 / 路径（有大小上限、扩展名受限）。
@@ -1662,7 +1691,7 @@ pub fn read_workflow_text(raw: &str) -> Result<String> {
     }
     let path = resolve_workflow_path(raw).ok_or_else(|| {
         Error::from_reason(format!(
-            "ComfyUI workflow \"{raw}\" was not found in the workflow library ({}). Bind it by file name from the workflow picker, or pass an absolute .json path.",
+            "ComfyUI workflow \"{raw}\" was not found in the workflow library ({}). Bind it by file name from the workflow picker, or copy the .json into that directory.",
             library_dir()
                 .map(|dir| dir.join("").to_string_lossy().to_string())
                 .unwrap_or_else(|_| "unknown directory".to_string())
@@ -1680,11 +1709,19 @@ pub fn read_workflow_text(raw: &str) -> Result<String> {
             metadata.len()
         )));
     }
-    std::fs::read_to_string(&path).map_err(|error| {
+    let text = std::fs::read_to_string(&path).map_err(|error| {
         Error::from_reason(format!(
             "Failed to read ComfyUI workflow file \"{display}\": {error}"
         ))
-    })
+    })?;
+    // 绝对路径允许指向库外，但内容必须是工作流本身：只读工具不能变成
+    // 「读本机任意 JSON」的通道。
+    if !looks_like_api_workflow(&text) {
+        return Err(Error::from_reason(format!(
+            "ComfyUI workflow file \"{display}\" is not an API-format workflow (expected a JSON object mapping node ids to nodes with `class_type`). Export it from ComfyUI's \"Save (API Format)\" or pick a workflow from the library."
+        )));
+    }
+    Ok(text)
 }
 
 /// 把 `size` 同步进布局文档：调用方不该被要求手动保持三处尺寸一致。
@@ -2506,6 +2543,19 @@ mod tests {
         let layout: Value = serde_json::from_str(layout_text).unwrap();
         assert_eq!(layout["width"], json!(1024));
         assert_eq!(layout["height"], json!(768));
+    }
+
+    /// 绝对路径允许指向库外，但内容必须是 API 格式工作流：否则免审批的
+    /// `comfyui-describe` 就能把本机任意 JSON（比如带密钥的配置）读进契约。
+    #[test]
+    fn rejects_files_that_are_not_api_workflows() {
+        assert!(looks_like_api_workflow(
+            r#"{"3":{"class_type":"KSampler","inputs":{"seed":1}}}"#
+        ));
+        assert!(!looks_like_api_workflow(r#"{"apiKey":"secret"}"#));
+        assert!(!looks_like_api_workflow(r#"{"nodes":[]}"#));
+        assert!(!looks_like_api_workflow("not json"));
+        assert!(!looks_like_api_workflow("[1,2,3]"));
     }
 
     #[test]

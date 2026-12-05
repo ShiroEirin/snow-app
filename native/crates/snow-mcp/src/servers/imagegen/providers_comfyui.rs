@@ -627,6 +627,37 @@ impl ImageGenService {
     }
 }
 
+/// 默认尺寸无法完全落到工作流时产生的告警。
+///
+/// - width/height **都没有**可写目标：工作流自己决定尺寸，返回空（不产生噪音）；
+/// - 只有一侧有目标：提示另一侧不会生效（部分生效比完全不生效更容易误导）。
+fn size_warning_messages(
+    param_map: &HashMap<String, Vec<String>>,
+    width: u64,
+    height: u64,
+) -> Vec<String> {
+    let has_target = |semantic: &str| -> bool {
+        param_map
+            .get(semantic)
+            .map(|paths| !paths.is_empty())
+            .unwrap_or(false)
+    };
+    let width_ok = has_target("width");
+    let height_ok = has_target("height");
+    if !width_ok && !height_ok {
+        return Vec::new();
+    }
+    let mut messages = Vec::new();
+    for (semantic, ok) in [("width", width_ok), ("height", height_ok)] {
+        if !ok {
+            messages.push(format!(
+                "size {width}x{height} only partially applies: `{semantic}` has no target in this workflow"
+            ));
+        }
+    }
+    messages
+}
+
 /// 收集「不允许任何别名写入」的目标路径：
 /// - `paramMap` 空数组显式关闭的语义（锁住推导出的原目标）；
 /// - exposure 为 locked 的语义（paramMap 目标优先，否则推导目标）。
@@ -1071,19 +1102,9 @@ async fn run_comfyui_request(
         }
     }
     // 默认尺寸（非显式）写不进图时只告警；显式请求由下面的 ensure 直接拒绝。
+    // 工作流**完全没有**尺寸输入（编辑/放大类）时静默跳过：尺寸本就不归它管。
     if !explicit_size && sync_size {
-        for semantic in ["width", "height"] {
-            let disabled = param_map
-                .get(semantic)
-                .map(|paths| paths.is_empty())
-                .unwrap_or(true);
-            if disabled {
-                warnings.push(format!(
-                    "default size {width}x{height} cannot be written (`{semantic}` has no target); \
-                     the workflow keeps its template size and the layout may be out of sync"
-                ));
-            }
-        }
+        warnings.extend(size_warning_messages(param_map, width, height));
     }
     // 尺寸解析通过不代表真的写进图：paramMap 关闭（`width: []`）、路径拼错或
     // 目标输入不存在时，注入会静默跳过并继续按模板尺寸执行。**显式**请求必须
@@ -1259,6 +1280,7 @@ async fn run_comfyui_request(
     let (references, used_preview) = match wait_comfyui_history(
         client,
         &prompt_id,
+        client_id,
         timeout_secs,
         cancel_token.as_ref(),
         runtime_cancel,
@@ -1769,10 +1791,30 @@ fn queue_client_id(entry: &Value) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
+/// 队列（running + pending）里是否还能找到这个任务。
+///
+/// 与清理逻辑同源：优先按 prompt_id，其次按 client_id（提交响应丢失时只有它）。
+fn queue_tracks_prompt(queue: &Value, prompt_id: &str, client_id: &str) -> bool {
+    for key in ["queue_running", "queue_pending"] {
+        let Some(items) = queue.get(key).and_then(Value::as_array) else {
+            continue;
+        };
+        for entry in items {
+            if queue_prompt_id(entry) == Some(prompt_id)
+                || queue_client_id(entry) == Some(client_id)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// 轮询 `GET /history/{prompt_id}` 直到任务完成，返回 outputs 里收集到的图片引用。
 async fn wait_comfyui_history(
     client: &ComfyUiClient,
     prompt_id: &str,
+    client_id: &str,
     timeout_secs: Option<u64>,
     cancel_token: Option<&CancellationToken>,
     runtime_token: Option<&CancellationToken>,
@@ -1783,6 +1825,10 @@ async fn wait_comfyui_history(
             .max(MIN_WAIT_SECS),
     );
     let deadline = Instant::now() + total;
+    // ComfyUI 重启/重载期间 /history 会短暂不可用，但任务可能还在队列里。
+    let mut history_failures = 0usize;
+    // 连续多次「history 没有 + 队列也没有」才判定任务丢失，避免提交瞬间的竞态。
+    let mut absent_streak = 0usize;
 
     loop {
         if user_cancelled(cancel_token, runtime_token) {
@@ -1798,7 +1844,20 @@ async fn wait_comfyui_history(
                     "ComfyUI generation cancelled by user (prompt_id={prompt_id})"
                 )));
             }
-            result = client.history(prompt_id) => result?,
+            result = client.history(prompt_id) => match result {
+                Ok(body) => {
+                    history_failures = 0;
+                    body
+                }
+                Err(error) => {
+                    history_failures += 1;
+                    if history_failures >= 3 {
+                        return Err(error);
+                    }
+                    tokio::time::sleep(POLL_INTERVAL).await;
+                    continue;
+                }
+            },
         };
         // 完成后的 entry 形如 {outputs: {...}, status: {status_str: "success", completed: true}}；
         // 未完成时 /history 里根本看不到该 prompt_id。
@@ -1809,6 +1868,26 @@ async fn wait_comfyui_history(
                 }
                 return Ok(workflow::collect_output_images(entry.get("outputs")));
             }
+        }
+
+        // 既不在 history、又不在队列：引擎重启或队列被清空后任务已经不存在。
+        // 继续等只会等到超时（几分钟），不如立刻给出可操作的结论。
+        match client.queue().await {
+            Ok(queue) => {
+                if queue_tracks_prompt(&queue, prompt_id, client_id) {
+                    absent_streak = 0;
+                } else {
+                    absent_streak += 1;
+                    if absent_streak >= 3 {
+                        return Err(generic_error(format!(
+                            "ComfyUI lost the task (prompt_id={prompt_id}): it is neither queued nor finished. \
+                             The engine was probably restarted or its queue was cleared; resubmit the request."
+                        )));
+                    }
+                }
+            }
+            // 队列查询失败不等于任务丢失，保持等待。
+            Err(_) => absent_streak = 0,
         }
 
         if Instant::now() >= deadline {
@@ -1824,6 +1903,49 @@ async fn wait_comfyui_history(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 工作流没有尺寸输入（图编辑跟随参考图、放大类）时不该产生任何告警：
+    /// 尺寸本来就不归它管，逐语义各报一条只会在每次出图时刷噪音。
+    #[test]
+    fn size_warnings_are_silent_when_workflow_has_no_size_slots() {
+        let empty: HashMap<String, Vec<String>> = HashMap::new();
+        assert!(size_warning_messages(&empty, 1024, 1024).is_empty());
+
+        let disabled: HashMap<String, Vec<String>> = [
+            ("width".to_string(), Vec::new()),
+            ("height".to_string(), Vec::new()),
+        ]
+        .into_iter()
+        .collect();
+        assert!(size_warning_messages(&disabled, 1024, 1024).is_empty());
+    }
+
+    #[test]
+    fn size_warnings_mention_only_the_missing_semantic() {
+        let map: HashMap<String, Vec<String>> =
+            [("width".to_string(), vec!["6.width".to_string()])]
+                .into_iter()
+                .collect();
+        let messages = size_warning_messages(&map, 1328, 1328);
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(
+            messages[0].contains("`height` has no target"),
+            "{messages:?}"
+        );
+    }
+
+    /// 任务既不在 history 又不在队列时，等待阶段要能立刻判定「丢了」，
+    /// 而不是干等到超时。这里覆盖队列侧判据（running / pending / client_id）。
+    #[test]
+    fn queue_tracking_detects_running_and_pending_by_prompt_or_client() {
+        let queue = json!({
+            "queue_running": [[1, "p-1", {}, { "client_id": "c-1" }, []]],
+            "queue_pending": [[2, "p-2", {}, { "client_id": "c-2" }, []]]
+        });
+        assert!(queue_tracks_prompt(&queue, "p-1", "other"));
+        assert!(queue_tracks_prompt(&queue, "unknown", "c-2"));
+        assert!(!queue_tracks_prompt(&queue, "p-9", "c-9"));
+    }
 
     /// 提交图里读不到的值不能标成「生效」：params 里请求了也不行。
     #[test]

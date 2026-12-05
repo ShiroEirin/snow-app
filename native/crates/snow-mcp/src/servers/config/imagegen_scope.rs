@@ -215,6 +215,23 @@ pub(crate) fn execute_imagegen_scope(tool_name: &str, args: &Value) -> napi::Res
                     "value must be an object like {channels: [...]} or {<channelId>: {...}}",
                 ));
             }
+            // `key` 指定渠道时，value 直接当作该渠道的覆盖对象。此前这里完全忽略
+            // key：`value={models:[...]}` 会被当成一个叫 "models" 的渠道 → 循环里
+            // 因值不是对象被跳过 → 仍然写盘并返回成功（静默空写）。
+            let mut value = value;
+            if let Some(key_hint) = args
+                .get("key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|key| !key.is_empty())
+            {
+                let has_global_field = ["channels", "maxConcurrentImages", "timeoutSecs", "executionMode"]
+                    .iter()
+                    .any(|field| value.get(*field).is_some());
+                if !has_global_field && value.get(key_hint).is_none() {
+                    value = json!({ key_hint: value });
+                }
+            }
 
             // 先迁移存储为 channels 数组格式
             let mut settings = migrate_imagegen_channels(&load_imagegen_settings_value()?);
@@ -276,8 +293,24 @@ pub(crate) fn execute_imagegen_scope(tool_name: &str, args: &Value) -> napi::Res
                     .cloned()
                     .unwrap_or_default();
                 for (key, override_value) in value_map {
-                    if key == "channels" || !override_value.is_object() {
+                    // 全局字段不是渠道覆盖对象，已在上面单独读取。
+                    if key == "channels"
+                        || matches!(
+                            key.as_str(),
+                            "maxConcurrentImages" | "timeoutSecs" | "executionMode"
+                        )
+                    {
                         continue;
+                    }
+                    if !override_value.is_object() {
+                        // 以前这里是静默 continue：值不是对象时跳过，但仍照常写盘
+                        // 并返回成功，调用方会以为改生效了。
+                        return Err(Error::new(
+                            Status::InvalidArg,
+                            format!(
+                                "imagegen set: \"{key}\" must be an object describing a channel override (for example {{\"<channelId>\": {{\"models\": [...]}}}}); to replace every channel use {{\"channels\": [...]}}"
+                            ),
+                        ));
                     }
                     // 协议类型键（{openai:{...}} / {gemini:{...}} / {comfyui:{...}}）
                     // 按 provider 匹配已有渠道，其余键按渠道 id / 名称匹配。
@@ -292,16 +325,7 @@ pub(crate) fn execute_imagegen_scope(tool_name: &str, args: &Value) -> napi::Res
                                 .map(|provider| provider.eq_ignore_ascii_case(protocol))
                                 .unwrap_or(false)
                         } else {
-                            channel
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .map(|id| id == key.as_str())
-                                .unwrap_or(false)
-                                || channel
-                                    .get("name")
-                                    .and_then(Value::as_str)
-                                    .map(|name| name == key.as_str())
-                                    .unwrap_or(false)
+                            channel_matches_key(channel, key)
                         };
                         if matches {
                             let mut merged = channel.clone();
@@ -327,6 +351,11 @@ pub(crate) fn execute_imagegen_scope(tool_name: &str, args: &Value) -> napi::Res
                             }
                             *channel = merged;
                             merged_any = true;
+                            // 协议键（{comfyui:{...}}）可能命中多个同协议渠道：只改
+                            // 第一个。以前没有 break，多渠道时会被同一份配置全部覆盖。
+                            if protocol_provider.is_some() {
+                                break;
+                            }
                         }
                     }
                     if !merged_any {
@@ -418,6 +447,23 @@ fn new_channel_from_override(
         map.entry("name".to_string()).or_insert_with(|| json!(""));
     }
     new_channel
+}
+
+/// 渠道 id / 名称是否匹配覆盖键（大小写不敏感）。
+///
+/// 读取（action=get）一直是不敏感匹配；写入以前用 `==`，`{ComfyUI-Local: {...}}`
+/// 匹配不上已有渠道就会凭空新建一个（默认 `provider: openai`）渠道。
+fn channel_matches_key(channel: &Value, key: &str) -> bool {
+    channel
+        .get("id")
+        .and_then(Value::as_str)
+        .map(|id| id.eq_ignore_ascii_case(key))
+        .unwrap_or(false)
+        || channel
+            .get("name")
+            .and_then(Value::as_str)
+            .map(|name| name.eq_ignore_ascii_case(key))
+            .unwrap_or(false)
 }
 
 /// 渠道 `models` 数组的深合并（按模型 id 逐项合并字段）。
@@ -715,6 +761,14 @@ mod tests {
         assert_eq!(items[0].get("defaultSize"), None);
         assert_eq!(items[1]["workflow"].as_str(), Some("b.json"));
         assert_eq!(items[1]["defaultSize"].as_str(), Some("1024x1024"));
+    }
+
+    #[test]
+    fn matches_channel_id_and_name_case_insensitively() {
+        let channel = json!({ "id": "ComfyUI-Local", "name": "本地 ComfyUI" });
+        assert!(channel_matches_key(&channel, "comfyui-local"));
+        assert!(channel_matches_key(&channel, "本地 comfyui"));
+        assert!(!channel_matches_key(&channel, "other"));
     }
 
     #[test]
