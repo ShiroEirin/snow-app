@@ -6258,7 +6258,55 @@ export const zhCN = {
     "生成失败，可调整提示词或参数后重试；若持续失败请查看下方错误详情。",
   "rightPanel.aiDrawing.cancel": "取消",
   "rightPanel.aiDrawing.cancelHint":
-    "放弃等待并丢弃本次结果（后台请求会继续完成，但结果将被忽略）",
+    "取消当前生成：排队中的任务会被移除，运行中的任务会让引擎按任务中断",
+  "rightPanel.aiDrawing.stopping": "正在停止…",
+  "rightPanel.aiDrawing.stoppingHint": "已请求取消，等待后端确认清理结果",
+  "rightPanel.aiDrawing.cancelOutcome.interrupted":
+    "已中断：引擎接受了定向取消，GPU 已释放",
+  "rightPanel.aiDrawing.cancelOutcome.removedFromQueue":
+    "已从队列移除：任务还没开始执行就被删掉了",
+  "rightPanel.aiDrawing.cancelOutcome.alreadyFinished":
+    "取消前任务已经结束，结果（若有）已在图库历史里",
+  "rightPanel.aiDrawing.cancelOutcome.engineStillRunning":
+    "Snow 已停止等待，但这个引擎版本不支持按任务取消，任务仍在引擎里运行",
+  "rightPanel.aiDrawing.cancelOutcome.unknown": "已停止等待；清理结果：",
+  "rightPanel.aiDrawing.cancelOutcome.dismiss": "关闭",
+  "rightPanel.aiDrawing.layout.field": "布局",
+  "rightPanel.aiDrawing.layout.stateCustom": "自定义布局 · {{count}} 个区块",
+  "rightPanel.aiDrawing.layout.stateTemplate": "使用工作流模板布局",
+  "rightPanel.aiDrawing.layout.edit": "编辑布局",
+  "rightPanel.aiDrawing.layout.useTemplate": "改用模板",
+  "rightPanel.aiDrawing.layout.title": "布局编辑",
+  "rightPanel.aiDrawing.layout.canvasTab": "画布",
+  "rightPanel.aiDrawing.layout.canvasHint":
+    "在空白处拖拽新建框；拖框体移动，拖角柄缩放",
+  "rightPanel.aiDrawing.layout.addItem": "添加条目",
+  "rightPanel.aiDrawing.layout.removeItem": "删除条目",
+  "rightPanel.aiDrawing.layout.fieldLabel": "类型",
+  "rightPanel.aiDrawing.layout.fieldCaption": "描述",
+  "rightPanel.aiDrawing.layout.fieldText": "文字内容",
+  "rightPanel.aiDrawing.layout.fieldBox": "坐标 [x1, y1, x2, y2]",
+  "rightPanel.aiDrawing.layout.vertical": "竖排",
+  "rightPanel.aiDrawing.layout.valid": "布局有效",
+  "rightPanel.aiDrawing.layout.cancel": "取消",
+  "rightPanel.aiDrawing.layout.apply": "应用",
+  "rightPanel.aiDrawing.layout.jsonApply": "应用 JSON",
+  "rightPanel.aiDrawing.layout.jsonInvalid": "JSON 无效",
+  "rightPanel.aiDrawing.layout.label.object": "物件",
+  "rightPanel.aiDrawing.layout.label.text": "文字",
+  "rightPanel.aiDrawing.layout.label.character": "角色",
+  "rightPanel.aiDrawing.layout.err.empty": "至少需要一个条目",
+  "rightPanel.aiDrawing.layout.err.badBox":
+    "第 {{index}} 个条目的坐标必须是 4 个整数",
+  "rightPanel.aiDrawing.layout.err.boxOrder":
+    "第 {{index}} 个条目：左上角必须小于右下角",
+  "rightPanel.aiDrawing.layout.err.boxBounds":
+    "第 {{index}} 个条目的框超出画布",
+  "rightPanel.aiDrawing.layout.err.textRequired":
+    "第 {{index}} 个条目是文字类型，必须填写内容",
+  "rightPanel.aiDrawing.layout.err.captionOrText":
+    "第 {{index}} 个条目需要描述或文字内容",
+  "rightPanel.aiDrawing.layout.err.unknown": "布局无效",
   "rightPanel.aiDrawing.streamOffCount": "数量大于 1 时不支持流式预览",
   "rightPanel.aiDrawing.streamOffRef": "图生图不支持流式预览",
   "rightPanel.aiDrawing.examplesTitle": "试试这些",

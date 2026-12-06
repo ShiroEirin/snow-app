@@ -554,7 +554,8 @@ impl ImageGenService {
                     }
                 }
                 Err(error) => {
-                    let message = error.to_string();
+                    // reason 而非 Display，避免把 "GenericFailure, " 状态前缀拼进用户可见文本。
+                    let message = error.reason.clone();
                     eprintln!(
                         "[imagegen] ComfyUI request {}/{requests} failed: {message}",
                         index + 1
@@ -1278,7 +1279,7 @@ async fn run_comfyui_request(
     let prompt_id = client.submit_prompt(&graph, client_id).await?;
     cleanup_guard.set_prompt_id(&prompt_id);
     // --- d. 轮询 history（可被用户取消） ---
-    let (references, used_preview) = match wait_comfyui_history(
+    let media = match wait_comfyui_history(
         client,
         &prompt_id,
         client_id,
@@ -1290,36 +1291,67 @@ async fn run_comfyui_request(
     {
         Ok(result) => result,
         Err(error) => {
-            // 只清理自己提交的 prompt：排队中删队列，运行中才中断。
+            // 只清理自己提交的 prompt：排队中删队列，运行中定向取消。
             // 查询失败不构成全局中断的理由（那会误伤别人的任务）。
             let cleanup = cleanup_comfyui_task(client, Some(&prompt_id), client_id).await;
             cleanup_guard.disarm();
             return Err(generic_error(format!(
-                "{error} (cleanup: {})",
+                // 用 reason 而不是 Display：后者是 "{status:?}, {reason}"，层层包装后
+                // 用户会看到 "GenericFailure, GenericFailure, ..."。
+                "{} (cleanup: {})",
+                error.reason,
                 cleanup.as_str()
             )));
         }
     };
-    if used_preview {
+    if media.used_preview {
         warnings.push(
             "workflow has no SaveImage node; returned PreviewImage (temp) files instead"
                 .to_string(),
         );
     }
-    if references.is_empty() {
-        cleanup_guard.disarm();
-        let mut message = format!(
-            "ComfyUI workflow finished (prompt_id={prompt_id}) without any image output; make sure the workflow contains a SaveImage / PreviewImage node."
+    if media.from_gifs_key {
+        warnings.push(
+            "workflow wrote its animation to the `gifs` key (VideoHelperSuite); collected it as an image"
+                .to_string(),
         );
+    }
+    // 视频不回传：只报文件名，别把 mp4 当 PNG 塞给 UI。
+    let video_names = media
+        .videos
+        .iter()
+        .filter_map(|reference| reference.get("filename").and_then(Value::as_str))
+        .collect::<Vec<_>>();
+    if !video_names.is_empty() {
+        warnings.push(format!(
+            "workflow also produced {} video file(s) ({}); video output is not downloaded by this version — open it from ComfyUI's output folder",
+            video_names.len(),
+            video_names.join(", ")
+        ));
+    }
+    if media.images.is_empty() {
+        cleanup_guard.disarm();
+        let mut message = if video_names.is_empty() {
+            format!(
+                "ComfyUI workflow finished (prompt_id={prompt_id}) without any image output; make sure the workflow contains a SaveImage / PreviewImage node."
+            )
+        } else {
+            format!(
+                "ComfyUI workflow finished (prompt_id={prompt_id}) but produced only video output ({}); \
+                 this version returns images only, so open the video from ComfyUI's output folder.",
+                video_names.join(", ")
+            )
+        };
         if !warnings.is_empty() {
             message.push_str(&format!(" Warnings: {}", warnings.join(" | ")));
         }
         return Err(generic_error(message));
     }
+    let references = &media.images;
 
     // --- e. 取图 ---
     let mut blocks = Vec::with_capacity(references.len());
-    for reference in &references {
+    for reference in references {
         let filename = reference
             .get("filename")
             .and_then(Value::as_str)
@@ -1624,6 +1656,8 @@ fn user_cancelled(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CleanupOutcome {
     RemovedFromQueue,
+    /// 运行中被**定向**取消（`/api/jobs/{id}/cancel`），GPU 已释放。
+    Interrupted,
     LeftRunning,
     Absent,
     Failed,
@@ -1634,8 +1668,9 @@ impl CleanupOutcome {
     fn as_str(self) -> &'static str {
         match self {
             Self::RemovedFromQueue => "removed from queue",
+            Self::Interrupted => "interrupted (targeted cancel accepted by the engine)",
             Self::LeftRunning => {
-                "engine still running (targeted interrupt not attempted: engine version support unconfirmed)"
+                "engine still running (this engine has no per-job cancel route; global interrupt was NOT used so other jobs were not touched)"
             }
             Self::Absent => "not in queue (already finished or unknown)",
             Self::Failed => "cleanup request failed",
@@ -1704,9 +1739,10 @@ impl Drop for ComfyCleanupGuard {
 /// 尽力清理自己提交的任务，绝不误伤其它任务。
 ///
 /// - 排队中：只删除自己的 prompt；
-/// - 运行中且没有别人的任务在排队：才使用全局中断；
-/// - 运行中但别人在排队：**不中断**，返回 `LeftRunning`，让调用方如实告知
-///   用户「Snow 已停止等待，引擎任务仍在运行」；
+/// - 运行中：用 `/api/jobs/{id}/cancel` **定向**取消（引擎侧原子判定，不会误伤
+///   别人排在后面的任务）；老引擎没有这个路由时返回 `LeftRunning`，让调用方
+///   如实告知「Snow 已停止等待，引擎任务仍在运行」；
+/// - **绝不**用全局 `/interrupt` 兜底：那会把引擎里其它人的任务一起停掉；
 /// - 查不到 / 查询失败：`Absent` / `Unknown`，不猜。
 async fn cleanup_comfyui_task(
     client: &ComfyUiClient,
@@ -1772,10 +1808,23 @@ async fn cleanup_comfyui_task(
         };
     }
 
-    if running.iter().any(|entry| is_mine(*entry)) {
-        // 引擎是否支持定向中断未确认：不自动执行可能退化为全局中断的请求。
-        // 明确返回「Snow 已停止等待，引擎任务仍在运行」，不假装已停止。
-        return CleanupOutcome::LeftRunning;
+    if let Some(entry) = running.iter().find(|entry| is_mine(*entry)) {
+        // 定向取消：只解决「这条任务」，不会动引擎里其它人的工作。
+        let Some(actual_id) = queue_prompt_id(*entry).or(prompt_id) else {
+            return CleanupOutcome::LeftRunning;
+        };
+        return match client.cancel_job(actual_id).await {
+            Ok(crate::comfyui::client::CancelJobOutcome::Cancelled) => {
+                CleanupOutcome::Interrupted
+            }
+            // id 已知但已是终态：前一刻刚跑完，等价于「不在队列里」。
+            Ok(crate::comfyui::client::CancelJobOutcome::NoOp) => CleanupOutcome::Absent,
+            // 老引擎没有单任务取消路由：如实报告仍在运行，不升级成全局中断。
+            Ok(crate::comfyui::client::CancelJobOutcome::Unsupported) => {
+                CleanupOutcome::LeftRunning
+            }
+            Err(_) => CleanupOutcome::Failed,
+        };
     }
     CleanupOutcome::Absent
 }
@@ -1811,7 +1860,7 @@ fn queue_tracks_prompt(queue: &Value, prompt_id: &str, client_id: &str) -> bool 
     false
 }
 
-/// 轮询 `GET /history/{prompt_id}` 直到任务完成，返回 outputs 里收集到的图片引用。
+/// 轮询 `GET /history/{prompt_id}` 直到任务完成，返回按图片/视频分类后的产物。
 async fn wait_comfyui_history(
     client: &ComfyUiClient,
     prompt_id: &str,
@@ -1819,7 +1868,7 @@ async fn wait_comfyui_history(
     timeout_secs: Option<u64>,
     cancel_token: Option<&CancellationToken>,
     runtime_token: Option<&CancellationToken>,
-) -> napi::Result<(Vec<Value>, bool)> {
+) -> napi::Result<workflow::OutputMedia> {
     let total = Duration::from_secs(
         timeout_secs
             .unwrap_or(REQUEST_TIMEOUT_SECS)
@@ -1867,7 +1916,7 @@ async fn wait_comfyui_history(
                 if let Some(error) = workflow::entry_error(entry) {
                     return Err(generic_error(format!("ComfyUI workflow failed: {error}")));
                 }
-                return Ok(workflow::collect_output_images(entry.get("outputs")));
+                return Ok(workflow::collect_output_media(entry.get("outputs")));
             }
         }
 

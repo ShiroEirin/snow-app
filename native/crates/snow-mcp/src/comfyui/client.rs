@@ -271,7 +271,10 @@ impl ComfyUiClient {
         Ok(bytes.to_vec())
     }
 
-    /// `POST /interrupt`：中断当前执行（全局语义，ComfyUI 没有单任务中断）。
+    /// `POST /interrupt`：中断当前执行（**全局**语义，ComfyUI 没有单任务中断）。
+    ///
+    /// 只有用户明确要求「停掉引擎里正在跑的一切」时才该调用；按任务清理必须用
+    /// [`Self::cancel_job`]，否则会把别人排队的任务一起停掉。
     pub async fn interrupt(&self) -> Result<()> {
         let response = self
             .http
@@ -305,6 +308,67 @@ impl ComfyUiClient {
         }
         Ok(())
     }
+
+    /// `POST /api/jobs/{id}/cancel`：按任务定向取消（运行中中断 + 排队中出队）。
+    ///
+    /// 引擎侧 `_cancel_job_by_id` 用 `interrupt_if_running` 做**原子**判定：只解
+    /// 决「快照里这个 id 还在跑，但取消到达时可能已经换人」的竞态，所以不会误伤
+    /// 后来居上的其它任务。已结束/未知 id 是幂等 no-op（`{"cancelled": false}`）。
+    ///
+    /// 旧引擎没有这个路由 → `Unsupported`。调用方必须回退到「不中断」，
+    /// **绝不能**改用全局 `/interrupt`：那会把引擎里别人的任务一起停掉。
+    pub async fn cancel_job(&self, job_id: &str) -> Result<CancelJobOutcome> {
+        let job_id = job_id.trim();
+        if job_id.is_empty()
+            || !job_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(Error::new(
+                napi::Status::InvalidArg,
+                format!("ComfyUI job id \"{job_id}\" is not a plain prompt id"),
+            ));
+        }
+        let response = self
+            .http
+            .post(self.url(&format!("/api/jobs/{job_id}/cancel")))
+            .json(&json!({}))
+            .send()
+            .await
+            .map_err(|error| Error::from_reason(format!("ComfyUI job cancel failed: {error}")))?;
+        let status = response.status();
+        // 404 = 旧引擎没这个路由；405 = 路由存在但方法不对（同样是版本差异）。
+        if status.as_u16() == 404 || status.as_u16() == 405 {
+            return Ok(CancelJobOutcome::Unsupported);
+        }
+        if !status.is_success() {
+            let body: Value = response.json().await.unwrap_or_else(|_| json!({}));
+            return Err(api_error("ComfyUI job cancel failed", status.as_u16(), &body));
+        }
+        let body: Value = response.json().await.unwrap_or_else(|_| json!({}));
+        Ok(
+            if body
+                .get("cancelled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                CancelJobOutcome::Cancelled
+            } else {
+                CancelJobOutcome::NoOp
+            },
+        )
+    }
+}
+
+/// 单任务定向取消的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelJobOutcome {
+    /// 运行中或排队中，引擎已受理取消。
+    Cancelled,
+    /// id 已知但任务已是终态（前一刻刚跑完）→ 幂等 no-op，不是错误。
+    NoOp,
+    /// 引擎没有 `/api/jobs/{id}/cancel` 路由（旧版本）。
+    Unsupported,
 }
 
 /// 整段百分号编码（RFC 3986 unreserved 之外全部编码）。
@@ -417,6 +481,17 @@ mod tests {
     fn spawn_mock(
         routes: Vec<(&'static str, &'static str)>,
     ) -> (String, std::thread::JoinHandle<()>) {
+        let with_status: Vec<(&'static str, u16, &'static str)> = routes
+            .into_iter()
+            .map(|(path, body)| (path, 200u16, body))
+            .collect();
+        spawn_mock_status(with_status)
+    }
+
+    /// 可指定状态码的 mock（验证「旧引擎没有路由 → 404」这类版本差异）。
+    fn spawn_mock_status(
+        routes: Vec<(&'static str, u16, &'static str)>,
+    ) -> (String, std::thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
         let port = listener.local_addr().expect("mock addr").port();
         let expected = routes.len();
@@ -429,13 +504,13 @@ mod tests {
                 let _ = stream.read(&mut buffer);
                 let request = String::from_utf8_lossy(&buffer);
                 let path = request.split_whitespace().nth(1).unwrap_or("/");
-                let body = routes
+                let (status, body) = routes
                     .iter()
-                    .find(|(prefix, _)| path.starts_with(prefix))
-                    .map(|(_, body)| *body)
-                    .unwrap_or("{}");
+                    .find(|(prefix, _, _)| path.starts_with(prefix))
+                    .map(|(_, status, body)| (*status, *body))
+                    .unwrap_or((200u16, "{}"));
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
                     body
                 );
@@ -494,5 +569,65 @@ mod tests {
             client.interrupt().await.expect("interrupt");
         });
         handle.join().expect("mock join");
+    }
+
+    /// 定向取消：引擎受理 / 幂等 no-op / 旧引擎 404 三种结果都要区分清楚，
+    /// 因为调用方只有拿到 `Unsupported` 才允许放弃中断（不能升级成全局中断）。
+    #[test]
+    fn distinguishes_cancel_job_outcomes() {
+        // 受理取消
+        let (base_url, handle) = spawn_mock(vec![(
+            "/api/jobs/p1/cancel",
+            r#"{"cancelled":true}"#,
+        )]);
+        runtime().block_on(async {
+            let client = ComfyUiClient::new(&base_url, Some(5)).await.expect("client");
+            assert_eq!(
+                client.cancel_job("p1").await.expect("cancel"),
+                CancelJobOutcome::Cancelled
+            );
+        });
+        handle.join().expect("mock join");
+
+        // 任务已是终态：幂等 no-op
+        let (base_url, handle) = spawn_mock(vec![(
+            "/api/jobs/p1/cancel",
+            r#"{"cancelled":false}"#,
+        )]);
+        runtime().block_on(async {
+            let client = ComfyUiClient::new(&base_url, Some(5)).await.expect("client");
+            assert_eq!(
+                client.cancel_job("p1").await.expect("cancel"),
+                CancelJobOutcome::NoOp
+            );
+        });
+        handle.join().expect("mock join");
+
+        // 旧引擎没有这个路由
+        let (base_url, handle) =
+            spawn_mock_status(vec![("/api/jobs/p1/cancel", 404u16, r#"{"error":"Not Found"}"#)]);
+        runtime().block_on(async {
+            let client = ComfyUiClient::new(&base_url, Some(5)).await.expect("client");
+            assert_eq!(
+                client.cancel_job("p1").await.expect("cancel"),
+                CancelJobOutcome::Unsupported
+            );
+        });
+        handle.join().expect("mock join");
+    }
+
+    /// job id 会拼进 URL：非 prompt id 形状（含 `/`、空格等）必须直接拒绝，
+    /// 不能让它变成另一个路由。
+    #[test]
+    fn rejects_suspicious_job_ids() {
+        runtime().block_on(async {
+            let client = ComfyUiClient::new("http://127.0.0.1:1", Some(1))
+                .await
+                .expect("client");
+            for bad in ["", "p1/../../queue", "p 1", "a?b"] {
+                let error = client.cancel_job(bad).await.expect_err("must reject");
+                assert!(error.reason.contains("not a plain prompt id"), "{}", error.reason);
+            }
+        });
     }
 }

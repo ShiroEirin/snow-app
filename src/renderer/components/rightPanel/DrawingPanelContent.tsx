@@ -23,6 +23,7 @@ import {
   Image as ImageIcon,
   ImageOff,
   Images,
+  Info,
   KeyRound,
   Loader2,
   Maximize2,
@@ -52,18 +53,23 @@ import {
 } from "./modelCapabilities";
 import {
   buildWorkflowParams,
+  classifyCancelCleanup,
   coerceScalarValue,
   coerceSeedValue,
   comfyContractCacheKey,
   deriveComfyWorkbenchControls,
   fetchComfyContract,
+  layoutErrorI18nKey,
   resolveRequestSeed,
+  scaleLayout,
   workflowRequestAllowedKeys,
   type ComfyContract,
+  type ComfyLayout,
   type ComfyScalarControl,
 } from "./comfyContract";
 import { DrawingPromptExamples } from "./DrawingPromptExamples";
 import { DrawingCanvasArea } from "./DrawingCanvasArea";
+import { DrawingLayoutEditor } from "./DrawingLayoutEditor";
 import { DrawingHistorySection } from "./DrawingHistorySection";
 import { DrawingLightbox, type SavableImageItem } from "./DrawingLightbox";
 import { DrawingSizeControl } from "./DrawingSizeControl";
@@ -855,6 +861,17 @@ export function DrawingPanelContent({
   const [gen, setGen] = useState<GenerationState>({ status: "idle" });
   /** 用户已取消当前生成：IPC 完成后丢弃结果（后端无中断通道，仅前端放弃）。 */
   const cancelledRef = useRef(false);
+  /**
+   * 本次工具执行的 id（来自 `tool_execution` 流）。
+   *
+   * 后端按任务清理（`/api/jobs/{id}/cancel`）的入口：没有它，绘画台只能「放弃等待」，
+   * GPU 会一直跑到结束。
+   */
+  const toolExecutionIdRef = useRef<string | null>(null);
+  /** 已发出取消、等待后端确认（按钮禁用 + 「正在停止…」）。 */
+  const [stopping, setStopping] = useState(false);
+  /** 取消后的清理结果说明（如实显示四态，不谎称「已取消」）。 */
+  const [cancelNote, setCancelNote] = useState<string | null>(null);
   /** 生成代际序号：取消/新生成后旧 IPC 的 chunk 与结果全部作废，防串台。 */
   const genSeqRef = useRef(0);
   /** 流式帧合并缓冲（rAF 每帧 flush 一次，降低高频 chunk 的重渲染开销）。 */
@@ -1094,6 +1111,70 @@ export function DrawingPanelContent({
     setComfyNegative("");
     setComfyScalarValues({});
   }, [comfyContractKey]);
+
+  /**
+   * 自定义布局（结构化布局控件）：`null` = 使用工作流模板布局，**不提交** layout。
+   *
+   * 这条与 API 语义一致：省略 layout 就是沿用模板；界面的默认值绝不冒充用户意图。
+   */
+  const [comfyLayout, setComfyLayout] = useState<ComfyLayout | null>(null);
+  const [layoutEditorOpen, setLayoutEditorOpen] = useState(false);
+  useEffect(() => {
+    setComfyLayout(null);
+    setLayoutEditorOpen(false);
+  }, [comfyContractKey]);
+
+  /**
+   * 布局画布的逻辑尺寸：必须与**实际提交的 size** 一致，后端会按它同步布局板。
+   * 顺序：用户选的尺寸 → 模型项默认 → 渠道默认 → 契约里的模板宽高。
+   */
+  const comfyLayoutCanvasSize = useMemo<{
+    width: number;
+    height: number;
+  }>(() => {
+    const parse = (value?: string | null) => {
+      const match = /^(\d+)x(\d+)$/.exec((value ?? "").trim().toLowerCase());
+      return match
+        ? { width: Number(match[1]), height: Number(match[2]) }
+        : null;
+    };
+    const contractInputs = comfyContractState.contract?.inputs ?? [];
+    const templateWidth = contractInputs.find(
+      (input) => input.name === "width",
+    )?.example;
+    const templateHeight = contractInputs.find(
+      (input) => input.name === "height",
+    )?.example;
+    return (
+      parse(comfySize) ??
+      parse(selectedEntry?.item?.defaultSize) ??
+      parse(effectiveChannel?.defaultSize) ??
+      (typeof templateWidth === "number" && typeof templateHeight === "number"
+        ? { width: templateWidth, height: templateHeight }
+        : null) ?? { width: 1536, height: 1024 }
+    );
+  }, [comfySize, selectedEntry, effectiveChannel, comfyContractState.contract]);
+
+  /**
+   * 尺寸变了就**等比缩放**所有框。
+   *
+   * 后端 `sync_layout_size` 只改 `layout.width/height`，不缩放 box；不在这里
+   * 缩放，改尺寸后越界检查会直接拒绝提交（用户完全不知道发生了什么）。
+   */
+  const layoutCanvasRef = useRef(comfyLayoutCanvasSize);
+  useEffect(() => {
+    const previous = layoutCanvasRef.current;
+    if (
+      previous.width === comfyLayoutCanvasSize.width &&
+      previous.height === comfyLayoutCanvasSize.height
+    ) {
+      return;
+    }
+    layoutCanvasRef.current = comfyLayoutCanvasSize;
+    setComfyLayout((current) =>
+      current ? scaleLayout(current, previous, comfyLayoutCanvasSize) : current,
+    );
+  }, [comfyLayoutCanvasSize]);
 
   /** 尺寸候选：模型项声明的分辨率（与 Agent 工具摘要同一份配置）。 */
   const comfySizeOptions = useMemo(() => {
@@ -1580,6 +1661,28 @@ export function DrawingPanelContent({
     (refImages.length > 0 && capabilities?.supportsReference !== false);
   const effectiveStream = streamDisabled ? false : stream;
 
+  /**
+   * 取消后的清理文案（四态）。
+   *
+   * 后端只做「尽力清理」：排队中能删、运行中要引擎支持定向取消、老引擎只能
+   * 如实说「仍在运行」。这三种都不是「已取消」，界面不能一概而论。
+   *
+   * 定义在 `handleGenerate` **之前**：deps 数组在渲染期求值，放在后面会命中
+   * TDZ（const 尚未初始化）。
+   */
+  const describeCancelCleanup = useCallback(
+    (message: string): string => {
+      const outcome = classifyCancelCleanup(message);
+      return outcome === "unknown"
+        ? `${t("rightPanel.aiDrawing.cancelOutcome.unknown")} ${message}`.slice(
+            0,
+            300,
+          )
+        : t(`rightPanel.aiDrawing.cancelOutcome.${outcome}`);
+    },
+    [t],
+  );
+
   const handleGenerate = useCallback(async (): Promise<void> => {
     const rawText = prompt.trim();
     if (!rawText || isGenerating) {
@@ -1753,13 +1856,30 @@ export function DrawingPanelContent({
       }
       // 只遍历当前契约的控件：换工作流后残留在表单里的旧键（不在本次控件列表）
       // 不会被带过去；越界在提交前拦下，边界与执行侧同源（节点 ∩ agentControls）。
-      const built = buildWorkflowParams(comfyControls, comfyScalarValues);
+      // 布局只在用户明确启用自定义布局时提交（null = 沿用模板）。
+      const built = buildWorkflowParams(comfyControls, comfyScalarValues, {
+        layout: comfyLayout,
+        layoutSize: comfyLayoutCanvasSize,
+      });
       if (built.error) {
         setImportNotice({ kind: "error", text: built.error });
         return;
       }
+      if (built.layoutError) {
+        setImportNotice({
+          kind: "error",
+          text: t(layoutErrorI18nKey(built.layoutError), {
+            defaultValue: "布局无效，请检查区块坐标与内容",
+            values: {
+              index:
+                "index" in built.layoutError ? built.layoutError.index + 1 : 0,
+            },
+          }),
+        });
+        return;
+      }
       if (Object.keys(built.params).length > 0) {
-        // 语义键（steps / cfg），不是节点号：由后端按 paramMap 落点。
+        // 语义键（steps / cfg / layout），不是节点号：由后端按 paramMap 落点。
         args.params = built.params;
       }
     }
@@ -1834,6 +1954,9 @@ export function DrawingPanelContent({
       }
     }
     cancelledRef.current = false;
+    toolExecutionIdRef.current = null;
+    setStopping(false);
+    setCancelNote(null);
     genStartedAtRef.current = Date.now();
     const mySeq = ++genSeqRef.current;
     setGen({ status: "running", streaming: [] });
@@ -1846,6 +1969,15 @@ export function DrawingPanelContent({
         undefined, // checkpointWorkDir
         undefined, // sensitiveAuthorizationToken
         (chunk) => {
+          // 工具执行 id 由 `tool_execution` 流推送：取消时必须靠它让后端按任务清理，
+          // 否则只能「放弃等待」，GPU 会一直跑到结束。
+          if (
+            chunk.stream === "tool_execution" &&
+            typeof chunk.data === "string"
+          ) {
+            toolExecutionIdRef.current = chunk.data;
+            return;
+          }
           if (
             chunk.stream !== "imagegen" ||
             cancelledRef.current ||
@@ -1920,16 +2052,48 @@ export function DrawingPanelContent({
         undefined, // interactionId：工作台独立生成，不挂接会话
         undefined, // subAgentAllowedTools
       );
-      if (cancelledRef.current || genSeqRef.current !== mySeq) {
-        return; // 已取消或已被新生成取代：丢弃结果，不更新 UI
+      if (cancelledRef.current) {
+        // ComfyUI 取消返回的是 **成功结果**（status="cancelled"），不是异常：
+        // 清理详情在 contentPreview 里（"... (cleanup: ...)"）。先看它，再退回
+        // 「取消前已完成」（那种情况下结果已落盘进图库）。
+        const parsed = (() => {
+          try {
+            return JSON.parse(result) as Record<string, unknown>;
+          } catch {
+            return null;
+          }
+        })();
+        const cancelledResult =
+          parsed !== null && parsed.status === "cancelled";
+        setStopping(false);
+        setGen({ status: "idle" });
+        setCancelNote(
+          cancelledResult
+            ? describeCancelCleanup(String(parsed?.contentPreview ?? ""))
+            : t("rightPanel.aiDrawing.cancelOutcome.alreadyFinished"),
+        );
+        void loadLibrary();
+        return;
+      }
+      if (genSeqRef.current !== mySeq) {
+        return; // 已被新生成取代：丢弃结果，不更新 UI
       }
       setGen({ status: "done", result: parseImageGenResult(result) });
       setLastDurationMs(Date.now() - genStartedAtRef.current);
       // 生成完成：Rust 侧已自动落盘图库，刷新历史列表。
       void loadLibrary();
     } catch (error) {
-      if (cancelledRef.current || genSeqRef.current !== mySeq) {
-        return; // 已取消或已被新生成取代：不弹错误
+      if (cancelledRef.current) {
+        // 非 ComfyUI 路径（或提交阶段失败）取消时走这里：清理结果在错误文案里。
+        setStopping(false);
+        setGen({ status: "idle" });
+        setCancelNote(describeCancelCleanup(getErrorMessage(error)));
+        // 取消前可能已经落盘（例如刚好跑完），刷新一次不会有副作用。
+        void loadLibrary();
+        return;
+      }
+      if (genSeqRef.current !== mySeq) {
+        return; // 已被新生成取代：不弹错误
       }
       setGen({
         status: "error",
@@ -1959,13 +2123,27 @@ export function DrawingPanelContent({
     refImages,
     comfyControls,
     comfySize,
+    comfyLayout,
+    comfyLayoutCanvasSize,
     comfyNegative,
     comfyScalarValues,
+    describeCancelCleanup,
     t,
   ]);
 
-  /** 取消生成：放弃等待并复位 UI（后端无中断通道，结果到达后被丢弃）。 */
+  /**
+   * 取消生成：让后端**按任务**取消（排队中删除 / 运行中定向中断），
+   * 并作废本代际的 chunk 与结果。
+   *
+   * 以前只复位界面、后端照跑：用户以为停了，GPU 还在烧。现在把
+   * `tool_execution` 流里的执行 id 交给 `abortToolExecution`，真实的清理结果
+   * 由结果（ComfyUI 取消返回 status="cancelled"）或 catch 分支按
+   * `(cleanup: ...)` 文案如实显示。
+   */
   const handleCancel = useCallback((): void => {
+    if (stopping) {
+      return;
+    }
     cancelledRef.current = true;
     genSeqRef.current += 1; // 作废旧代际的 chunk/结果
     pendingFramesRef.current = [];
@@ -1973,8 +2151,28 @@ export function DrawingPanelContent({
       window.cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
     }
-    setGen({ status: "idle" });
-  }, []);
+    const executionId = toolExecutionIdRef.current;
+    if (!executionId) {
+      // 还没拿到执行 id（提交前失败 / 已结束）：没有可取消的后端任务。
+      setGen({ status: "idle" });
+      setCancelNote(t("rightPanel.aiDrawing.cancelOutcome.alreadyFinished"));
+      return;
+    }
+    setStopping(true);
+    void window.snow
+      .abortToolExecution(executionId, "cancelled from drawing panel")
+      .catch(() => false)
+      .then((accepted) => {
+        // 后端没有这条执行（已自行结束）：不会再有结果回报，兜底复位界面。
+        if (!accepted) {
+          setStopping(false);
+          setGen({ status: "idle" });
+          setCancelNote(
+            t("rightPanel.aiDrawing.cancelOutcome.alreadyFinished"),
+          );
+        }
+      });
+  }, [stopping, t]);
 
   // 组件卸载时清理未 flush 的 rAF（组件常驻渲染，兜底严谨性）。
   useEffect(() => {
@@ -3006,11 +3204,20 @@ export function DrawingPanelContent({
               <button
                 type="button"
                 className="ai-drawing-cancel-btn"
-                title={t("rightPanel.aiDrawing.cancelHint")}
+                title={
+                  stopping
+                    ? t("rightPanel.aiDrawing.stoppingHint")
+                    : t("rightPanel.aiDrawing.cancelHint")
+                }
                 onClick={handleCancel}
+                disabled={stopping}
               >
                 <X size={14} strokeWidth={1.8} />
-                <span>{t("rightPanel.aiDrawing.cancel")}</span>
+                <span>
+                  {stopping
+                    ? t("rightPanel.aiDrawing.stopping")
+                    : t("rightPanel.aiDrawing.cancel")}
+                </span>
               </button>
             ) : (
               <button
@@ -3025,6 +3232,23 @@ export function DrawingPanelContent({
             )}
           </div>
         </div>
+
+        {/* 取消结果：如实区分「排队中已删除 / 运行中已中断 / 引擎不支持仍在跑」，
+            不再一律显示「已取消」让人误以为 GPU 已经释放 */}
+        {cancelNote ? (
+          <div className="ai-drawing-cancel-note" role="status">
+            <Info size={12} strokeWidth={1.8} />
+            <span>{cancelNote}</span>
+            <button
+              type="button"
+              className="ai-drawing-cancel-note-close"
+              title={t("rightPanel.aiDrawing.cancelOutcome.dismiss")}
+              onClick={() => setCancelNote(null)}
+            >
+              <X size={12} strokeWidth={1.8} />
+            </button>
+          </div>
+        ) : null}
 
         {/* 参数栏（模型条目来自「API 设置 → 生图模型」的渠道配置；选择即锁定渠道） */}
         <div className="ai-drawing-params">
@@ -3487,6 +3711,66 @@ export function DrawingPanelContent({
                 />
               </label>
             ) : null}
+            {/* 结构化布局（MOSS 布局板）：参数栏只放缩略图与入口，
+                真正的拖框编辑在大弹窗里 —— 400px 宽的面板没法精确分区。 */}
+            {capabilities?.workflowDriven && comfyControls?.layout ? (
+              <div className="ai-drawing-param">
+                <span className="ai-drawing-param-label">
+                  {t("rightPanel.aiDrawing.layout.field", {
+                    defaultValue: "布局",
+                  })}
+                </span>
+                <div className="ai-drawing-layout-entry">
+                  <div
+                    className="ai-drawing-layout-thumb"
+                    style={{
+                      aspectRatio: `${comfyLayoutCanvasSize.width} / ${comfyLayoutCanvasSize.height}`,
+                    }}
+                    aria-hidden="true"
+                  >
+                    {(comfyLayout?.items ?? []).map((item, index) => {
+                      const [x1, y1, x2, y2] = item.box;
+                      return (
+                        <span
+                          key={index}
+                          style={{
+                            left: `${(x1 / comfyLayoutCanvasSize.width) * 100}%`,
+                            top: `${(y1 / comfyLayoutCanvasSize.height) * 100}%`,
+                            width: `${((x2 - x1) / comfyLayoutCanvasSize.width) * 100}%`,
+                            height: `${((y2 - y1) / comfyLayoutCanvasSize.height) * 100}%`,
+                          }}
+                        />
+                      );
+                    })}
+                  </div>
+                  <span className="ai-drawing-layout-entry-state">
+                    {comfyLayout
+                      ? t("rightPanel.aiDrawing.layout.stateCustom", {
+                          defaultValue: "自定义布局 · {{count}} 个区块",
+                          values: { count: comfyLayout.items.length },
+                        })
+                      : t("rightPanel.aiDrawing.layout.stateTemplate", {
+                          defaultValue: "使用工作流模板布局",
+                        })}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setLayoutEditorOpen(true)}
+                  >
+                    {t("rightPanel.aiDrawing.layout.edit", {
+                      defaultValue: "编辑布局",
+                    })}
+                  </button>
+                  {comfyLayout ? (
+                    <button type="button" onClick={() => setComfyLayout(null)}>
+                      {t("rightPanel.aiDrawing.layout.useTemplate", {
+                        defaultValue: "改用模板",
+                      })}
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
             {/* 种子：按模型能力显示（dall-e 家族 / grok 不支持，隐藏）。
                 工作流模式下工作台留空 = 每次显式注入随机种子（出新图），
                 填写则固定；Agent 侧「省略 = 沿用模板」的 API 语义不变。 */}
@@ -3705,6 +3989,20 @@ export function DrawingPanelContent({
           <LibraryImage path={path} src={src} alt={alt} />
         )}
       />
+
+      {/* 布局编辑器（大弹窗）：画布拖框与 JSON 共用同一份草稿 */}
+      {comfyControls?.layout ? (
+        <DrawingLayoutEditor
+          open={layoutEditorOpen}
+          layout={comfyLayout ?? { items: [] }}
+          size={comfyLayoutCanvasSize}
+          onApply={(next) => {
+            setComfyLayout(next);
+            setLayoutEditorOpen(false);
+          }}
+          onClose={() => setLayoutEditorOpen(false)}
+        />
+      ) : null}
     </div>
   );
 }

@@ -41,12 +41,16 @@ const moduleUrl = `data:text/javascript;base64,${Buffer.from(
 ).toString("base64")}`;
 const {
   buildWorkflowParams,
+  classifyCancelCleanup,
   coerceSeedValue,
   comfyContractCacheKey,
   deriveComfyWorkbenchControls,
+  normalizeLayoutForSubmit,
   parseComfyContract,
+  parseLayoutJson,
   randomWorkflowSeed,
   resolveRequestSeed,
+  scaleLayout,
   workflowRequestAllowedKeys,
 } = await import(moduleUrl);
 
@@ -573,6 +577,211 @@ check("[真机·切换模型] 新契约边界更窄时旧值被拒绝，而不�
   const built = buildWorkflowParams(narrow, { cfg: "5.5" });
   assert.deepEqual(built.params, {});
   assert.match(built.error, /cfg/);
+});
+
+// ---------------------------------------------------------------------------
+// 第 9 组：结构化布局（MOSS 布局板）与取消清理结果
+// ---------------------------------------------------------------------------
+
+const layoutContract = (() => {
+  const base = parseComfyContract(fixture("comfy-contract-moss-merge.json"));
+  // 真机 moss-merge 的 layout 被 agentControls 锁成 advanced 且可写；这里直接
+  // 用 schema 标记断言「带 x-layoutStructure 才进布局编辑器」这条规则。
+  return {
+    ...base,
+    inputs: base.inputs.map((item) =>
+      item.name === "layout"
+        ? {
+            ...item,
+            exposed: true,
+            exposure: "advanced",
+            schema: {
+              type: "object",
+              "x-layoutStructure": "moss",
+              required: ["items"],
+            },
+          }
+        : item,
+    ),
+  };
+})();
+
+const layoutControls = deriveComfyWorkbenchControls(layoutContract);
+
+check("[布局] 带 x-layoutStructure 的输入进布局控件、不进标量列表", () => {
+  assert.ok(layoutControls.layout, "layout control missing");
+  assert.equal(layoutControls.layout.name, "layout");
+  assert.equal(layoutControls.layout.structure, "moss");
+  assert.equal(
+    layoutControls.scalars.some((item) => item.name === "layout"),
+    false,
+  );
+});
+
+check("[布局] 真机 moss 契约的 layout 已进布局控件（不是标量）", () => {
+  const real = controlsFromFixture("comfy-contract-moss-merge.json");
+  assert.ok(real.layout, "real moss contract should expose a layout control");
+  assert.equal(real.layout.structure, "moss");
+  assert.equal(
+    real.scalars.some((item) => item.name === "layout"),
+    false,
+  );
+});
+
+check("[布局] 没有该标记的普通对象输入不会冒出布局控件", () => {
+  const plain = deriveComfyWorkbenchControls({
+    inputs: [
+      input("metadata", {
+        exposure: "advanced",
+        valueType: "object",
+        schema: { type: "object", properties: {} },
+      }),
+    ],
+  });
+  assert.equal(plain.layout, null);
+});
+
+check("[布局] 未启用自定义布局 → 不提交 layout（沿用模板）", () => {
+  const built = buildWorkflowParams(layoutControls, {}, { layout: null });
+  assert.equal("layout" in built.params, false);
+});
+
+check("[布局] 自定义布局提交为对象，并带画布宽高", () => {
+  const layout = {
+    width: 1536,
+    height: 1024,
+    items: [
+      { label: "object", caption: "a cat", box: [10, 20, 300, 400] },
+      { label: "text", text: "新\n年", box: [1200, 80, 1400, 900] },
+    ],
+  };
+  const built = buildWorkflowParams(
+    layoutControls,
+    {},
+    {
+      layout,
+      layoutSize: { width: 1536, height: 1024 },
+    },
+  );
+  assert.deepEqual(built.params.layout, layout);
+  assert.equal(built.layoutError, undefined);
+});
+
+check("[布局] 越界 / 次序颠倒 / 空列表 / 缺文字都被拦下", () => {
+  const size = { width: 1536, height: 1024 };
+  const cases = [
+    [{ items: [] }, "empty"],
+    [
+      { items: [{ label: "object", caption: "x", box: [400, 10, 300, 100] }] },
+      "boxOrder",
+    ],
+    [
+      { items: [{ label: "object", caption: "x", box: [0, 0, 2000, 100] }] },
+      "boxBounds",
+    ],
+    [
+      { items: [{ label: "text", text: "  ", box: [0, 0, 100, 100] }] },
+      "textRequired",
+    ],
+    [{ items: [{ label: "object", box: [0, 0, 100, 100] }] }, "captionOrText"],
+    [
+      { items: [{ label: "object", caption: "x", box: [0, 0, 100] }] },
+      "badBox",
+    ],
+  ];
+  for (const [layout, code] of cases) {
+    const built = buildWorkflowParams(
+      layoutControls,
+      {},
+      {
+        layout,
+        layoutSize: size,
+      },
+    );
+    assert.equal(built.layoutError?.code, code, `${code} not caught`);
+    assert.equal("layout" in built.params, false);
+  }
+});
+
+check("[布局] 改尺寸按比例缩放框（后端只同步宽高、不缩放 box）", () => {
+  const source = {
+    items: [{ label: "object", caption: "x", box: [0, 0, 768, 512] }],
+  };
+  const scaled = scaleLayout(
+    source,
+    { width: 1536, height: 1024 },
+    { width: 768, height: 512 },
+  );
+  assert.deepEqual(scaled.items[0].box, [0, 0, 384, 256]);
+  assert.equal(scaled.width, 768);
+  assert.equal(scaled.height, 512);
+  // 放大回原尺寸：框也跟着回去（浮动误差不会累积成越界）。
+  const back = scaleLayout(
+    scaled,
+    { width: 768, height: 512 },
+    { width: 1536, height: 1024 },
+  );
+  assert.deepEqual(back.items[0].box, [0, 0, 768, 512]);
+});
+
+check("[布局] JSON 视图只认合法结构，不做猜测式修补", () => {
+  const ok = parseLayoutJson(
+    '{"items":[{"label":"object","caption":"x","box":[1,2,3,4]}]}',
+  );
+  assert.equal(ok.error, undefined);
+  assert.deepEqual(ok.layout.items[0].box, [1, 2, 3, 4]);
+  assert.ok(parseLayoutJson("not json").error);
+  assert.ok(parseLayoutJson('{"items":"nope"}').error);
+  assert.ok(
+    parseLayoutJson('{"items":[{"label":"weird","box":[1,2,3,4]}]}').error,
+  );
+  assert.ok(
+    parseLayoutJson('{"items":[{"label":"object","box":[1,2,3]}]}').error,
+  );
+});
+
+check("[布局] 提交前丢弃空的可选字段（不往工作流里写 undefined）", () => {
+  const normalized = normalizeLayoutForSubmit({
+    width: 800,
+    height: 600,
+    items: [
+      { label: "object", caption: "  ", text: undefined, box: [0, 0, 10, 10] },
+      { label: "text", caption: "c", text: "a", box: [1, 1, 9, 9] },
+    ],
+  });
+  assert.deepEqual(Object.keys(normalized.items[0]).sort(), ["box", "label"]);
+  assert.deepEqual(Object.keys(normalized.items[1]).sort(), [
+    "box",
+    "caption",
+    "label",
+    "text",
+  ]);
+});
+
+check("[取消] 后端清理文案 → 四态（不允许一律显示「已取消」）", () => {
+  assert.equal(
+    classifyCancelCleanup(
+      "ComfyUI generation cancelled by user (prompt_id=p1) (cleanup: interrupted (targeted cancel accepted by the engine))",
+    ),
+    "interrupted",
+  );
+  assert.equal(
+    classifyCancelCleanup("... (cleanup: removed from queue)"),
+    "removedFromQueue",
+  );
+  assert.equal(
+    classifyCancelCleanup(
+      "... (cleanup: not in queue (already finished or unknown))",
+    ),
+    "alreadyFinished",
+  );
+  assert.equal(
+    classifyCancelCleanup(
+      "... (cleanup: engine still running (this engine has no per-job cancel route; ...))",
+    ),
+    "engineStillRunning",
+  );
+  assert.equal(classifyCancelCleanup("something else"), "unknown");
 });
 
 console.log(`\ncheck-drawing-workbench: ${checks} checks passed`);

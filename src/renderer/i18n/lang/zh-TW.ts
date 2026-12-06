@@ -6044,7 +6044,55 @@ export const zhTW = {
     "生成失敗，可調整提示詞或參數後重試；若持續失敗請查看下方錯誤詳情。",
   "rightPanel.aiDrawing.cancel": "取消",
   "rightPanel.aiDrawing.cancelHint":
-    "放棄等待並丟棄本次結果（後台請求會繼續完成，但結果將被忽略）",
+    "取消目前生成：排隊中的任務會被移除，執行中的任務會讓引擎按任務中斷",
+  "rightPanel.aiDrawing.stopping": "正在停止…",
+  "rightPanel.aiDrawing.stoppingHint": "已請求取消，等待後端確認清理結果",
+  "rightPanel.aiDrawing.cancelOutcome.interrupted":
+    "已中斷：引擎接受了定向取消，GPU 已釋放",
+  "rightPanel.aiDrawing.cancelOutcome.removedFromQueue":
+    "已從佇列移除：任務還沒開始執行就被刪掉了",
+  "rightPanel.aiDrawing.cancelOutcome.alreadyFinished":
+    "取消前任務已經結束，結果（若有）已在圖庫歷史裡",
+  "rightPanel.aiDrawing.cancelOutcome.engineStillRunning":
+    "Snow 已停止等待，但這個引擎版本不支援按任務取消，任務仍在引擎裡執行",
+  "rightPanel.aiDrawing.cancelOutcome.unknown": "已停止等待；清理結果：",
+  "rightPanel.aiDrawing.cancelOutcome.dismiss": "關閉",
+  "rightPanel.aiDrawing.layout.field": "佈局",
+  "rightPanel.aiDrawing.layout.stateCustom": "自訂佈局 · {{count}} 個區塊",
+  "rightPanel.aiDrawing.layout.stateTemplate": "使用工作流範本佈局",
+  "rightPanel.aiDrawing.layout.edit": "編輯佈局",
+  "rightPanel.aiDrawing.layout.useTemplate": "改用範本",
+  "rightPanel.aiDrawing.layout.title": "佈局編輯",
+  "rightPanel.aiDrawing.layout.canvasTab": "畫布",
+  "rightPanel.aiDrawing.layout.canvasHint":
+    "在空白處拖曳新建框；拖框體移動，拖角柄縮放",
+  "rightPanel.aiDrawing.layout.addItem": "新增條目",
+  "rightPanel.aiDrawing.layout.removeItem": "刪除條目",
+  "rightPanel.aiDrawing.layout.fieldLabel": "類型",
+  "rightPanel.aiDrawing.layout.fieldCaption": "描述",
+  "rightPanel.aiDrawing.layout.fieldText": "文字內容",
+  "rightPanel.aiDrawing.layout.fieldBox": "座標 [x1, y1, x2, y2]",
+  "rightPanel.aiDrawing.layout.vertical": "直排",
+  "rightPanel.aiDrawing.layout.valid": "佈局有效",
+  "rightPanel.aiDrawing.layout.cancel": "取消",
+  "rightPanel.aiDrawing.layout.apply": "套用",
+  "rightPanel.aiDrawing.layout.jsonApply": "套用 JSON",
+  "rightPanel.aiDrawing.layout.jsonInvalid": "JSON 無效",
+  "rightPanel.aiDrawing.layout.label.object": "物件",
+  "rightPanel.aiDrawing.layout.label.text": "文字",
+  "rightPanel.aiDrawing.layout.label.character": "角色",
+  "rightPanel.aiDrawing.layout.err.empty": "至少需要一個條目",
+  "rightPanel.aiDrawing.layout.err.badBox":
+    "第 {{index}} 個條目的座標必須是 4 個整數",
+  "rightPanel.aiDrawing.layout.err.boxOrder":
+    "第 {{index}} 個條目：左上角必須小於右下角",
+  "rightPanel.aiDrawing.layout.err.boxBounds":
+    "第 {{index}} 個條目的框超出畫布",
+  "rightPanel.aiDrawing.layout.err.textRequired":
+    "第 {{index}} 個條目是文字類型，必須填寫內容",
+  "rightPanel.aiDrawing.layout.err.captionOrText":
+    "第 {{index}} 個條目需要描述或文字內容",
+  "rightPanel.aiDrawing.layout.err.unknown": "佈局無效",
   "rightPanel.aiDrawing.streamOffCount": "數量大於 1 時不支援串流預覽",
   "rightPanel.aiDrawing.streamOffRef": "圖生圖不支援串流預覽",
   "rightPanel.aiDrawing.examplesTitle": "試試這些",

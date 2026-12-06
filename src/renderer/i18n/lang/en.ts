@@ -6675,7 +6675,59 @@ export const en = {
     "Generation failed. Adjust the prompt or parameters and retry; if it keeps failing, see the error details below.",
   "rightPanel.aiDrawing.cancel": "Cancel",
   "rightPanel.aiDrawing.cancelHint":
-    "Stop waiting and discard this result (the background request continues, but the result is ignored)",
+    "Cancel this generation: queued jobs are removed, and running jobs are cancelled on the engine per job",
+  "rightPanel.aiDrawing.stopping": "Stopping…",
+  "rightPanel.aiDrawing.stoppingHint":
+    "Cancel requested; waiting for the engine to confirm cleanup",
+  "rightPanel.aiDrawing.cancelOutcome.interrupted":
+    "Interrupted: the engine accepted the targeted cancel and the GPU is free",
+  "rightPanel.aiDrawing.cancelOutcome.removedFromQueue":
+    "Removed from the queue: the job was deleted before it started",
+  "rightPanel.aiDrawing.cancelOutcome.alreadyFinished":
+    "The job finished before the cancel landed; any result is already in the library history",
+  "rightPanel.aiDrawing.cancelOutcome.engineStillRunning":
+    "Snow stopped waiting, but this engine version has no per-job cancel, so the job is still running on the engine",
+  "rightPanel.aiDrawing.cancelOutcome.unknown":
+    "Stopped waiting; cleanup result:",
+  "rightPanel.aiDrawing.cancelOutcome.dismiss": "Dismiss",
+  "rightPanel.aiDrawing.layout.field": "Layout",
+  "rightPanel.aiDrawing.layout.stateCustom":
+    "Custom layout · {{count}} block(s)",
+  "rightPanel.aiDrawing.layout.stateTemplate":
+    "Using the workflow's template layout",
+  "rightPanel.aiDrawing.layout.edit": "Edit layout",
+  "rightPanel.aiDrawing.layout.useTemplate": "Use template",
+  "rightPanel.aiDrawing.layout.title": "Layout editor",
+  "rightPanel.aiDrawing.layout.canvasTab": "Canvas",
+  "rightPanel.aiDrawing.layout.canvasHint":
+    "Drag on empty space to create a box; drag a box to move, drag a corner to resize",
+  "rightPanel.aiDrawing.layout.addItem": "Add block",
+  "rightPanel.aiDrawing.layout.removeItem": "Remove block",
+  "rightPanel.aiDrawing.layout.fieldLabel": "Kind",
+  "rightPanel.aiDrawing.layout.fieldCaption": "Description",
+  "rightPanel.aiDrawing.layout.fieldText": "Text content",
+  "rightPanel.aiDrawing.layout.fieldBox": "Corners [x1, y1, x2, y2]",
+  "rightPanel.aiDrawing.layout.vertical": "Vertical",
+  "rightPanel.aiDrawing.layout.valid": "Layout is valid",
+  "rightPanel.aiDrawing.layout.cancel": "Cancel",
+  "rightPanel.aiDrawing.layout.apply": "Apply",
+  "rightPanel.aiDrawing.layout.jsonApply": "Apply JSON",
+  "rightPanel.aiDrawing.layout.jsonInvalid": "Invalid JSON",
+  "rightPanel.aiDrawing.layout.label.object": "Object",
+  "rightPanel.aiDrawing.layout.label.text": "Text",
+  "rightPanel.aiDrawing.layout.label.character": "Character",
+  "rightPanel.aiDrawing.layout.err.empty": "At least one block is required",
+  "rightPanel.aiDrawing.layout.err.badBox":
+    "Block {{index}}: corners must be 4 integers",
+  "rightPanel.aiDrawing.layout.err.boxOrder":
+    "Block {{index}}: top-left must be before bottom-right",
+  "rightPanel.aiDrawing.layout.err.boxBounds":
+    "Block {{index}}: box is outside the canvas",
+  "rightPanel.aiDrawing.layout.err.textRequired":
+    "Block {{index}} is a text block and needs its content",
+  "rightPanel.aiDrawing.layout.err.captionOrText":
+    "Block {{index}} needs a description or text content",
+  "rightPanel.aiDrawing.layout.err.unknown": "Layout is invalid",
   "rightPanel.aiDrawing.streamOffCount":
     "Stream preview is not supported when count is greater than 1",
   "rightPanel.aiDrawing.streamOffRef":

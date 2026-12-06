@@ -1535,42 +1535,92 @@ pub fn apply_extra_params(
     }
 }
 
-/// 从 history entry 的 outputs 里收集图片引用（{filename, subfolder, type}）。
+/// 一次执行产出的媒体（图片与视频分开）。
+///
+/// ComfyUI 把**视频也放在 `ui.images` 键里**（`SaveVideo` / `SaveWEBM` /
+/// `PreviewVideo` 都这么做，并附带 `animated: true`），VHS 系列则用 `gifs` 键。
+/// 以前只按 `images` 键收、且回传时按扩展名猜 mime（未知一律 `image/png`），
+/// 结果是 mp4 被当成 PNG 交给 UI —— 一张裂图，还骗过了「生成成功」的判断。
+#[derive(Debug, Default)]
+pub struct OutputMedia {
+    /// 可当图片回传的产物（含 gif / 动画 webp）。
+    pub images: Vec<Value>,
+    /// 视频产物引用：只报文件名，不下载（本版本不回传视频字节）。
+    pub videos: Vec<Value>,
+    /// 工作流没有 SaveImage，`images` 里装的是 temp 预览图。
+    pub used_preview: bool,
+    /// 产物来自 `gifs` 键（VHS 的 SaveAnimated* 系列）。
+    pub from_gifs_key: bool,
+}
+
+/// 按扩展名判定输出引用是不是视频。
+pub fn is_video_output(reference: &Value) -> bool {
+    let name = reference
+        .get("filename")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    matches!(
+        name.rsplit('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
+        "mp4" | "webm" | "mov" | "mkv" | "avi" | "m4v"
+    )
+}
+
+/// 从 history entry 的 outputs 里收集产物，按图片 / 视频分类。
 ///
 /// `SaveImage` 的产物 `type=output`，`PreviewImage` 的产物 `type=temp`。
 /// 优先只收最终产物；只有工作流完全没有 SaveImage 时才回退 temp，并把
 /// 「拿到的是预览图」告知调用方，避免把临时图当成成品。
-pub fn collect_output_images(outputs: Option<&Value>) -> (Vec<Value>, bool) {
-    let mut final_images = Vec::new();
-    let mut preview_images = Vec::new();
+pub fn collect_output_media(outputs: Option<&Value>) -> OutputMedia {
+    let mut media = OutputMedia::default();
     let Some(nodes) = outputs.and_then(Value::as_object) else {
-        return (final_images, false);
+        return media;
     };
-    for node_output in nodes.values() {
-        let Some(list) = node_output.get("images").and_then(Value::as_array) else {
-            continue;
-        };
-        for image in list {
-            let has_name = image
-                .get("filename")
-                .and_then(Value::as_str)
-                .map(|name| !name.trim().is_empty())
-                .unwrap_or(false);
-            if !has_name {
+    let mut preview_images = Vec::new();
+    // `gifs` 是 VHS 的动图/视频键：有些版本只写这个键，完全不写 `images`。
+    for key in ["images", "gifs"] {
+        for node_output in nodes.values() {
+            let Some(list) = node_output.get(key).and_then(Value::as_array) else {
                 continue;
-            }
-            if image.get("type").and_then(Value::as_str) == Some("temp") {
-                preview_images.push(image.clone());
-            } else {
-                final_images.push(image.clone());
+            };
+            for reference in list {
+                let has_name = reference
+                    .get("filename")
+                    .and_then(Value::as_str)
+                    .map(|name| !name.trim().is_empty())
+                    .unwrap_or(false);
+                if !has_name {
+                    continue;
+                }
+                if is_video_output(reference) {
+                    media.videos.push(reference.clone());
+                    continue;
+                }
+                if key == "gifs" {
+                    media.from_gifs_key = true;
+                }
+                if reference.get("type").and_then(Value::as_str) == Some("temp") {
+                    preview_images.push(reference.clone());
+                } else {
+                    media.images.push(reference.clone());
+                }
             }
         }
     }
-    if final_images.is_empty() && !preview_images.is_empty() {
-        (preview_images, true)
-    } else {
-        (final_images, false)
+    if media.images.is_empty() && !preview_images.is_empty() {
+        media.images = preview_images;
+        media.used_preview = true;
     }
+    media
+}
+
+/// 只要图片引用的旧接口（历史统计用），保持原语义。
+pub fn collect_output_images(outputs: Option<&Value>) -> (Vec<Value>, bool) {
+    let media = collect_output_media(outputs);
+    (media.images, media.used_preview)
 }
 
 /// history entry 里的执行错误（`status.status_str == "error"`）。
@@ -1595,12 +1645,17 @@ pub fn entry_error(entry: &Value) -> Option<String> {
 }
 
 /// 把一张输出图转成 MCP 统一的 content block。
+///
+/// mime 以**文件头**为准，不信任扩展名：扩展名未知时以前一律回退
+/// `image/png`，正好把误收进来的视频标成 PNG。
 pub fn image_block(bytes: &[u8], filename: &str) -> Value {
     use base64::Engine;
+    let mime = crate::servers::imagegen::reference_image::detect_image_mime(bytes)
+        .unwrap_or_else(|| super::client::mime_for_file_name(filename));
     json!({
         "type": "image",
         "data": base64::engine::general_purpose::STANDARD.encode(bytes),
-        "mimeType": super::client::mime_for_file_name(filename),
+        "mimeType": mime,
     })
 }
 
@@ -2091,20 +2146,25 @@ pub fn prepare_graph(
             &mut warnings,
         ));
     }
-    injected.extend(set_value(
-        &mut graph,
-        param_map.get("width"),
-        json!(width),
-        "width",
-        &mut warnings,
-    ));
-    injected.extend(set_value(
-        &mut graph,
-        param_map.get("height"),
-        json!(height),
-        "height",
-        &mut warnings,
-    ));
+    // 工作流**完全没有**尺寸输入（编辑/放大类）时不写也不告警：尺寸本就由
+    // 工作流决定。显式 size 落空由调用层 `ensure_size_applied` 拒绝，这里的
+    // 「paramMap has no ... entry」只是噪音。只缺一侧时仍保留告警。
+    if param_map.contains_key("width") || param_map.contains_key("height") {
+        injected.extend(set_value(
+            &mut graph,
+            param_map.get("width"),
+            json!(width),
+            "width",
+            &mut warnings,
+        ));
+        injected.extend(set_value(
+            &mut graph,
+            param_map.get("height"),
+            json!(height),
+            "height",
+            &mut warnings,
+        ));
+    }
 
     // 布局文档的 width/height 跟着 size 走（第三处同步，代码负责而不是调用方）。
     let mut extra_owned = extra.cloned();
@@ -2295,6 +2355,56 @@ mod tests {
         );
         assert_eq!(prepared.injected, vec!["1.inputs.text".to_string()]);
         assert!(missing_applied_targets(&map, &prepared.injected, "negative").is_empty());
+    }
+
+    /// 编辑类工作流没有任何尺寸输入：不写、也不吐「paramMap has no width」噪音；
+    /// 只缺一侧时仍要告警（部分生效最容易误导）。
+    #[test]
+    fn size_injection_is_silent_only_when_workflow_has_no_size_slots() {
+        let template = json!({
+            "8": { "class_type": "KSampler", "inputs": { "cfg": 1.0 } }
+        });
+        let empty: HashMap<String, Vec<String>> = HashMap::new();
+        let prepared = prepare_graph(
+            &template,
+            &empty,
+            "p",
+            None,
+            1024,
+            1024,
+            None,
+            None,
+            true,
+            &std::collections::HashSet::new(),
+        );
+        assert!(prepared.injected.is_empty());
+        assert!(
+            prepared.warnings.iter().all(|w| !w.contains("width") && !w.contains("height")),
+            "warnings: {:?}",
+            prepared.warnings
+        );
+
+        let only_width: HashMap<String, Vec<String>> =
+            [("width".to_string(), vec!["8.width".to_string()])]
+                .into_iter()
+                .collect();
+        let prepared = prepare_graph(
+            &template,
+            &only_width,
+            "p",
+            None,
+            1024,
+            1024,
+            None,
+            None,
+            true,
+            &std::collections::HashSet::new(),
+        );
+        assert!(
+            prepared.warnings.iter().any(|w| w.contains("\"height\"")),
+            "warnings: {:?}",
+            prepared.warnings
+        );
     }
 
     /// 测试辅助：默认无锁；需要验证锁语义的用例直接调用 `prepare_graph`。
@@ -2652,6 +2762,70 @@ mod tests {
         let (images, used_preview) = collect_output_images(Some(&outputs));
         assert!(used_preview);
         assert_eq!(images.len(), 1);
+    }
+
+    /// ComfyUI 把视频也塞进 `images` 键（SaveVideo / PreviewVideo）：
+    /// 绝不能当成图片下载并标成 image/png。
+    #[test]
+    fn separates_video_outputs_from_images() {
+        let outputs = json!({
+            "12": { "images": [
+                { "filename": "clip_00001.mp4", "subfolder": "", "type": "output" },
+                { "filename": "frame.png", "subfolder": "", "type": "output" }
+            ], "animated": [true] }
+        });
+        let media = collect_output_media(Some(&outputs));
+        assert_eq!(media.images.len(), 1, "只有 png 算图片");
+        assert_eq!(media.images[0]["filename"], json!("frame.png"));
+        assert_eq!(media.videos.len(), 1);
+        assert_eq!(media.videos[0]["filename"], json!("clip_00001.mp4"));
+        assert!(!media.used_preview);
+    }
+
+    /// 只有视频时不能回退成「没有输出」以外的假象：images 必须为空、videos 非空。
+    #[test]
+    fn video_only_output_is_not_reported_as_images() {
+        let outputs = json!({
+            "12": { "images": [{ "filename": "clip.webm", "subfolder": "", "type": "temp" }] }
+        });
+        let media = collect_output_media(Some(&outputs));
+        assert!(media.images.is_empty(), "webm 不能落进 images");
+        assert!(!media.used_preview, "视频不是预览图");
+        assert_eq!(media.videos.len(), 1);
+    }
+
+    /// VHS 系列把动图写到 `gifs` 键；以前整键被忽略 → 「成功但没图」。
+    #[test]
+    fn collects_animation_from_the_vhs_gifs_key() {
+        let outputs = json!({
+            "7": { "gifs": [{ "filename": "anim.webp", "subfolder": "", "type": "output" }] }
+        });
+        let media = collect_output_media(Some(&outputs));
+        assert_eq!(media.images.len(), 1);
+        assert!(media.from_gifs_key);
+        assert_eq!(media.images[0]["filename"], json!("anim.webp"));
+
+        // `gifs` 键里也可能是 mp4，同样按视频处理。
+        let outputs = json!({
+            "7": { "gifs": [{ "filename": "anim.mp4", "subfolder": "", "type": "output" }] }
+        });
+        let media = collect_output_media(Some(&outputs));
+        assert!(media.images.is_empty());
+        assert_eq!(media.videos.len(), 1);
+        assert!(!media.from_gifs_key, "视频不该打上「动图」标记");
+    }
+
+    /// mime 以文件头为准：即使扩展名说 .png，内容是 JPEG 也要报 image/jpeg。
+    #[test]
+    fn image_block_trusts_magic_bytes_over_the_extension() {
+        let jpeg = [0xFFu8, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        let block = image_block(&jpeg, "mislabelled.png");
+        assert_eq!(block["mimeType"], json!("image/jpeg"));
+        let png = [0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        assert_eq!(
+            image_block(&png, "noext")["mimeType"],
+            json!("image/png")
+        );
     }
 
     /// 比例语法在原生 ComfyUI 分支不支持：必须报错，不能静默回退模板尺寸。

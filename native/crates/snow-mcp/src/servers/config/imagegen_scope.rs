@@ -215,23 +215,10 @@ pub(crate) fn execute_imagegen_scope(tool_name: &str, args: &Value) -> napi::Res
                     "value must be an object like {channels: [...]} or {<channelId>: {...}}",
                 ));
             }
-            // `key` 指定渠道时，value 直接当作该渠道的覆盖对象。此前这里完全忽略
-            // key：`value={models:[...]}` 会被当成一个叫 "models" 的渠道 → 循环里
-            // 因值不是对象被跳过 → 仍然写盘并返回成功（静默空写）。
-            let mut value = value;
-            if let Some(key_hint) = args
-                .get("key")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|key| !key.is_empty())
-            {
-                let has_global_field = ["channels", "maxConcurrentImages", "timeoutSecs", "executionMode"]
-                    .iter()
-                    .any(|field| value.get(*field).is_some());
-                if !has_global_field && value.get(key_hint).is_none() {
-                    value = json!({ key_hint: value });
-                }
-            }
+            let value = route_set_value(args.get("key").and_then(Value::as_str), value);
+            // 校验必须在写前备份之前：以前校验失败直接 return，备份文件（含明文
+            // apiKey）留在 ~/.snow/.config-backups 里不会被清理。
+            validate_set_value(&value)?;
 
             // 先迁移存储为 channels 数组格式
             let mut settings = migrate_imagegen_channels(&load_imagegen_settings_value()?);
@@ -268,13 +255,7 @@ pub(crate) fn execute_imagegen_scope(tool_name: &str, args: &Value) -> napi::Res
                 .or_else(|| settings.get("executionMode").cloned())
                 .map(normalize_imagegen_execution_mode);
             if let Some(channels_value) = value.get("channels") {
-                // 全量替换
-                if !channels_value.is_array() {
-                    return Err(Error::new(
-                        Status::InvalidArg,
-                        "value.channels must be an array",
-                    ));
-                }
+                // 全量替换（数组类型已由 validate_set_value 保证）
                 settings = json!({ "channels": channels_value.clone() });
                 if let Some(max_concurrent_images) = max_concurrent_images {
                     settings["maxConcurrentImages"] = max_concurrent_images;
@@ -293,24 +274,10 @@ pub(crate) fn execute_imagegen_scope(tool_name: &str, args: &Value) -> napi::Res
                     .cloned()
                     .unwrap_or_default();
                 for (key, override_value) in value_map {
-                    // 全局字段不是渠道覆盖对象，已在上面单独读取。
-                    if key == "channels"
-                        || matches!(
-                            key.as_str(),
-                            "maxConcurrentImages" | "timeoutSecs" | "executionMode"
-                        )
-                    {
+                    // 全局字段不是渠道覆盖对象，已在上面单独读取；非对象覆盖已由
+                    // validate_set_value 在写前备份之前拒绝。
+                    if is_global_set_field(key) || !override_value.is_object() {
                         continue;
-                    }
-                    if !override_value.is_object() {
-                        // 以前这里是静默 continue：值不是对象时跳过，但仍照常写盘
-                        // 并返回成功，调用方会以为改生效了。
-                        return Err(Error::new(
-                            Status::InvalidArg,
-                            format!(
-                                "imagegen set: \"{key}\" must be an object describing a channel override (for example {{\"<channelId>\": {{\"models\": [...]}}}}); to replace every channel use {{\"channels\": [...]}}"
-                            ),
-                        ));
                     }
                     // 协议类型键（{openai:{...}} / {gemini:{...}} / {comfyui:{...}}）
                     // 按 provider 匹配已有渠道，其余键按渠道 id / 名称匹配。
@@ -427,6 +394,66 @@ fn provider_from_legacy_key(key: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// value 顶层的全局字段（不是渠道覆盖对象）。
+const GLOBAL_SET_FIELDS: [&str; 4] = ["channels", "maxConcurrentImages", "timeoutSecs", "executionMode"];
+
+fn is_global_set_field(field: &str) -> bool {
+    GLOBAL_SET_FIELDS.contains(&field)
+}
+
+/// 按 `key` 把 value 路由成 `{<channel>: value}`。
+///
+/// `key` 指定渠道时 value 就是该渠道的覆盖对象：以前完全忽略 key，`value={models:[...]}`
+/// 会被当成名叫 "models" 的渠道静默空写。
+/// 但 `settings` / `new` / 全局字段名不是渠道：`get` 无 key 时回显的就是
+/// `key: "settings"`，调用方照抄后若再包装，会凭空造出一个叫 settings 的渠道；
+/// `key=maxConcurrentImages` 配渠道覆盖则会把对象塞进全局字段。这些键一律不包装。
+fn route_set_value(key: Option<&str>, value: Value) -> Value {
+    let Some(key_hint) = key.map(str::trim).filter(|key| !key.is_empty()) else {
+        return value;
+    };
+    let reserved = key_hint.eq_ignore_ascii_case("settings")
+        || key_hint.eq_ignore_ascii_case("new")
+        || GLOBAL_SET_FIELDS
+            .iter()
+            .any(|field| field.eq_ignore_ascii_case(key_hint));
+    let has_global_field = GLOBAL_SET_FIELDS
+        .iter()
+        .any(|field| value.get(*field).is_some());
+    if reserved || has_global_field || value.get(key_hint).is_some() {
+        return value;
+    }
+    json!({ key_hint: value })
+}
+
+/// 写入前的形状校验；必须在写前备份之前调用，失败时不留下任何备份文件。
+fn validate_set_value(value: &Value) -> napi::Result<()> {
+    if let Some(channels) = value.get("channels") {
+        if !channels.is_array() {
+            return Err(Error::new(
+                Status::InvalidArg,
+                "value.channels must be an array",
+            ));
+        }
+    }
+    let Some(map) = value.as_object() else {
+        return Ok(());
+    };
+    for (key, override_value) in map {
+        if is_global_set_field(key) || override_value.is_object() {
+            continue;
+        }
+        // 以前这里是静默 continue：值不是对象时跳过，但仍照常写盘并返回成功。
+        return Err(Error::new(
+            Status::InvalidArg,
+            format!(
+                "imagegen set: \"{key}\" must be an object describing a channel override (for example {{\"<channelId>\": {{\"models\": [...]}}}}); to replace every channel use {{\"channels\": [...]}}"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// 由 `{<key>: {...}}` 覆盖项构造一个新渠道。
@@ -769,6 +796,45 @@ mod tests {
         assert!(channel_matches_key(&channel, "comfyui-local"));
         assert!(channel_matches_key(&channel, "本地 comfyui"));
         assert!(!channel_matches_key(&channel, "other"));
+    }
+
+    /// key 指定渠道时包装；settings / new / 全局字段名不是渠道，绝不包装。
+    #[test]
+    fn routes_set_value_by_key_but_not_reserved_keys() {
+        let models = json!({ "models": [{ "id": "a" }] });
+        assert_eq!(
+            route_set_value(Some("comfyui-local-native"), models.clone()),
+            json!({ "comfyui-local-native": { "models": [{ "id": "a" }] } })
+        );
+        // get 无 key 时回显 key=settings：照抄它不能造出名叫 settings 的渠道。
+        let overrides = json!({ "comfyui-local-native": { "models": [] } });
+        assert_eq!(route_set_value(Some("settings"), overrides.clone()), overrides);
+        assert_eq!(route_set_value(Some("New"), overrides.clone()), overrides);
+        assert_eq!(
+            route_set_value(Some("maxconcurrentimages"), overrides.clone()),
+            overrides
+        );
+        // 已按 key 包装好的 value、或带全局字段的 value 原样返回。
+        assert_eq!(
+            route_set_value(Some("comfyui-local-native"), overrides.clone()),
+            overrides
+        );
+        let global = json!({ "timeoutSecs": 600 });
+        assert_eq!(route_set_value(Some("comfyui-local-native"), global.clone()), global);
+        assert_eq!(route_set_value(None, models.clone()), models);
+    }
+
+    /// 校验在写前备份之前完成：非对象覆盖、非数组 channels 都直接拒绝。
+    #[test]
+    fn validates_set_value_shape_before_any_write() {
+        assert!(validate_set_value(&json!({ "ch": { "models": [] } })).is_ok());
+        assert!(validate_set_value(&json!({ "maxConcurrentImages": 3, "timeoutSecs": 600 })).is_ok());
+        assert!(validate_set_value(&json!({ "channels": [] })).is_ok());
+        assert!(validate_set_value(&json!({ "channels": {} })).is_err());
+        assert!(validate_set_value(&json!({ "ch": "oops" })).is_err());
+        // key=settings + value={models:[...]}：不包装，models 不是渠道覆盖对象 → 报错。
+        let routed = route_set_value(Some("settings"), json!({ "models": [] }));
+        assert!(validate_set_value(&routed).is_err());
     }
 
     #[test]

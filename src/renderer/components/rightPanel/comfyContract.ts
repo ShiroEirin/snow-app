@@ -30,6 +30,10 @@ export type ComfyContractInput = {
     maximum?: number;
     multipleOf?: number;
     enum?: unknown[];
+    /** 结构化布局（MOSS 布局板）：只有带这个标记的输入才进布局编辑器。 */
+    "x-layoutStructure"?: string;
+    properties?: Record<string, unknown>;
+    required?: unknown[];
   } | null;
 };
 
@@ -67,7 +71,43 @@ export type ComfyWorkbenchControls = {
   negativeTemplate: string;
   /** 其余可写标量（steps / cfg / 将来开放的 sampler 等），通过 `params` 语义键提交。 */
   scalars: ComfyScalarControl[];
+  /**
+   * 结构化布局控件（`schema.x-layoutStructure` 存在时）。
+   * 有它才显示「编辑布局」入口；没有就完全不提，避免给不认识的对象输入。
+   */
+  layout: ComfyLayoutControl | null;
 };
+
+/** 布局条目：`box` 是 `[x1, y1, x2, y2]`（左上、右下），不是 `[x, y, w, h]`。 */
+export type ComfyLayoutItem = {
+  label: "object" | "text" | "character";
+  caption?: string;
+  text?: string;
+  box: [number, number, number, number];
+};
+
+export type ComfyLayout = {
+  width?: number;
+  height?: number;
+  items: ComfyLayoutItem[];
+};
+
+export type ComfyLayoutControl = {
+  name: string;
+  exposure: "basic" | "advanced";
+  description?: string;
+  /** 工作流里的完整布局结构标记（当前只认 `moss`）。 */
+  structure: string;
+};
+
+/** 布局校验失败的原因（由界面翻译，纯函数不碰 i18n）。 */
+export type ComfyLayoutError =
+  | { code: "empty" }
+  | { code: "badBox"; index: number }
+  | { code: "boxOrder"; index: number }
+  | { code: "boxBounds"; index: number }
+  | { code: "textRequired"; index: number }
+  | { code: "captionOrText"; index: number };
 
 /** 由顶层参数或专用控件承载的语义：不进通用标量列表。 */
 const DEDICATED_SEMANTICS = new Set([
@@ -263,6 +303,7 @@ export const deriveComfyWorkbenchControls = (
   let imageSlots = 0;
   let explicitImageSlots = true;
   const scalars: ComfyScalarControl[] = [];
+  let layout: ComfyLayoutControl | null = null;
   for (const input of contract.inputs) {
     if (!isWritable(input)) {
       continue;
@@ -275,6 +316,19 @@ export const deriveComfyWorkbenchControls = (
       continue;
     }
     if (DEDICATED_SEMANTICS.has(input.name)) {
+      continue;
+    }
+    // 结构化输入（当前只有 MOSS 布局板）走专用编辑器，绝不塞进数值输入框。
+    const structure = input.schema?.["x-layoutStructure"];
+    if (typeof structure === "string" && structure.trim() !== "") {
+      if (!layout) {
+        layout = {
+          name: input.name,
+          exposure: input.exposure === "basic" ? "basic" : "advanced",
+          description: input.description,
+          structure: structure.trim(),
+        };
+      }
       continue;
     }
     const control = toScalarControl(input);
@@ -296,8 +350,154 @@ export const deriveComfyWorkbenchControls = (
     negativeWritable: isWritable(negative),
     negativeTemplate: templateText(negative?.example) ?? "",
     scalars,
+    layout,
   };
 };
+
+/**
+ * 校验当前布局（与后端越界检查同一组规则，提交前先拦下）。
+ *
+ * `size` 是画布逻辑尺寸：给了就必须所有框都落在画布内；不给就只校验次序与
+ * 必填项（后端仍会按真实画布复查）。
+ */
+export const validateLayout = (
+  layout: ComfyLayout,
+  size?: { width: number; height: number } | null,
+): ComfyLayoutError | null => {
+  if (!Array.isArray(layout.items) || layout.items.length === 0) {
+    return { code: "empty" };
+  }
+  for (let index = 0; index < layout.items.length; index += 1) {
+    const item = layout.items[index];
+    const box = item?.box;
+    if (
+      !Array.isArray(box) ||
+      box.length !== 4 ||
+      !box.every((value) => Number.isInteger(value))
+    ) {
+      return { code: "badBox", index };
+    }
+    const [x1, y1, x2, y2] = box;
+    if (x1 < 0 || y1 < 0 || x1 >= x2 || y1 >= y2) {
+      return { code: "boxOrder", index };
+    }
+    if (size && (x2 > size.width || y2 > size.height)) {
+      return { code: "boxBounds", index };
+    }
+    if (item.label === "text" && !(item.text ?? "").trim()) {
+      return { code: "textRequired", index };
+    }
+    if (!(item.caption ?? "").trim() && !(item.text ?? "").trim()) {
+      return { code: "captionOrText", index };
+    }
+  }
+  return null;
+};
+
+/**
+ * 按画布尺寸变化**等比缩放**所有框。
+ *
+ * 后端 `sync_layout_size` 只把 `layout.width/height` 改成新尺寸，**不缩放 box**；
+ * 不缩放的话改尺寸后越界检查会直接拒绝提交。这里负责这一步，保证界面所见即所求。
+ */
+export const scaleLayout = (
+  layout: ComfyLayout,
+  from: { width: number; height: number },
+  to: { width: number; height: number },
+): ComfyLayout => {
+  const safeFrom = {
+    width: from.width > 0 ? from.width : 1,
+    height: from.height > 0 ? from.height : 1,
+  };
+  const clamp = (value: number, max: number) =>
+    Math.max(0, Math.min(max, Math.round(value)));
+  return {
+    width: to.width,
+    height: to.height,
+    items: layout.items.map((item) => {
+      const [x1, y1, x2, y2] = item.box;
+      const nx1 = clamp((x1 * to.width) / safeFrom.width, to.width - 1);
+      const ny1 = clamp((y1 * to.height) / safeFrom.height, to.height - 1);
+      const nx2 = clamp((x2 * to.width) / safeFrom.width, to.width);
+      const ny2 = clamp((y2 * to.height) / safeFrom.height, to.height);
+      return {
+        ...item,
+        box: [nx1, ny1, Math.max(nx1 + 1, nx2), Math.max(ny1 + 1, ny2)] as [
+          number,
+          number,
+          number,
+          number,
+        ],
+      };
+    }),
+  };
+};
+
+/** JSON 视图 → 布局对象（非法结构一律拒绝，不做猜测式修补）。 */
+export const parseLayoutJson = (
+  text: string,
+): { layout?: ComfyLayout; error?: string } => {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : String(error) };
+  }
+  if (!isRecord(parsed) || !Array.isArray(parsed.items)) {
+    return { error: "layout must be an object with an items array" };
+  }
+  const items: ComfyLayoutItem[] = [];
+  for (const raw of parsed.items) {
+    if (!isRecord(raw)) {
+      return { error: "each layout item must be an object" };
+    }
+    const box = raw.box;
+    if (
+      !Array.isArray(box) ||
+      box.length !== 4 ||
+      !box.every((value) => typeof value === "number")
+    ) {
+      return { error: "each layout item needs box: [x1, y1, x2, y2]" };
+    }
+    const label = raw.label;
+    if (label !== "object" && label !== "text" && label !== "character") {
+      return { error: "label must be object, text or character" };
+    }
+    items.push({
+      label,
+      caption: typeof raw.caption === "string" ? raw.caption : undefined,
+      text: typeof raw.text === "string" ? raw.text : undefined,
+      box: box as [number, number, number, number],
+    });
+  }
+  const layout: ComfyLayout = { items };
+  if (typeof parsed.width === "number") {
+    layout.width = parsed.width;
+  }
+  if (typeof parsed.height === "number") {
+    layout.height = parsed.height;
+  }
+  return { layout };
+};
+
+/** 布局校验错误 → i18n key（界面自己补 defaultValue 与 index）。 */
+export const layoutErrorI18nKey = (error: ComfyLayoutError): string =>
+  `rightPanel.aiDrawing.layout.err.${error.code}`;
+
+/** 提交前把布局规整成后端 schema 要求的外形（丢弃空的可选字段）。 */
+export const normalizeLayoutForSubmit = (layout: ComfyLayout): ComfyLayout => ({
+  ...(layout.width ? { width: layout.width } : {}),
+  ...(layout.height ? { height: layout.height } : {}),
+  items: layout.items.map((item) => ({
+    label: item.label,
+    ...(item.caption?.trim() ? { caption: item.caption } : {}),
+    ...(item.text?.trim() ? { text: item.text } : {}),
+    box: item.box,
+  })),
+});
+
+/** 提交给 `params` 的一个语义值（标量或结构化布局）。 */
+export type ComfyParamValue = string | number | ComfyLayout;
 
 /**
  * 校验并转换一个标量控件的输入值。
@@ -456,12 +656,26 @@ export const comfyContractCacheKey = (parts: ComfyContractKeyParts): string =>
  * 只**遍历当前契约的控件**，因此上一张工作流残留在表单里的键不会被带过去：
  * 换了模型后旧 `cfg` 就算还留在 state 里，也不在本次控件列表中，自然不提交。
  * 任一项越界即整单返回 error（提交前拦下，边界与执行侧同源）。
+ *
+ * 结构化布局只在**用户明确启用自定义布局**时提交：省略 = 沿用工作流模板
+ * （与 API 语义一致，不拿界面默认值覆盖模板）。
  */
 export const buildWorkflowParams = (
-  controls: { scalars: ComfyScalarControl[] },
+  controls: {
+    scalars: ComfyScalarControl[];
+    layout?: ComfyLayoutControl | null;
+  },
   values: Record<string, string>,
-): { params: Record<string, string | number>; error?: string } => {
-  const params: Record<string, string | number> = {};
+  options?: {
+    layout?: ComfyLayout | null;
+    layoutSize?: { width: number; height: number } | null;
+  },
+): {
+  params: Record<string, ComfyParamValue>;
+  error?: string;
+  layoutError?: ComfyLayoutError;
+} => {
+  const params: Record<string, ComfyParamValue> = {};
   for (const control of controls.scalars) {
     const coerced = coerceScalarValue(control, values[control.name] ?? "");
     if (coerced.error) {
@@ -470,6 +684,13 @@ export const buildWorkflowParams = (
     if (coerced.value !== undefined) {
       params[control.name] = coerced.value;
     }
+  }
+  if (controls.layout && options?.layout) {
+    const invalid = validateLayout(options.layout, options.layoutSize ?? null);
+    if (invalid) {
+      return { params: {}, layoutError: invalid };
+    }
+    params[controls.layout.name] = normalizeLayoutForSubmit(options.layout);
   }
   return { params };
 };
@@ -498,3 +719,36 @@ export const workflowRequestAllowedKeys = (options: {
         "params",
       ]
     : ["prompt", "provider", "model", "seed", "mode"];
+
+/**
+ * 取消后的清理结果（后端 `(cleanup: ...)` 文案 → 四态）。
+ *
+ * 后端只做「尽力清理」：排队中的任务能删，运行中的任务只有在引擎支持
+ * `/api/jobs/{id}/cancel` 时才停得掉。界面上必须如实区分这几种情况，
+ * 不能一律显示「已取消」—— 否则用户以为 GPU 停了，其实还在烧。
+ */
+export type CancelCleanupOutcome =
+  | "interrupted"
+  | "removedFromQueue"
+  | "alreadyFinished"
+  | "engineStillRunning"
+  | "unknown";
+
+export const classifyCancelCleanup = (
+  message: string,
+): CancelCleanupOutcome => {
+  const text = message.toLowerCase();
+  if (text.includes("interrupted")) {
+    return "interrupted";
+  }
+  if (text.includes("removed from queue")) {
+    return "removedFromQueue";
+  }
+  if (text.includes("already finished") || text.includes("not in queue")) {
+    return "alreadyFinished";
+  }
+  if (text.includes("engine still running")) {
+    return "engineStillRunning";
+  }
+  return "unknown";
+};

@@ -263,7 +263,7 @@ fn load_reference_image_from_path(
 }
 
 /// 按文件头识别图片格式（只认 ComfyUI / 各家接口真正能消费的几类）。
-fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+pub(crate) fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
         return Some("image/png");
     }

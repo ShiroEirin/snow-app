@@ -35,7 +35,7 @@ mod openai_stream;
 mod options;
 mod providers;
 mod providers_comfyui;
-mod reference_image;
+pub(crate) mod reference_image;
 mod result_privacy;
 mod runtime;
 
