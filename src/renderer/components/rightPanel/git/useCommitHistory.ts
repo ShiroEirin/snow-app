@@ -6,17 +6,14 @@ import {
   useState,
 } from "react";
 import type { GitCommitFile, GitLogEntry } from "../../../../preload";
+import { subscribeGitRepoUpdated } from "./gitRepoEvents";
 import { ROW_HEIGHT } from "./gitGraphLayout";
 
 const PAGE_SIZE = 50;
 /** 增量刷新最多向前扫描的提交数；超过（新提交过多）则退回整体重载。 */
 const INCREMENTAL_MAX_COMMITS = 200;
 
-export function useCommitHistory(
-  repoPath: string,
-  branch?: string | null,
-  refreshKey?: number,
-) {
+export function useCommitHistory(repoPath: string, branch?: string | null) {
   const [commits, setCommits] = useState<GitLogEntry[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [hasMore, setHasMore] = useState(true);
@@ -24,6 +21,10 @@ export function useCommitHistory(
   const [selectedHash, setSelectedHash] = useState<string | null>(null);
   const [commitFiles, setCommitFiles] = useState<GitCommitFile[]>([]);
   const [isLoadingFiles, setIsLoadingFiles] = useState(false);
+  // 手动刷新（提交图工具栏按钮）的加载态。
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  // 用户停留在下方时被顶出视口的新提交数量，用于「有 N 条新提交」提示。
+  const [pendingNewCommits, setPendingNewCommits] = useState(0);
   // 当前选中的提交文件（hash + path），用于在文件列表中高亮。
   const [viewedCommitFile, setViewedCommitFile] = useState<{
     hash: string;
@@ -39,6 +40,10 @@ export function useCommitHistory(
   const commitsRef = useRef<GitLogEntry[]>([]);
   // 增量前插前记录的内容高度：渲染后按高度差补偿滚动偏移，视口不跳动。
   const scrollAnchorHeightRef = useRef<number | null>(null);
+  // 主动刷新（提交 / 拉取 / 手动刷新）：合并后回到顶部，让新提交直接可见。
+  const revealAfterMergeRef = useRef(false);
+  // 刷新串行队列：status 广播与显式广播可能同时到达，并发增量会重复前插。
+  const refreshChainRef = useRef<Promise<void>>(Promise.resolve());
   // 数据世代：整体重载（切换仓库 / 分支）时自增，让并发中的增量合并结果作废。
   const generationRef = useRef(0);
 
@@ -99,6 +104,9 @@ export function useCommitHistory(
       setSelectedHash(null);
       setCommitFiles([]);
       setViewedCommitFile(null);
+      setPendingNewCommits(0);
+      scrollAnchorHeightRef.current = null;
+      revealAfterMergeRef.current = false;
       loadedCountRef.current = 0;
       loadingRef.current = true;
       try {
@@ -175,9 +183,14 @@ export function useCommitHistory(
    * 同一批数据刷新锚点及其后已加载提交的引用徽章与推送状态（推送会移动
    * origin/* 这类远端跟踪分支，并使本地提交转为已推送）。找不到锚点
    * （rebase / amend / force push 改写了历史）或新增提交超过上限时，退回整体重载。
+   * reveal=true 表示主动操作（提交 / 拉取 / 手动刷新）：合并后回到顶部。
    */
-  const refreshIncrementally = useCallback(
-    async (isCancelled: () => boolean): Promise<void> => {
+  const runIncrementalRefresh = useCallback(
+    async (isCancelled: () => boolean, reveal: boolean): Promise<void> => {
+      // 首屏整体重载仍在进行：重载本身会取到最新数据，无需再排一次。
+      if (loadedCountRef.current === 0 && loadingRef.current) {
+        return;
+      }
       const generation = generationRef.current;
       const loaded = commitsRef.current;
       const anchorHash = loaded[0]?.hash;
@@ -251,55 +264,115 @@ export function useCommitHistory(
       }
 
       if (newCount > 0) {
-        scrollAnchorHeightRef.current =
-          containerRef.current?.offsetHeight ?? null;
-        loadedCountRef.current += newCount;
+        const scroller = containerRef.current?.parentElement;
+        if (reveal) {
+          // 主动操作：合并后回到顶部，新提交直接出现在视野里。
+          revealAfterMergeRef.current = true;
+        } else if ((scroller?.scrollTop ?? 0) > ROW_HEIGHT) {
+          // 视口停在下方：保持画面不动，并提示被顶出视口的新提交。
+          scrollAnchorHeightRef.current =
+            containerRef.current?.offsetHeight ?? null;
+          setPendingNewCommits((prev) => prev + newCount);
+        }
       }
       setCommits((prev) => {
+        // 并发触发已由串行队列挡下；这里再按 hash 去重，兜底重复前插。
+        const prevHashes = new Set(prev.map((commit) => commit.hash));
+        const prepended = scanned
+          .slice(0, newCount)
+          .filter((commit) => !prevHashes.has(commit.hash));
         const merged = prev.map((commit) => {
-          const fresh = freshMeta.get(commit.hash);
-          if (fresh === undefined) {
+          const meta = freshMeta.get(commit.hash);
+          if (meta === undefined) {
             return commit;
           }
-          return isSameMeta(commit, fresh) ? commit : { ...commit, ...fresh };
+          return isSameMeta(commit, meta) ? commit : { ...commit, ...meta };
         });
-        return newCount > 0
-          ? [...scanned.slice(0, newCount), ...merged]
-          : merged;
+        // 绝对赋值（幂等）：重复进入时不会把分页游标越加越大。
+        loadedCountRef.current = prev.length + prepended.length;
+        return prepended.length > 0 ? [...prepended, ...merged] : merged;
       });
     },
     [repoPath, reloadFromStart],
   );
 
+  /** 串行执行增量刷新：status 广播与显式广播可能同时到达，并发前插会重复。 */
+  const enqueueRefresh = useCallback(
+    (isCancelled: () => boolean, reveal: boolean): Promise<void> => {
+      const next = refreshChainRef.current.then(() =>
+        runIncrementalRefresh(isCancelled, reveal),
+      );
+      refreshChainRef.current = next.catch(() => {
+        // 失败由下一次触发重试，队列本身保持可用。
+      });
+      return next;
+    },
+    [runIncrementalRefresh],
+  );
+
+  /** 提交图工具栏的手动刷新：主动操作，有新提交时回到顶部。 */
+  const refresh = useCallback(async (): Promise<void> => {
+    setIsRefreshing(true);
+    try {
+      await enqueueRefresh(() => false, true);
+    } catch {
+      // 取数失败保持现状，等用户重试。
+    } finally {
+      setIsRefreshing(false);
+    }
+  }, [enqueueRefresh]);
+
+  /** 回到最新提交（点击「有 N 条新提交」提示）。 */
+  const scrollToLatest = useCallback((): void => {
+    const scroller = containerRef.current?.parentElement;
+    if (scroller) {
+      scroller.scrollTop = 0;
+    }
+    setPendingNewCommits(0);
+  }, []);
+
   useEffect(() => {
     commitsRef.current = commits;
   }, [commits]);
 
-  // 外部刷新（提交 / 推送 / 拉取 / 手动刷新）：增量合并，保住滚动位置与展开
-  // 的提交详情；只有历史被改写时才整体重载。
-  const handledRefreshKeyRef = useRef(0);
+  // 与 status 刷新共用触发点（操作成功 / 文件 watcher / 远程轮询 / 手动刷新）：
+  // 仓库数据一变就增量合并，保住滚动位置与展开的提交详情；主动操作（提交 /
+  // 拉取）带来的新提交由广播携带的 reveal 标记带回视野。
   useEffect(() => {
-    if (!refreshKey || handledRefreshKeyRef.current === refreshKey) {
-      return;
-    }
-    handledRefreshKeyRef.current = refreshKey;
     let cancelled = false;
-    void refreshIncrementally(() => cancelled);
+    const unsubscribe = subscribeGitRepoUpdated(repoPath, (detail) => {
+      void enqueueRefresh(() => cancelled, detail.revealNewCommits).catch(
+        () => {
+          // 失败由下一次触发重试。
+        },
+      );
+    });
     return () => {
       cancelled = true;
+      unsubscribe();
     };
-  }, [refreshKey, refreshIncrementally]);
+  }, [repoPath, enqueueRefresh]);
 
   // 前插补偿：用户已向下滚动时按内容高度差推回滚动位置（视口内容保持不动）；
-  // 停留在顶部附近时不做补偿，让新提交直接出现在视野里。
+  // 停留在顶部附近时不做补偿，让新提交直接出现在视野里。主动刷新则直接回顶。
   useLayoutEffect(() => {
+    const reveal = revealAfterMergeRef.current;
     const before = scrollAnchorHeightRef.current;
-    if (before === null) {
+    revealAfterMergeRef.current = false;
+    scrollAnchorHeightRef.current = null;
+    if (!reveal && before === null) {
       return;
     }
-    scrollAnchorHeightRef.current = null;
     const scroller = containerRef.current?.parentElement;
     if (!scroller) {
+      return;
+    }
+    if (reveal) {
+      scroller.scrollTop = 0;
+      setPendingNewCommits(0);
+      return;
+    }
+    if (before === null) {
       return;
     }
     const delta = (containerRef.current?.offsetHeight ?? before) - before;
@@ -307,6 +380,26 @@ export function useCommitHistory(
       scroller.scrollTop += delta;
     }
   }, [commits]);
+
+  // 用户自己滚回顶部时清掉「有 N 条新提交」提示。
+  useEffect(() => {
+    if (pendingNewCommits === 0) {
+      return;
+    }
+    const scroller = containerRef.current?.parentElement;
+    if (!scroller) {
+      return;
+    }
+    const handleScroll = (): void => {
+      if (scroller.scrollTop <= ROW_HEIGHT) {
+        setPendingNewCommits(0);
+      }
+    };
+    scroller.addEventListener("scroll", handleScroll, { passive: true });
+    return () => {
+      scroller.removeEventListener("scroll", handleScroll);
+    };
+  }, [pendingNewCommits]);
 
   const loadMore = useCallback(() => {
     if (loadingRef.current || !hasMore) return;
@@ -394,6 +487,8 @@ export function useCommitHistory(
   return {
     commits,
     isLoading,
+    isRefreshing,
+    pendingNewCommits,
     hasMore,
     error,
     selectedHash,
@@ -404,6 +499,7 @@ export function useCommitHistory(
     containerRef,
     sentinelRef,
     handleRowClick,
-    reload: reloadFromStart,
+    refresh,
+    scrollToLatest,
   };
 }

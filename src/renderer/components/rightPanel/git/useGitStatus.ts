@@ -6,6 +6,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import type { GitHeadInfo, GitStatusResult } from "../../../../preload";
+import { notifyGitRepoUpdated } from "./gitRepoEvents";
 import { acquireGitWatch, releaseGitWatch } from "./gitWatchRegistry";
 
 // Fallbacks used until the persisted settings load (a few ms).
@@ -36,8 +37,8 @@ type UseGitStatusResult = {
   refresh: () => Promise<void>;
 };
 
-// 最近一次完整状态的变更数：只由完整状态查询写入，顶栏等轻量入口读取它
-// 展示数量，自身不触发工作区扫描。
+// 最近一次完整状态的变更数：只由完整状态查询写入，顶栏等轻量入口只读取
+// 缓存；需要最新值时显式调用 refreshGitChangeCount。
 const changeCounts = new Map<string, number>();
 const changeCountListeners = new Set<() => void>();
 
@@ -65,10 +66,52 @@ export const useGitChangeCount = (
     repoPath ? (changeCounts.get(repoPath) ?? 0) : 0,
   );
 
+// 轻量入口（顶栏分支下拉）打开时主动取一次变更数：只查询状态，不建立监视。
+const CHANGE_COUNT_MIN_INTERVAL_MS = 800;
+const changeCountRefreshes = new Map<string, Promise<void>>();
+const changeCountRefreshedAt = new Map<string, number>();
+
+export const refreshGitChangeCount = (
+  repoPath: string | null | undefined,
+): Promise<void> => {
+  if (!repoPath) {
+    return Promise.resolve();
+  }
+  const pending = changeCountRefreshes.get(repoPath);
+  if (pending) {
+    return pending;
+  }
+  const now = Date.now();
+  if (
+    now - (changeCountRefreshedAt.get(repoPath) ?? 0) <
+    CHANGE_COUNT_MIN_INTERVAL_MS
+  ) {
+    return Promise.resolve();
+  }
+  changeCountRefreshedAt.set(repoPath, now);
+  const request = window.snow
+    .gitStatus(repoPath)
+    .then((status) => {
+      publishChangeCount(repoPath, status.isRepo ? status.files.length : 0);
+    })
+    .catch(() => {
+      // 失败时保留上次数量，不打扰用户。
+    })
+    .finally(() => {
+      changeCountRefreshes.delete(repoPath);
+    });
+  changeCountRefreshes.set(repoPath, request);
+  return request;
+};
+
 const isSshPath = (path: string): boolean => path.startsWith("ssh://");
 
-const loadGitStatus = (path: string): Promise<GitStatusResult> =>
-  window.snow.gitStatus(path);
+// status 取回成功即广播"仓库已更新"：提交图与状态共用同一刷新触发点。
+const loadGitStatus = async (path: string): Promise<GitStatusResult> => {
+  const status = await window.snow.gitStatus(path);
+  notifyGitRepoUpdated(path);
+  return status;
+};
 
 const loadGitHead = (path: string): Promise<GitHeadInfo> =>
   window.snow.gitHead(path);

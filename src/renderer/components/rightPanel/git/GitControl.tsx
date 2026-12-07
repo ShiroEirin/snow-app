@@ -28,6 +28,7 @@ import type {
 import { useI18n } from "../../../i18n";
 import { GIT_SETTINGS_CHANGED_EVENT } from "../../../constants/gitEvents";
 import { useGitStatus } from "./useGitStatus";
+import { notifyGitRepoUpdated } from "./gitRepoEvents";
 import { useRemotePolling } from "./useRemotePolling";
 import { GitConfirmBubble, type GitConfirmAnchor } from "./GitConfirmBubble";
 import { GitFileList } from "./GitFileList";
@@ -55,8 +56,6 @@ type GitControlProps = {
   onOpenFile?: (filePath: string, fileName: string) => void;
   /** 在文件所在目录打开终端。 */
   onOpenTerminal?: (cwd: string) => void;
-  /** 手动刷新或历史发生变化（提交、推送、拉取成功）时触发，供上层刷新提交图。 */
-  onHistoryRefresh?: () => void;
   /**
    * 手动刷新前重新发现仓库（由面板提供）。返回 false 表示扫描失败或连接
    * 不可用，此时不应继续刷新（可能已失效的）仓库状态。
@@ -123,7 +122,6 @@ export const GitControl = ({
   onStatusSummaryChange,
   onOpenFile,
   onOpenTerminal,
-  onHistoryRefresh,
   onRediscoverRepos,
 }: GitControlProps): React.JSX.Element => {
   const { t } = useI18n();
@@ -496,13 +494,12 @@ export const GitControl = ({
           // 仓库已因重扫而切换：面板按新身份重新挂载并加载，无需刷新旧仓库。
           return;
         }
-        onHistoryRefresh?.();
         await refresh();
       } finally {
         setIsRefreshing(false);
       }
     })();
-  }, [isRefreshing, onRediscoverRepos, onHistoryRefresh, refresh]);
+  }, [isRefreshing, onRediscoverRepos, refresh]);
 
   const handleFileSelect = useCallback(
     (
@@ -704,10 +701,10 @@ export const GitControl = ({
             return;
           }
           committed = true;
-          // 提交产生新历史，刷新提交图。
-          onHistoryRefresh?.();
           applyCommitMessage(repoPath, "");
           commitPendingRef.current = true;
+          // 主动提交：显式广播，不依赖 status 刷新是否成功；提交图回到顶部。
+          notifyGitRepoUpdated(repoPath, { revealNewCommits: true });
           refresh();
           if (!pushAfterCommit) return;
 
@@ -719,8 +716,8 @@ export const GitControl = ({
             targetSetUpstream,
           );
           if (pushResult.success) {
-            // 推送会移动远端跟踪分支（提交图上的 origin/* 徽章），刷新提交图。
-            onHistoryRefresh?.();
+            // 推送移动远端跟踪分支，refresh 即广播刷新提交图。
+            notifyGitRepoUpdated(repoPath);
             refresh();
             loadRemotes();
           } else {
@@ -736,7 +733,7 @@ export const GitControl = ({
         }
       })();
     },
-    [repoPath, refresh, loadRemotes, t, reportGitError, onHistoryRefresh],
+    [repoPath, refresh, loadRemotes, t, reportGitError],
   );
 
   const handleCommit = useCallback(
@@ -804,8 +801,8 @@ export const GitControl = ({
         )
         .then((result) => {
           if (result.success) {
-            // 推送会移动远端跟踪分支（提交图上的 origin/* 徽章），刷新提交图。
-            onHistoryRefresh?.();
+            // 推送移动远端跟踪分支，refresh 即广播刷新提交图。
+            notifyGitRepoUpdated(repoPath);
             refresh();
             loadRemotes();
           } else {
@@ -829,7 +826,6 @@ export const GitControl = ({
       loadRemotes,
       t,
       reportGitError,
-      onHistoryRefresh,
     ],
   );
 
@@ -843,8 +839,8 @@ export const GitControl = ({
         .gitPull(repoPath, targetRemote || undefined, targetBranch || undefined)
         .then((result) => {
           if (result.success) {
-            // 拉取可能带入新提交，刷新提交图。
-            onHistoryRefresh?.();
+            // 拉取可能带入新提交：显式广播并回到最新提交。
+            notifyGitRepoUpdated(repoPath, { revealNewCommits: true });
             refresh();
             loadRemotes();
           } else {
@@ -867,7 +863,6 @@ export const GitControl = ({
       loadRemotes,
       t,
       reportGitError,
-      onHistoryRefresh,
     ],
   );
 

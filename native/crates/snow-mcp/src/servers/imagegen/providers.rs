@@ -59,6 +59,7 @@ impl ImageGenService {
         channel_label: &str,
         timeout_secs: Option<u64>,
         allow_extra_params: bool,
+        proxy_id: &str,
     ) -> napi::Result<Value> {
         let mime_type = mime_for_format(output_format.as_deref().unwrap_or("png"));
         let format_lower = output_format
@@ -86,7 +87,7 @@ impl ImageGenService {
             && !is_grok
             && !is_svg_or_gif
             && images.iter().all(|set| set.is_empty());
-        let client = build_client(timeout_secs).await?;
+        let client = build_client(timeout_secs, Some(proxy_id)).await?;
 
         let tasks: Vec<_> = (0..requests)
             .map(|request_index| {
@@ -153,6 +154,7 @@ impl ImageGenService {
                                 channel_label,
                                 data.iter().cloned().collect(),
                                 mime_type,
+                                proxy_id,
                             )
                             .await;
                         }
@@ -285,6 +287,7 @@ impl ImageGenService {
                             channel_label,
                             data.iter().cloned().collect(),
                             mime_type,
+                            proxy_id,
                         )
                         .await;
                     }
@@ -474,6 +477,7 @@ impl ImageGenService {
                             channel_label,
                             final_images,
                             mime_type,
+                            proxy_id,
                         )
                         .await;
                     }
@@ -497,6 +501,7 @@ impl ImageGenService {
                         channel_label,
                         data.iter().cloned().collect(),
                         mime_type,
+                        proxy_id,
                     )
                     .await
                 }
@@ -528,10 +533,11 @@ impl ImageGenService {
         mask: Option<&ReferenceImage>,
         channel_label: &str,
         timeout_secs: Option<u64>,
+        proxy_id: &str,
     ) -> napi::Result<Value> {
         // 单次调用内并发 n 个子请求（每个子请求 n_samples=1），与 OpenAI 分支同策略。
         let requests = n.max(1);
-        let client = build_client(timeout_secs).await?;
+        let client = build_client(timeout_secs, Some(proxy_id)).await?;
         let endpoint = format!("{base_url}/ai/generate-image");
 
         let tasks: Vec<_> = (0..requests)
@@ -638,6 +644,7 @@ impl ImageGenService {
                         channel_label,
                         vec![json!({ "b64_json": b64 })],
                         "image/png".to_string(),
+                        proxy_id,
                     )
                     .await
                 }
@@ -704,7 +711,7 @@ impl ImageGenService {
         // （多路流式事件无法区分归属，预览会互相覆盖）。
         let requests = n.max(1);
         let allow_stream = stream_enabled && on_chunk.is_some() && requests == 1;
-        let client = build_client(timeout_secs).await?;
+        let client = build_client(timeout_secs, Some(channel.proxy_id.as_str())).await?;
 
         // --- Nano Banana 2+: Interactions API 共享配置 ---
         let interactions_endpoint = format!("{base_url}/interactions");

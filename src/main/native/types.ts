@@ -3,6 +3,10 @@ import type { HtmlPreviewDocument } from "../../shared/htmlPreview";
 import type { BackupR2Config, BackupTarget } from "../../shared/backupSchedule";
 import type { MessageOrigin } from "../../preload/types/api";
 import type {
+  ProxyProbeInput,
+  ProxyProbeResult,
+} from "../../preload/types/settings";
+import type {
   PromptOptimizationRequest,
   PromptOptimizationResult,
 } from "../../preload/types/promptOptimization";
@@ -11,6 +15,7 @@ import type {
   ReplyPredictionResult,
   ToolCorrectionRequest,
   ToolCorrectionResponse,
+  LastMessageUsage,
 } from "../../preload/types/chat";
 
 export type NativePromptOptimizationRequest = Omit<
@@ -1274,6 +1279,7 @@ export type DecisionModelTestInput = {
   provider: string;
   apiKey: string;
   model: string;
+  proxyId?: string;
 };
 
 /** 待检测的嵌入模型配置（dimensions 为 0 表示不指定维度）。 */
@@ -1284,6 +1290,7 @@ export type EmbeddingTestInput = {
   baseUrl: string;
   apiKey: string;
   dimensions: number;
+  proxyId?: string;
 };
 
 /** 待检测的重排模型配置。 */
@@ -1292,6 +1299,7 @@ export type RerankingTestInput = {
   modelName: string;
   baseUrl: string;
   apiKey: string;
+  proxyId?: string;
 };
 
 /** 一次模型连接自检的结果（持久化，重启后仍可查看）。 */
@@ -1875,6 +1883,10 @@ export type MemoryStats = {
   active: number;
   pending: number;
   archived: number;
+  /** 当前项目的条目数（全部状态）；无项目上下文时为 0。 */
+  projectTotal: number;
+  /** 跨项目用户记忆条目数（不依赖当前项目）。 */
+  globalTotal: number;
 };
 
 export type ScheduledTaskRunRecord = {
@@ -2726,6 +2738,8 @@ export type NativeBridge = ImageGenerationNativeApi & {
   ) => Promise<string>;
 
   getSystemSettingValue: (settingCode: string) => Promise<string | null>;
+  /** 通过指定代理探测出口 IP（Rust 侧发起异步请求，不阻塞主进程）。 */
+  testProxy: (input: ProxyProbeInput) => Promise<ProxyProbeResult>;
   setSystemSetting: (
     settingName: string,
     settingCode: string,
@@ -3436,6 +3450,9 @@ export type NativeBridge = ImageGenerationNativeApi & {
     correctionJson: string,
   ) => Promise<boolean>;
   listChatMessages: (conversationId: string) => Promise<ChatMessageRecord[]>;
+  lastMessageUsage: (
+    conversationId: string,
+  ) => Promise<LastMessageUsage | null>;
   listUserMessages: (conversationId: string) => Promise<UserMessageSummary[]>;
   listChatMessagesPaginated: (
     conversationId: string,
@@ -4157,6 +4174,7 @@ export type NativeBridge = ImageGenerationNativeApi & {
     offset: number,
     status?: string,
     kind?: string,
+    scope?: string,
   ) => Promise<MemoryPage>;
   /** 面板关键词检索：与列表同形分页（条目 + 命中总数 + 是否有更多）。 */
   searchProjectMemories: (
@@ -4166,6 +4184,7 @@ export type NativeBridge = ImageGenerationNativeApi & {
     offset: number,
     status?: string,
     kind?: string,
+    scope?: string,
   ) => Promise<MemoryPage>;
   /** 列出多个会话（主会话 + 其子代理 / WorkFlow 节点会话）保存的记忆。 */
   listProjectMemoriesByConversations: (
@@ -4184,6 +4203,7 @@ export type NativeBridge = ImageGenerationNativeApi & {
   ) => Promise<MemoryRecord>;
   deleteProjectMemory: (memoryId: string) => Promise<boolean>;
   clearProjectMemories: (directoryId: string) => Promise<number>;
+  clearGlobalMemories: () => Promise<number>;
   getProjectMemoryStats: (directoryId: string) => Promise<MemoryStats>;
   countProjectMemoriesByConversations: (
     conversationIds: string[],

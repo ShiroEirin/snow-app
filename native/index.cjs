@@ -85,6 +85,7 @@ const requiredExports = [
   "updateProjectMemory",
   "deleteProjectMemory",
   "clearProjectMemories",
+  "clearGlobalMemories",
   "getProjectMemoryStats",
   "countProjectMemoriesByConversations",
   // 记忆来源会话解析（含子代理 / WorkFlow 节点会话，供「来自会话」徽章跳转）
@@ -97,6 +98,8 @@ const requiredExports = [
   "cancelMcpOAuthLogin",
   // 全局子代理工具目录（不依赖项目）
   "listMcpGlobalServers",
+  // 代理出口自检（设置 → 代理与搜索引擎 → 测试出口，缺它会导致旧绑定加载）
+  "testProxy",
   // 子代理白名单不可用工具诊断
   "diagnoseSubAgentTools",
   // 敏感命令决策模型辅助（拦截提示展示判定 / 托管执行）

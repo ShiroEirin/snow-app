@@ -508,6 +508,17 @@ export const en = {
   "scheduledTask.sidebarEntry": "Scheduled Tasks",
   "scheduledTask.title": "Scheduled Tasks",
   "scheduledTask.createNew": "New scheduled task",
+  "scheduledTask.tabAi": "AI create",
+  "scheduledTask.tabCustom": "Custom create",
+  "scheduledTask.ai.title": "Describe the scheduled task you want",
+  "scheduledTask.ai.placeholder":
+    "e.g. Every weekday at 9am, summarize yesterday's git commits and send them to me",
+  "scheduledTask.ai.submit": "Create with AI",
+  "scheduledTask.ai.shortcutHint":
+    "Enter to create · Shift + Enter for a new line",
+  "scheduledTask.ai.transitionTitle": "Opening the AI chat",
+  "scheduledTask.ai.prompt":
+    'Create a scheduled task for me.\n\nMy description:\n{{request}}\n\nFill in the task name, the prompt to run, and the schedule, then create it with the config-manage tool (action=set, scope=scheduledTasks, key="new"). Ask me first if anything is unclear.',
   "scheduledTask.create": "Create task",
   "scheduledTask.name": "Name",
   "scheduledTask.namePlaceholder": "e.g. Daily code review reminder",
@@ -749,8 +760,8 @@ export const en = {
     "Also delete the {{count}} project memories saved from this conversation",
   "sidebar.chatDeleteMemoriesOptionBatch":
     "Also delete the {{count}} project memories saved from the selected conversations",
-  "memory.sidebarEntry": "Project Memory",
-  "memory.modalTitle": "Project Memory",
+  "memory.sidebarEntry": "Memory",
+  "memory.modalTitle": "Memory",
   "memory.filterAllStatuses": "All",
   "memory.filterKind": "Kind",
   "memory.filterAllKinds": "All kinds",
@@ -761,10 +772,22 @@ export const en = {
   "memory.scopeLabel": "Scope",
   "memory.scopeGlobalHint":
     "Saved with scope=user: injected into every project's new conversations.",
+  "memory.tabProject": "This project",
+  "memory.tabGlobal": "Cross-project",
+  "memory.tabProjectHint": "Memories stored for the active project only.",
+  "memory.tabGlobalHint":
+    "Cross-project user memory: injected into every project's new conversations.",
+  "memory.noProjectHint": "Select a project to browse its project memory.",
+  "memory.globalEmptyHint":
+    "No cross-project memories yet. Save durable user preferences with scope=user, or add one manually.",
   "memory.delete": "Delete",
   "memory.save": "Save",
   "memory.titlePlaceholder": "Title (dedup key)",
   "memory.contentPlaceholder": "Details (paths, commands, reasons...)",
+  "memory.preview": "Preview",
+  "memory.editSource": "Edit",
+  "memory.previewEmpty":
+    "Nothing to preview yet. Switch to Edit to write the content.",
   "memory.tagsPlaceholder": "Tags (comma separated)",
   "memory.kindLabel": "Kind",
   "memory.importanceLabel": "Importance level",
@@ -805,6 +828,12 @@ export const en = {
   "memory.deleteTitle": "Delete memory",
   "memory.clearConfirm":
     "Permanently delete ALL {{count}} memories of this project? This cannot be undone.",
+  "memory.clearGlobal": "Clear cross-project memories",
+  "memory.clearGlobalConfirm":
+    "Permanently delete ALL {{count}} cross-project memories? They will no longer be injected into any project. This cannot be undone.",
+  "memory.promoteToGlobal": "Promote to cross-project",
+  "memory.promoteToGlobalHint":
+    "Move this verified memory into the cross-project bank so every project can use it.",
   "memory.clearTitle": "Clear memory bank",
   "memory.multiSelect": "Multi-select",
   "memory.multiSelectExit": "Exit multi-select",
@@ -832,7 +861,8 @@ export const en = {
   "sidebar.chatDeleteProgressImages": "Deleting images {{percent}}%",
   "sidebar.chatDeleteProgressData": "Deleting conversation data {{percent}}%",
   "sidebar.chatDeleteProgressCleanup": "Cleaning attachments {{percent}}%",
-  "sidebar.chatDeleteProgressCompact": "Reclaiming archive storage...",
+  "sidebar.chatDeleteProgressCompact":
+    "Reclaiming archive storage {{percent}}%",
   "sidebar.chatMultiSelectExit": "Exit",
   "sidebar.chatMultiSelectGroupSelect": "Select this group",
   "sidebar.chatMultiSelectGroupDeselect": "Deselect this group",
@@ -2355,7 +2385,7 @@ export const en = {
   "sidebar.newChat": "New Chat",
   "sidebar.more": "More",
   "sidebar.morePendingMemos": "{{count}} pending memos",
-  "sidebar.moreMemories": "{{count}} project memory entries",
+  "sidebar.moreMemories": "{{count}} memory entries",
   "sidebar.moreScheduledTasks": "{{count}} active scheduled tasks",
   "sidebar.morePlugins": "{{count}} enabled plugins / scripts",
   "sidebar.settings": "Settings",
@@ -3036,12 +3066,16 @@ export const en = {
   "settings.noApiSearchResults": "No API profiles match your search.",
   "settings.apiSearchResultCount": "Found {count} profile(s)",
   "settings.proxySettings": "Proxy and search engine",
-  "settings.proxySettingsInfo": "Configure HTTP proxy and network access.",
+  "settings.proxySettingsInfo":
+    "Configure HTTP proxy, search engine, and network access.",
   "settings.proxyBrowserTitle": "Proxy and search engine",
-  "settings.closeProxyBrowserSettings": "Close proxy and browser settings",
-  "settings.proxyBrowserLoadError": "Failed to load proxy and browser settings",
-  "settings.proxyBrowserSaveSuccess": "Saved proxy and browser settings.",
-  "settings.proxyBrowserSaveError": "Failed to save proxy and browser settings",
+  "settings.closeProxyBrowserSettings":
+    "Close proxy and search engine settings",
+  "settings.proxyBrowserLoadError":
+    "Failed to load proxy and search engine settings",
+  "settings.proxyBrowserSaveSuccess": "Saved proxy and search engine settings.",
+  "settings.proxyBrowserSaveError":
+    "Failed to save proxy and search engine settings",
   "settings.proxyBrowserImportSuccess": "Synced proxy settings from Snow CLI.",
   "settings.proxyBrowserImportError": "Failed to sync Snow CLI proxy settings",
   "settings.autoDetectBrowser": "Auto detect",
@@ -3053,6 +3087,63 @@ export const en = {
   "settings.searchEngine": "Search engine",
   "settings.searchEngines": "Search engines",
   "settings.syncSnowCliProxy": "Sync Snow CLI proxy config",
+  "settings.proxyTab": "Proxy",
+  "settings.browserTab": "Search engine",
+  "settings.proxyProfilesTitle": "Proxy profiles",
+  "settings.proxyProfilesInfo":
+    "Keep multiple proxies with only one active at a time. The active proxy handles API requests, the built-in browser and web search.",
+  "settings.proxyAdd": "Add proxy",
+  "settings.proxyProfilesEmpty": "No proxy configured",
+  "settings.proxyProfilesEmptyHint":
+    "Without a proxy the app follows the system network and system proxy. Add one to switch between profiles.",
+  "settings.proxyAuthTag": "Auth",
+  "settings.proxyActiveTag": "Active",
+  "settings.proxyDisableAction": "Disable this proxy",
+  "settings.proxyEnableAction": "Enable this proxy",
+  "settings.proxyEdit": "Edit proxy",
+  "settings.proxyEditShort": "Edit",
+  "settings.proxyDelete": "Delete proxy",
+  "settings.proxyDeleteShort": "Delete",
+  "settings.proxyDeleteTitle": "Delete proxy",
+  "settings.proxyDeleteMessage":
+    'Delete proxy "{{name}}"? Only this proxy profile is removed.',
+  "settings.proxyName": "Name",
+  "settings.proxyNamePlaceholder": "e.g. Office proxy",
+  "settings.proxyProtocol": "Protocol",
+  "settings.proxyAddressHint":
+    "The address is reached directly from this device. Make sure the proxy is running there.",
+  "settings.proxyRequiresAuth": "Requires username and password (optional)",
+  "settings.proxyUsername": "Username",
+  "settings.proxyPassword": "Password",
+  "settings.proxyEnableLabel": "Enable this proxy",
+  "settings.proxyEnableHint":
+    "Only one proxy can be active at a time; enabling this one replaces the others.",
+  "settings.proxyNameRequired": "Enter a proxy name.",
+  "settings.proxyHostRequired": "Enter the proxy host.",
+  "settings.proxyUsernameRequired":
+    "Enter the username when authentication is enabled.",
+  "settings.proxyTest": "Test exit",
+  "settings.proxyTesting": "Testing...",
+  "settings.proxyTestSuccess": "Exit IP {{ip}} · {{latency}} ms",
+  "settings.proxyTestFailed": "Proxy test failed",
+  "settings.proxySave": "Save",
+  "settings.proxyDefaultName": "Proxy {{index}}",
+  "settings.proxyActiveEndpoint": "Active proxy",
+  "settings.proxyProfileCount": "Proxy profiles",
+  "settings.browserSettingsSectionTitle": "Browser & search",
+  "settings.browserSettingsSectionInfo":
+    "Browser, search engines and site blocking rules used by the built-in browser and web search.",
+  "settings.searchEnginesMulti":
+    "Search engines (select one or more, at least one)",
+  "settings.resetBrowserSettings": "Reset browser settings",
+  "settings.syncSnowCliProxyHint":
+    "Reads ~/.snow/proxy-config.json and only adds or updates one Snow CLI proxy; existing proxies are kept.",
+  "settings.syncSnowCliProxyShort": "Sync Snow CLI",
+  "settings.proxyForService": "Network proxy",
+  "settings.proxyForServiceInfo":
+    "Requests for this configuration use the selected proxy; by default it follows the system-enabled proxy, and connects directly when none is enabled.",
+  "settings.proxyFollowSystemActive": "Follow system ({{name}})",
+  "settings.proxyFollowSystemNone": "Follow system (no proxy enabled)",
   "settings.saveProxyBrowserSettings": "Save settings",
   "settings.proxyBrowserManualTitle": "Manual configuration",
   "settings.proxyBrowserManualInfo":
@@ -4391,6 +4482,12 @@ export const en = {
   "settings.sessionCacheTtlLabel": "Lifetime (minutes)",
   "settings.sessionCacheTtlHint":
     "Range 1-10080 minutes; overflow is truncated automatically.",
+  "settings.sshIdleTimeoutTitle": "SSH remote connection",
+  "settings.sshIdleTimeoutInfo":
+    "How long a remote project keeps its connection after it loses focus. The connection closes once it has been idle for this long; 0 keeps it open.",
+  "settings.sshIdleTimeoutLabel": "Idle disconnect (seconds)",
+  "settings.sshIdleTimeoutHint":
+    "Range 0-3600 seconds; 0 keeps the connection open.",
   "settings.attachContextTitle": "Conversation context injection",
   "settings.attachContextInfo":
     "Drag a past conversation into the input box to inject it as the opening context of the current conversation. It is cleaned automatically before injection (thinking chains and tool execution details removed) and trimmed to fit the budget to protect the context window.",
@@ -4398,6 +4495,13 @@ export const en = {
   "settings.attachContextTotalBudget":
     "Total budget for all attachments (characters)",
   "settings.attachContextReset": "Restore defaults",
+  "settings.memoryInjectionTitle": "Memory injection",
+  "settings.memoryInjectionInfo":
+    "Entry and character budgets for injecting cross-project (global) memories into new conversations. The project layer keeps its own fixed budget; the two layers never compete for space, and overflow is truncated.",
+  "settings.memoryInjectionEntries": "Cross-project memory entries",
+  "settings.memoryInjectionChars": "Cross-project memory characters",
+  "settings.memoryInjectionHint":
+    "Range 1-50 entries / 200-8000 characters; out-of-range values are clamped.",
   "settings.attachContextSaved": "Saved",
   "settings.attachContextBudgetHint":
     "Range 1000-200000; overflow is truncated automatically.",
@@ -4849,7 +4953,7 @@ export const en = {
   "settings.shortcutOpenUserMessageRail": "Open/close user message panel",
   "settings.shortcutCycleProject": "Cycle through projects",
   "settings.shortcutOpenExplorer": "Toggle current project explorer",
-  "settings.shortcutOpenProjectMemory": "Open project memory",
+  "settings.shortcutOpenProjectMemory": "Open memory",
   "settings.shortcutOpenScheduledTasks": "Open scheduled tasks",
   "settings.shortcutOpenPlugins": "Open plugins",
   "settings.shortcutCycleApiProfile": "Open API provider picker",
@@ -5692,7 +5796,7 @@ export const en = {
   "chat.memory.agentSubBadge": "Sub-agents {{count}}",
   "chat.memory.agentMainName": "Main agent",
   "chat.memory.agentSubName": "Sub-agents / WorkFlow nodes",
-  "chat.memory.locateInLibrary": "Locate in project memory",
+  "chat.memory.locateInLibrary": "Locate in memory library",
   "chat.memory.moveToGlobal": "Make cross-project",
   "chat.memory.moveToProject": "Move back to this project",
   "chat.memory.deleteAll": "Delete memories from this conversation",
@@ -6019,6 +6123,13 @@ export const en = {
   "settings.browserHomepagePlaceholder":
     "Enter URL, leave empty for blank page",
   "settings.browserHomepageHint": "Empty means a blank page",
+  "settings.browserCompatTitle": "Browser environment compatibility",
+  "settings.browserCompatHint":
+    "Use a standard Chrome identity (UA and window.chrome) so Cloudflare and similar human checks accept the built-in browser. Turn off to restore the Electron identity; reload open pages to apply.",
+  "settings.browserCompatSaved": "Saved. Reload open pages to apply.",
+  "settings.browserCompatUa": "User-Agent",
+  "settings.browserCompatUaHint":
+    "Clear the field to fall back to the kernel default. Must be a full UA starting with Mozilla/; keep the Chrome major version aligned with the Electron kernel, otherwise human verification may fail.",
   "settings.browserHomepageSaved": "Homepage saved",
   "settings.browserPasswords": "Passwords",
   "settings.browserPasswordsHint":
@@ -6338,6 +6449,7 @@ export const en = {
   "rightPanel.tabContextNewBrowser": "New Browser",
   "rightPanel.tabContextNewDrawing": "New Drawing Workspace",
   "rightPanel.tabContextNewTasks": "Task manager",
+  "rightPanel.tabContextGroupNew": "New",
   "rightPanel.tabContextGroupOpen": "Open in",
   "rightPanel.tabContextGroupPlugins": "Plugins",
   "rightPanel.tabContextGroupClose": "Close",
@@ -6934,6 +7046,10 @@ export const en = {
   "git.graphLoading": "Loading commits...",
   "git.graphNoCommits": "No commits yet",
   "git.graphError": "Failed to load commit history",
+  "git.commitHistory": "Commits",
+  "git.refreshCommits": "Refresh Commits",
+  "git.newCommits": "{{count}} new commits",
+  "git.newCommitsHint": "Jump to the newest commits",
   "git.viewCommitFileDiff": "View File Diff in This Commit",
   "git.graphTooltipHash": "Commit",
   "git.graphTooltipAuthor": "Author",
@@ -8367,23 +8483,26 @@ export const en = {
   "explorer.transferUpload": "Upload files…",
   "explorer.uploadToTarget":
     "Upload files to the selected folder (workspace root if none is selected)",
+  "explorer.uploadFolderToTarget":
+    "Upload folders to the selected folder (workspace root if none is selected)",
   "explorer.uploadSelectTitle": "Select files to upload",
-  "explorer.uploadConfirmTitle": "Upload files",
+  "explorer.uploadFolderSelectTitle": "Select folders to upload",
+  "explorer.uploadConfirmTitle": "Upload",
   "explorer.uploadConfirmMessage":
-    "Upload {{count}} file(s) to the folder below:",
+    "Upload {{count}} item(s) to the folder below:",
   "explorer.uploadConfirmButton": "Upload",
-  "explorer.uploadSkippedDirs":
-    "{{count}} folder(s) skipped: only regular files can be uploaded",
-  "explorer.uploadNoFilesTitle": "No files to upload",
-  "explorer.uploadNoFilesMessage":
-    "Only regular files can be uploaded. Folders are not supported.",
+  "explorer.uploadNoFilesTitle": "Nothing to upload",
+  "explorer.uploadNoFilesMessage": "No files or folders were selected.",
+  "explorer.uploadNoTransferableFiles":
+    "The selection does not contain any files to upload.",
   "explorer.uploadConflictTitle": "Name already exists",
   "explorer.uploadConflictMessage":
-    "{{count}} file(s) already exist in the target folder:",
+    "{{count}} item(s) already exist in the target folder:",
   "explorer.uploadConflictReplace": "Replace",
   "explorer.uploadConflictKeepBoth": "Keep both",
-  "explorer.uploadPartialError": "{{count}} file(s) failed to upload",
+  "explorer.uploadPartialError": "{{count}} item(s) failed to upload",
   "explorer.transferUploadToHere": "Upload files here…",
+  "explorer.transferUploadFolderToHere": "Upload folders here…",
   "explorer.transferDownload": "Download to local…",
   "explorer.transferDownloadMulti": "Download {{count}} files to local…",
   "explorer.transfersTitle": "File transfers",

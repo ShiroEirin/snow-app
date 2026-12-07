@@ -54,6 +54,18 @@ import {
 } from "../appControlBroker";
 import { dispatchRemoteWorkspaceCommand } from "../../ssh/remoteWorkspaceCommand";
 import { dispatchBackgroundRemoteWorkspaceCommand } from "../../ssh/sshWorkspaceLease";
+import { applySshIdleTimeoutSetting } from "../../ssh/sshIdleTimeoutSetting";
+import { SSH_IDLE_TIMEOUT_SETTING } from "../../../shared/sshConnectionSettings";
+import {
+  BROWSER_CHROME_COMPAT_SETTING_CODE,
+  BROWSER_CHROME_COMPAT_UA_SETTING_CODE,
+  resolveBrowserChromeCompatSetting,
+} from "../../../shared/browserChromeCompat";
+import {
+  getBrowserDefaultChromeUserAgent,
+  setBrowserChromeCompatEnabled,
+  setBrowserChromeCompatUserAgent,
+} from "../../browser/browserUserAgent";
 import {
   abortSshCommand,
   registerSshCommandAbort,
@@ -179,6 +191,10 @@ export const registerNativeHandlers = (native: NativeBridge): void => {
         taskContractJson,
       ),
   );
+  // 内置浏览器兼容模式的默认 UA（设置面板展示用）。
+  ipcMain.handle("browser:default-user-agent", () =>
+    getBrowserDefaultChromeUserAgent(),
+  );
   ipcMain.handle(
     "settings:set-system-setting",
     async (
@@ -204,6 +220,20 @@ export const registerNativeHandlers = (native: NativeBridge): void => {
       // 语言设置变化后刷新主进程文案缓存（托盘等原生菜单随之重建）。
       if (settingCode === MAIN_LANGUAGE_SETTING_CODE) {
         await refreshMainLocale();
+      }
+      // SSH 空闲断开时长立即作用于连接管理器（0 表示不自动断开）。
+      if (settingCode === SSH_IDLE_TIMEOUT_SETTING) {
+        applySshIdleTimeoutSetting(settingValue);
+      }
+      // 内置浏览器 Chrome 环境兼容开关立即作用于后续请求。
+      if (settingCode === BROWSER_CHROME_COMPAT_SETTING_CODE) {
+        setBrowserChromeCompatEnabled(
+          resolveBrowserChromeCompatSetting(settingValue),
+        );
+      }
+      // 自定义 UA 变更立即作用于后续请求。
+      if (settingCode === BROWSER_CHROME_COMPAT_UA_SETTING_CODE) {
+        setBrowserChromeCompatUserAgent(settingValue);
       }
       return result;
     },

@@ -206,6 +206,8 @@ pub struct ApiConfigRecord {
     pub partial_retry_max_chars: Option<i32>,
     pub system_prompt_ids_json: String,
     pub custom_header_scheme_id: String,
+    /// 运行时绑定的网络代理 id（来自 proxy_bindings，不写入数据库）。
+    pub proxy_id: String,
     pub config_json: String,
     pub source: String,
     /// 列表展示顺序号（越小越靠前，由拖拽/上移下移维护）；新建档案自动取当前最大值 +1。
@@ -907,6 +909,16 @@ pub struct ChatMessagePage {
     pub checkpoint_ids: Vec<String>,
 }
 
+/// 最近一条携带上下文用量的消息（assistant 或上下文压缩边界）的 token
+/// 快照。回滚截断后只需这一行即可恢复上下文用量，避免把剩余历史整段读出。
+#[napi(object)]
+pub struct LastMessageUsage {
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_creation_input_tokens: i64,
+    pub cache_read_input_tokens: i64,
+}
+
 #[napi(object)]
 pub struct MemoRecord {
     pub id: String,
@@ -997,13 +1009,17 @@ pub struct MemoryPage {
     pub has_more: bool,
 }
 
-/// 项目记忆库统计（面板徽标与注入章节尾部汇总用）。
+/// 记忆库统计（面板徽标与注入章节尾部汇总用）。
 #[napi(object)]
 pub struct MemoryStats {
     pub total: i32,
     pub active: i32,
     pub pending: i32,
     pub archived: i32,
+    /// 当前项目的条目数（全部状态）；无项目上下文时为 0。
+    pub project_total: i32,
+    /// 跨项目用户记忆条目数（不依赖当前项目）。
+    pub global_total: i32,
 }
 
 #[napi(object)]
