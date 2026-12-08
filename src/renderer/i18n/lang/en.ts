@@ -251,6 +251,9 @@ export const en = {
   "sidebar.localDirectoryDropHint": "Or use Select folder below",
   "sidebar.localDirectoryDropSingleError": "Drop exactly one folder.",
   "sidebar.localDirectoryDropTypeError": "Only folders can be added here.",
+  "sidebar.localDirectoryGitInit":
+    "This folder is not a Git repository yet; check to run git init when adding it",
+  "sidebar.initGitRepositoryError": "Failed to initialize git repository",
   "sidebar.createProjectError": "Failed to create project",
   "sidebar.selectCreateProjectParentTitle":
     "Choose a folder to save the new project",
@@ -292,6 +295,15 @@ export const en = {
   "sidebar.deleteDirectory": "Delete",
   "sidebar.deleteDirectoryTitle": "Delete directory",
   "sidebar.deleteDirectoryError": "Failed to delete workspace directory",
+  "sidebar.deleteDirectoryLocalFiles": "Also delete the local folder",
+  "sidebar.deleteDirectoryLocalFilesHint":
+    "Permanently deletes the project files on disk; cannot be undone",
+  "sidebar.deleteDirectoryLocalFilesConfirm": "Delete permanently",
+  "sidebar.deleteDirectoryLocalFilesKeyword": "delete permanently",
+  "sidebar.deleteDirectoryLocalFilesInputHint":
+    'Type "{{keyword}}" to confirm permanent deletion',
+  "sidebar.deleteDirectoryLocalFilesMessage":
+    "This permanently deletes {{path}} and everything inside it. This cannot be undone.",
   "sidebar.directoryContextMenu": "Directory actions",
   "sidebar.directoryDeleteConfirm":
     "Are you sure you want to delete this directory?",

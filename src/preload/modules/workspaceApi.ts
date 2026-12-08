@@ -12,8 +12,10 @@ import type {
   ProjectCollectionRecord,
   ResolvedFileLink,
   WorkspaceDirectoryInput,
+  WorkspaceDirectoryDeleteOptions,
   WorkspaceDirectoryRecord,
   WorkspaceDirectoryVerifyReport,
+  WorkspaceGitState,
   WorkspaceRelinkRecord,
   WorkspaceRelinkResult,
 } from "../types";
@@ -91,12 +93,17 @@ export const workspaceApi = {
     ipcRenderer.invoke("workspace-directories:reorder", items),
   deleteWorkspaceDirectory: (
     directoryId: string,
+    options?: WorkspaceDirectoryDeleteOptions,
   ): Promise<WorkspaceDirectoryRecord[]> =>
-    ipcRenderer.invoke("workspace-directories:delete", directoryId),
+    ipcRenderer.invoke("workspace-directories:delete", directoryId, options),
   verifyWorkspaceDirectory: (
     directoryId: string,
   ): Promise<WorkspaceDirectoryVerifyReport> =>
     ipcRenderer.invoke("workspace-directories:verify", directoryId),
+  getWorkspaceGitState: (path: string): Promise<WorkspaceGitState> =>
+    ipcRenderer.invoke("workspace-directories:git-state", path),
+  initWorkspaceGitRepository: (path: string): Promise<void> =>
+    ipcRenderer.invoke("workspace-directories:init-git", path),
   relinkWorkspaceDirectory: (
     oldDirectoryId: string,
     newPath: string,

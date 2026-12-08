@@ -98,12 +98,31 @@ export const registerWorkspaceHandlers = (native: NativeBridge): void => {
   );
   ipcMain.handle(
     "workspace-directories:delete",
-    async (_event, directoryId: unknown) => {
+    async (_event, directoryId: unknown, options: unknown) => {
       if (typeof directoryId !== "string" || !directoryId.trim()) {
         throw new Error("Workspace directory ID is required");
       }
 
-      await native.deleteWorkspaceDirectory(directoryId.trim());
+      const normalizedDirectoryId = directoryId.trim();
+      const deleteLocalFiles =
+        typeof options === "object" &&
+        options !== null &&
+        (options as { deleteLocalFiles?: unknown }).deleteLocalFiles === true;
+
+      // 删除前先停掉本地目录监听，避免递归删除过程中产生大量变更事件。
+      if (deleteLocalFiles) {
+        const target = (await native.listWorkspaceDirectories()).find(
+          (directory) => directory.directoryId === normalizedDirectoryId,
+        );
+        if (target?.kind === "local") {
+          stopDirectoryWatch(target.path);
+        }
+      }
+
+      await native.deleteWorkspaceDirectory(
+        normalizedDirectoryId,
+        deleteLocalFiles,
+      );
       const directories = await native.listWorkspaceDirectories();
       broadcastDirectoryListChanged();
       return directories;
@@ -447,6 +466,24 @@ export const registerWorkspaceHandlers = (native: NativeBridge): void => {
         : await dialog.showOpenDialog(options);
 
       return result.canceled ? null : (result.filePaths[0] ?? null);
+    },
+  );
+  ipcMain.handle(
+    "workspace-directories:git-state",
+    async (_event, dirPath: unknown) => {
+      if (typeof dirPath !== "string" || !dirPath.trim()) {
+        throw new Error("Directory path is required");
+      }
+      return native.getWorkspaceGitState(dirPath.trim());
+    },
+  );
+  ipcMain.handle(
+    "workspace-directories:init-git",
+    async (_event, dirPath: unknown) => {
+      if (typeof dirPath !== "string" || !dirPath.trim()) {
+        throw new Error("Directory path is required");
+      }
+      await native.initWorkspaceGitRepository(dirPath.trim());
     },
   );
   ipcMain.handle(
