@@ -39,6 +39,18 @@
   cursor: not-allowed;
 }
 
+.theme-mode-option-label {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+  text-align: center;
+}
+
+.theme-mode-selector-even .theme-mode-option {
+  flex: 0 0 auto;
+  min-width: 96px;
+}
+
 .theme-preset-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));

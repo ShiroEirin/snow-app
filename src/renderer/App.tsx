@@ -14,8 +14,13 @@ import { TopBar } from "./components/TopBar";
 import { isFeaturePageView } from "./components/featurePages";
 import { SETTINGS_VIEW_IDS } from "./components/sidebar/settingsItems";
 import { NotificationNavigationBridge } from "./components/NotificationNavigationBridge";
+import { ProjectWorkspaceBridge } from "./workspace/ProjectWorkspaceBridge";
+import { QuickSwitchPalette } from "./components/quickSwitch/QuickSwitchPalette";
+import { closeQuickSwitch } from "./workspace/quickSwitchStore";
+import { useWorkspaceLayoutMode } from "./workspace/workspaceLayoutStore";
 import { RemoteControlBridge } from "./components/RemoteControlBridge";
 import { PluginBackgroundBridge } from "./plugins/PluginBackgroundBridge";
+import { PluginRendererHooksBridge } from "./plugins/PluginRendererHooksBridge";
 import { PluginRuntimeBridge } from "./plugins/PluginRuntimeBridge";
 import { ClientScriptBridge } from "./userscripts/ClientScriptBridge";
 import {
@@ -535,6 +540,17 @@ export const App = (): React.JSX.Element => {
   // 避免高频 setState 触发整棵组件树（含 GitDiffView 等重组件）重渲染。
   const appShellRef = useRef<HTMLDivElement | null>(null);
   const [activeMainView, setActiveMainView] = useState<MainContentView>("chat");
+  const workspaceLayoutMode = useWorkspaceLayoutMode();
+
+  useEffect(() => {
+    if (workspaceLayoutMode !== "classic") {
+      return;
+    }
+    closeQuickSwitch();
+    if (activeMainView === "project-library") {
+      setActiveMainView("chat");
+    }
+  }, [activeMainView, workspaceLayoutMode]);
   const [activeDirectory, setActiveDirectory] =
     useState<WorkspaceDirectoryRecord | null>(null);
 
@@ -747,6 +763,7 @@ export const App = (): React.JSX.Element => {
   useEffect(() => {
     if (
       (isFeaturePageView(activeMainView) ||
+        activeMainView === "project-library" ||
         SETTINGS_VIEW_IDS.has(activeMainView)) &&
       isRightPanelFullscreen
     ) {
@@ -1578,6 +1595,17 @@ export const App = (): React.JSX.Element => {
           onActiveDirectoryChange={handleActiveDirectoryChange}
           onSelectMainView={setActiveMainView}
         />
+        <ProjectWorkspaceBridge
+          activeDirectory={activeDirectory}
+          onActiveDirectoryChange={handleActiveDirectoryChange}
+          onSelectMainView={setActiveMainView}
+        />
+        {workspaceLayoutMode === "workspace" ? (
+          <QuickSwitchPalette
+            activeDirectory={activeDirectory}
+            onSelectView={setActiveMainView}
+          />
+        ) : null}
         <RemoteControlBridge
           activeDirectory={activeDirectory}
           onActiveDirectoryChange={handleActiveDirectoryChange}
@@ -1586,6 +1614,7 @@ export const App = (): React.JSX.Element => {
         <ShortcutHandlerBridge />
         <PluginRuntimeBridge activeDirectory={activeDirectory} />
         <PluginBackgroundBridge />
+        <PluginRendererHooksBridge />
         <ClientScriptBridge
           activeDirectory={activeDirectory}
           activeView={activeMainView}
@@ -1601,33 +1630,6 @@ export const App = (): React.JSX.Element => {
         >
           <ThemeBackgroundImageLayer />
           <ThemeBackgroundPetLayer background={themeSettings.background} />
-          <TopBar
-            activeView={activeMainView}
-            isSidebarCollapsed={isSidebarCollapsed}
-            isRightPanelCollapsed={isRightPanelCollapsed}
-            activeDirectory={activeDirectory}
-            onToggleSidebar={() => {
-              // 手动切换视为用户接管，清除自动恢复标记（手动收起的不再自动展开）
-              clearAutoCollapsed("sidebar");
-              setIsSidebarCollapsed((isCollapsed) => !isCollapsed);
-            }}
-            onToggleRightPanel={() => {
-              clearAutoCollapsed("rightPanel");
-              setIsRightPanelCollapsed((isCollapsed) => !isCollapsed);
-            }}
-            isRightPanelFullscreen={isRightPanelFullscreen}
-            onToggleRightPanelFullscreen={() =>
-              setIsRightPanelFullscreen((isFullscreen) => !isFullscreen)
-            }
-            onSelectView={setActiveMainView}
-            onOpenTerminal={handleOpenTerminal}
-            onOpenBrowser={handleOpenBrowser}
-            onOpenCodebase={handleOpenCodebase}
-            onOpenProjectExplorer={handleOpenProjectExplorer}
-            onOpenDrawing={handleOpenDrawing}
-            onOpenTaskManager={handleOpenTaskManager}
-            onOpenPluginPanel={handleOpenPluginPanel}
-          />
           <div className="app-layout">
             <Sidebar
               activeDirectory={activeDirectory}
@@ -1684,6 +1686,35 @@ export const App = (): React.JSX.Element => {
               }
             />
           </div>
+          {/* 顶栏必须排在 app-layout 之后：Blink 按 DOM 顺序收集窗口拖拽区域，
+              聊天内容滚出视口后残留的 no-drag 区域会盖住先出现的顶栏拖拽区。 */}
+          <TopBar
+            activeView={activeMainView}
+            isSidebarCollapsed={isSidebarCollapsed}
+            isRightPanelCollapsed={isRightPanelCollapsed}
+            activeDirectory={activeDirectory}
+            onToggleSidebar={() => {
+              // 手动切换视为用户接管，清除自动恢复标记（手动收起的不再自动展开）
+              clearAutoCollapsed("sidebar");
+              setIsSidebarCollapsed((isCollapsed) => !isCollapsed);
+            }}
+            onToggleRightPanel={() => {
+              clearAutoCollapsed("rightPanel");
+              setIsRightPanelCollapsed((isCollapsed) => !isCollapsed);
+            }}
+            isRightPanelFullscreen={isRightPanelFullscreen}
+            onToggleRightPanelFullscreen={() =>
+              setIsRightPanelFullscreen((isFullscreen) => !isFullscreen)
+            }
+            onSelectView={setActiveMainView}
+            onOpenTerminal={handleOpenTerminal}
+            onOpenBrowser={handleOpenBrowser}
+            onOpenCodebase={handleOpenCodebase}
+            onOpenProjectExplorer={handleOpenProjectExplorer}
+            onOpenDrawing={handleOpenDrawing}
+            onOpenTaskManager={handleOpenTaskManager}
+            onOpenPluginPanel={handleOpenPluginPanel}
+          />
           {showSshWizard ? (
             <SshConnectWizard
               onCancel={handleSshWizardCancel}

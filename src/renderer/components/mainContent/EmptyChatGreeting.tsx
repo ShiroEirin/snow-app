@@ -8,6 +8,7 @@ import {
   FolderGit2,
   FolderPlus,
   GitBranch,
+  History,
   Loader2,
   Palette,
   Plug,
@@ -17,6 +18,7 @@ import { useCallback, useEffect, useState } from "react";
 
 import type { MainContentView } from "./types";
 import type {
+  ChatConversationRecord,
   GitWorktreeInfo,
   WorkspaceDirectoryRecord,
 } from "../../../preload";
@@ -25,6 +27,7 @@ import {
   formatDisplayPath,
   normalizePathForCompare,
 } from "../../utils/formatDisplayPath";
+import { parseDbTimestamp } from "../sidebar/mainSidebar/chatTimeGroup";
 import { HelpSkillDisabledDialog } from "../common/HelpSkillDisabledDialog";
 import { PixelLogo } from "../common/PixelLogo";
 import { useChatConversationContext } from "./chatMessages";
@@ -35,12 +38,48 @@ import {
   markHelpGuideUsed,
   useHelpGuideHint,
 } from "../../constants/helpGuide";
+import "./emptyChatGreeting.css";
+
+const RECENT_CONVERSATION_LIMIT = 3;
+
+const formatRecentConversationTime = (
+  value: string,
+  locale: string,
+): string => {
+  const date = parseDbTimestamp(value);
+  const time = date.getTime();
+  if (!Number.isFinite(time) || time <= 0) {
+    return "";
+  }
+  const now = new Date();
+  const sameDay =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+  if (sameDay) {
+    return new Intl.DateTimeFormat(locale, {
+      hour: "2-digit",
+      minute: "2-digit",
+    }).format(date);
+  }
+  return new Intl.DateTimeFormat(locale, {
+    month: "short",
+    day: "numeric",
+    year: date.getFullYear() === now.getFullYear() ? undefined : "numeric",
+  }).format(date);
+};
 
 /** 提取末级工作树文件夹名称。 */
 const getFolderName = (p: string): string => {
   const parts = p.replace(/\\/g, "/").split("/").filter(Boolean);
   return parts[parts.length - 1] || p;
 };
+
+// 模块级缓存：空会话页随新建会话整块重建，重建时先用上次结果铺首帧、
+// 再静默刷新，避免快捷入口 / 最近会话在重建瞬间消失又出现。
+let cachedHasApiConfig: boolean | null = null;
+const cachedWorktrees = new Map<string, GitWorktreeInfo[]>();
+const cachedRecentConversations = new Map<string, ChatConversationRecord[]>();
 
 type EmptyChatGreetingProps = {
   activeDirectory?: WorkspaceDirectoryRecord | null;
@@ -51,19 +90,44 @@ export function EmptyChatGreeting({
   activeDirectory,
   onNavigateToView,
 }: EmptyChatGreetingProps): React.JSX.Element {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const {
     pendingWorktreeId,
     setPendingWorktreeId,
     prefillComposer,
     isDetachedWindow,
+    handleSelectConversation,
   } = useChatConversationContext();
   const showHelpHint = useHelpGuideHint();
+  const directoryId = activeDirectory?.directoryId;
   const [isAddingProject, setIsAddingProject] = useState(false);
   const [addProjectError, setAddProjectError] = useState<string | null>(null);
+  const [hasApiConfig, setHasApiConfig] = useState<boolean | null>(
+    cachedHasApiConfig,
+  );
+  const [recentConversations, setRecentConversations] = useState<
+    ChatConversationRecord[]
+  >(() =>
+    directoryId ? (cachedRecentConversations.get(directoryId) ?? []) : [],
+  );
+  const [isLoadingRecent, setIsLoadingRecent] = useState(false);
 
-  const [worktrees, setWorktrees] = useState<GitWorktreeInfo[]>([]);
+  const [worktrees, setWorktrees] = useState<GitWorktreeInfo[]>(() =>
+    directoryId ? (cachedWorktrees.get(directoryId) ?? []) : [],
+  );
   const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const hasProject = Boolean(directoryId);
+  const showRecentConversations =
+    hasProject && hasApiConfig === true && !isDetachedWindow;
+  // 有最近会话时展示列表，否则回退到快捷入口
+  const hasRecentConversations =
+    showRecentConversations && recentConversations.length > 0;
+  const showQuickActions =
+    !isDetachedWindow &&
+    hasApiConfig !== null &&
+    !hasRecentConversations &&
+    !isLoadingRecent;
 
   useEffect(() => {
     const dirId = activeDirectory?.directoryId;
@@ -76,9 +140,11 @@ export function EmptyChatGreeting({
       window.snow
         .gitListWorktrees(dirId)
         .then((items) => {
+          cachedWorktrees.set(dirId, items);
           setWorktrees(items);
         })
         .catch(() => {
+          cachedWorktrees.set(dirId, []);
           setWorktrees([]);
         });
     };
@@ -89,6 +155,76 @@ export function EmptyChatGreeting({
       window.removeEventListener("snow:worktrees-changed", load);
     };
   }, [activeDirectory?.directoryId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const check = (): void => {
+      window.snow
+        .listApiConfigs()
+        .then((configs) => {
+          if (cancelled) {
+            return;
+          }
+          const hasConfig = configs.some(
+            (config) =>
+              config.isActive &&
+              Boolean(config.baseUrl.trim() || config.apiKey.trim()),
+          );
+          cachedHasApiConfig = hasConfig;
+          setHasApiConfig(hasConfig);
+        })
+        .catch(() => {
+          if (!cancelled) {
+            cachedHasApiConfig = false;
+            setHasApiConfig(false);
+          }
+        });
+    };
+    check();
+    window.addEventListener("focus", check);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("focus", check);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!showRecentConversations || !directoryId) {
+      setRecentConversations([]);
+      setIsLoadingRecent(false);
+      return;
+    }
+    let cancelled = false;
+    // 有缓存就先渲染缓存，刷新期间保持可见：重建（新建会话）时列表不闪。
+    if (cachedRecentConversations.has(directoryId)) {
+      setRecentConversations(cachedRecentConversations.get(directoryId) ?? []);
+      setIsLoadingRecent(false);
+    } else {
+      setRecentConversations([]);
+      setIsLoadingRecent(true);
+    }
+    window.snow
+      .listChatConversationsPaginated(directoryId, RECENT_CONVERSATION_LIMIT, 0)
+      .then((page) => {
+        if (!cancelled) {
+          cachedRecentConversations.set(directoryId, page.items);
+          setRecentConversations(page.items);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setRecentConversations([]);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setIsLoadingRecent(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [directoryId, showRecentConversations]);
 
   const handleToggleWorktree = useCallback(
     (worktreeId: string): void => {
@@ -121,6 +257,25 @@ export function EmptyChatGreeting({
       title: getFolderName(formatDisplayPath(cwd)),
     });
   }, []);
+
+  const handleSelectRecent = useCallback(
+    (record: ChatConversationRecord): void => {
+      void handleSelectConversation(
+        record.conversationId,
+        record.summary || record.title,
+        {
+          inputTokens: record.inputTokens,
+          outputTokens: record.outputTokens,
+          cacheCreationInputTokens: record.cacheCreationInputTokens,
+          cacheReadInputTokens: record.cacheReadInputTokens,
+        },
+        record.directoryId,
+      ).catch((error) => {
+        console.warn("Failed to open recent conversation", error);
+      });
+    },
+    [handleSelectConversation],
+  );
 
   const handleAddProject = useCallback(async (): Promise<void> => {
     if (isAddingProject) {
@@ -361,7 +516,43 @@ export function EmptyChatGreeting({
           </div>
         </div>
       )}
-      {!isDetachedWindow && (
+      {hasRecentConversations && (
+        <div className="chat-empty-recent-section">
+          <div className="chat-empty-recent-header">
+            <History size={13} className="chat-empty-recent-title-icon" />
+            <span>
+              {t("chat.recentConversations", { defaultValue: "Recent chats" })}
+            </span>
+          </div>
+          <div className="chat-empty-recent-list">
+            {recentConversations.map((record) => {
+              const title =
+                record.summary ||
+                record.title ||
+                t("sidebar.untitledChat", { defaultValue: "Untitled chat" });
+              const time = formatRecentConversationTime(
+                record.updatedAt,
+                locale,
+              );
+              return (
+                <button
+                  key={record.conversationId}
+                  className="chat-empty-recent-item"
+                  type="button"
+                  title={title}
+                  onClick={() => handleSelectRecent(record)}
+                >
+                  <span className="chat-empty-recent-item-title">{title}</span>
+                  {time ? (
+                    <span className="chat-empty-recent-item-time">{time}</span>
+                  ) : null}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+      {showQuickActions && (
         <div className="chat-empty-quick-actions">
           <button
             className="chat-empty-quick-card"

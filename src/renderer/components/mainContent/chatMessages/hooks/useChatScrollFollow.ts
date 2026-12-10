@@ -14,6 +14,7 @@ import {
   type StreamGrowthSmoother,
 } from "../components/streamGrowthSmoother";
 import { registerMessageWindowViewGate } from "../utils/messageWindow";
+import { readScrollPosition, saveScrollPosition } from "../utils/scrollMemory";
 import { getToolCardStyle } from "../../../../utils/toolCardStyle";
 
 type PendingScrollRestore = {
@@ -236,6 +237,13 @@ export const useChatScrollFollow = ({
   const hasMessages = messages.length > 0;
 
   const scrollRef = useRef<HTMLDivElement>(null);
+  // 最近一次真实滚动的会话与位置：chat-area 以 chatRenderKey 为 key，切换会话
+  // 时 DOM 已整体替换，切换 effect 里读到的是新容器的 0，只能靠滚动过程中的
+  // 快照保存旧会话的位置。
+  const scrollSnapshotRef = useRef<{ conversationId: string; scrollTop: number }>({
+    conversationId: "",
+    scrollTop: 0,
+  });
   const activeConversationIdRef = useRef(activeConversationId);
   const previousActiveConversationIdRef = useRef(activeConversationId);
   const previousChatRenderKeyRef = useRef(chatRenderKey);
@@ -366,7 +374,12 @@ export const useChatScrollFollow = ({
           break;
         }
       }
-      if (!tail || tail.role !== "assistant" || !tail.thinking || tail.isThinkingActive) {
+      if (
+        !tail ||
+        tail.role !== "assistant" ||
+        !tail.thinking ||
+        tail.isThinkingActive
+      ) {
         outputTopBelowViewTopRef.current = false;
         heldOutputTopMessageIdRef.current = null;
         return false;
@@ -731,6 +744,15 @@ export const useChatScrollFollow = ({
       return;
     }
 
+    const previousConversationId = previousActiveConversationIdRef.current;
+    const snapshot = scrollSnapshotRef.current;
+    if (
+      previousConversationId &&
+      snapshot.conversationId === previousConversationId
+    ) {
+      saveScrollPosition(previousConversationId, snapshot.scrollTop);
+    }
+
     previousActiveConversationIdRef.current = activeConversationId;
     previousChatRenderKeyRef.current = chatRenderKey;
     scrollRestoreRequestIdRef.current += 1;
@@ -810,6 +832,44 @@ export const useChatScrollFollow = ({
     let rafId1 = 0;
     let rafId2 = 0;
     let rafId3 = 0;
+
+    const savedScrollTop = readScrollPosition(activeConversationId);
+    // 0 只是「没真正滚动过」的默认值，恢复它会让会话停在顶部；当作无记录处理，
+    // 照常走首屏滚到底。
+    if (savedScrollTop !== null && savedScrollTop > 0) {
+      isInitialBottomPositioningRef.current = false;
+      isUserScrollIntentRef.current = true;
+      shouldStickToBottomRef.current = false;
+      positionedConversationIdsRef.current.add(activeConversationId);
+
+      const restoreSavedScroll = (): void => {
+        if (scrollRef.current !== container) {
+          return;
+        }
+        const maxTop = Math.max(
+          0,
+          container.scrollHeight - container.clientHeight,
+        );
+        container.scrollTop = Math.min(savedScrollTop, maxTop);
+        lastScrollTopRef.current = container.scrollTop;
+        lastScrollHeightRef.current = container.scrollHeight;
+        lastClientHeightRef.current = container.clientHeight;
+        setShowScrollToBottom(
+          maxTop - container.scrollTop > SHOW_SCROLL_TO_BOTTOM_THRESHOLD,
+        );
+      };
+
+      restoreSavedScroll();
+      rafId1 = requestAnimationFrame(() => {
+        restoreSavedScroll();
+        rafId2 = requestAnimationFrame(restoreSavedScroll);
+      });
+
+      return (): void => {
+        cancelAnimationFrame(rafId1);
+        cancelAnimationFrame(rafId2);
+      };
+    }
 
     const scrollToBottom = (): void => {
       // 首屏的延后校正仅用于内容初次落地；用户开始阅读后不能再抢视口。
@@ -1706,6 +1766,11 @@ export const useChatScrollFollow = ({
     }
     sample.top = container.scrollTop;
     sample.at = sampledAt;
+
+    scrollSnapshotRef.current = {
+      conversationId: activeConversationIdRef.current ?? "",
+      scrollTop: container.scrollTop,
+    };
 
     deriveFollowStateFromScroll(container);
 

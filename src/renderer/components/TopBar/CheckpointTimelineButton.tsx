@@ -254,6 +254,14 @@ export const CheckpointTimelineButton = ({
   } = useChatConversationContext();
 
   const [isOpen, setIsOpen] = useState(false);
+  const [isClosing, setIsClosing] = useState(false);
+  const [prevOpen, setPrevOpen] = useState(isOpen);
+
+  // 收起时保留一帧渲染，让 dropdown-pop-out 播完再卸载。
+  if (isOpen !== prevOpen) {
+    setPrevOpen(isOpen);
+    setIsClosing(!isOpen);
+  }
   const [isPinned, setIsPinned] = useState(false);
   const [timelineOrder, setTimelineOrder] =
     useState<TimelineOrder>(readTimelineOrder);
@@ -313,6 +321,23 @@ export const CheckpointTimelineButton = ({
     };
   }, [activeConversationId, conversationVersion]);
 
+  // 用户消息签名：流式期间 messages 每来一个 token 都会变，而用户消息本身
+  // 不变。预览文本要做 Markdown 剥离 + chip 解析，绝不能跟着 token 重算。
+  const userMessageSignature = useMemo(() => {
+    const parts: string[] = [];
+    for (const message of messages) {
+      if (message.role !== "user") {
+        continue;
+      }
+      parts.push(
+        `${message.id}:${message.checkpointId ?? ""}:${
+          message.isContextCompaction ? 1 : 0
+        }:${message.content.length}`,
+      );
+    }
+    return parts.join("|");
+  }, [messages]);
+
   // 时间轴节点：带检查点的用户消息（含压缩边界）+ 内存窗口中尚未落库的
   // 新消息，按所选方向排序（默认最新在上）。
   const checkpointEntries = useMemo(() => {
@@ -366,7 +391,9 @@ export const CheckpointTimelineButton = ({
       }
     }
     return timelineOrder === "newest" ? items.reverse() : items;
-  }, [activeConversationId, messages, rows, timelineOrder]);
+    // messages 只作最新读取源：用户消息未变（签名相同）时复用上次结果。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeConversationId, userMessageSignature, rows, timelineOrder]);
 
   const handleToggleOrder = useCallback((): void => {
     setTimelineOrder((prev) => {
@@ -452,10 +479,21 @@ export const CheckpointTimelineButton = ({
     preparingRef.current = false;
   }, [activeConversationId]);
 
+  const isPanelVisible = isOpen || isClosing;
+
+  // 收起动画结束后再卸载面板。
+  useEffect(() => {
+    if (!isClosing) {
+      return undefined;
+    }
+    const timer = window.setTimeout(() => setIsClosing(false), 160);
+    return () => window.clearTimeout(timer);
+  }, [isClosing]);
+
   // 面板开合状态上报给顶栏：打开时顶栏主区切换为 overflow: visible。
   useEffect(() => {
-    onOpenChange?.(isOpen);
-  }, [isOpen, onOpenChange]);
+    onOpenChange?.(isPanelVisible);
+  }, [isPanelVisible, onOpenChange]);
 
   // 回滚进行中（预览 / 准备）时强制收起：回滚本身会重建会话内容与节点列表。
   // 会话运行中保持打开——数据随工具改动实时刷新，只是不提供回滚入口。
@@ -593,8 +631,10 @@ export const CheckpointTimelineButton = ({
       >
         <History size={16} strokeWidth={1.8} />
       </button>
-      {isOpen ? (
-        <div className="top-bar-timeline-dropdown">
+      {isPanelVisible ? (
+        <div
+          className={`top-bar-timeline-dropdown${isClosing ? " is-closing" : ""}`}
+        >
           <div className="top-bar-timeline-dropdown-header">
             <span className="top-bar-timeline-dropdown-title">
               {t("topBar.timeline.title")}

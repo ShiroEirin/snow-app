@@ -232,6 +232,9 @@ body.is-panel-resizing * {
 .top-bar {
   position: relative;
   z-index: 50;
+  /* DOM 顺序位于 .app-layout 之后（窗口拖拽区域按 DOM 顺序收集，避免被聊天内容
+     滚出视口后残留的 no-drag 区域覆盖），用 order 把它放回顶部 */
+  order: -1;
   display: grid;
   grid-template-columns: var(--sidebar-width) minmax(0, 1fr) var(
       --right-panel-width
@@ -1911,6 +1914,11 @@ body.is-panel-resizing * {
   display: flex;
   flex-direction: column;
   gap: 1px;
+}
+
+/* 项目切换期间保留旧列表：内容不动，仅禁止误点 */
+.section-list.is-switching {
+  pointer-events: none;
 }
 
 .sidebar-collapse {
@@ -5394,6 +5402,11 @@ body.is-panel-resizing * {
   overflow-x: hidden;
   /* 顶部不留 padding：否则吸顶悬浮层与其下方滚动内容之间会露出细缝 */
   padding: 0 0 2px;
+}
+
+/* 切换项目后新树尚未返回：旧树保留，仅禁止误操作上一个项目 */
+.explorer-tree.is-switching {
+  pointer-events: none;
 }
 
 .explorer-tree:focus {
@@ -15737,6 +15750,14 @@ body.is-panel-resizing * {
   filter: grayscale(1);
 }
 
+/* 文件链接（a[href]）同样支持「未找到」标记，与行内路径代码保持一致的降级样式。 */
+.chat-area a.md-file-path-missing {
+  cursor: default;
+  color: var(--text-muted);
+  text-decoration: none;
+  background: var(--bg-tertiary);
+}
+
 /* Handoff tag（工作流交接文档折叠块，由 markdown-it handoff_block 生成）：
    收起态是与来源徽章同语言的主题色胶囊（accent 淡底 + 主题色交接图标 +
    chevron），点击展开主题色引用面板（accent 左竖线 + 淡底）。 */
@@ -19801,6 +19822,36 @@ img.tool-call-plugin-origin-icon {
   font-size: 11.5px;
   color: var(--text-tertiary);
   padding: 2px 0;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  border-radius: var(--radius-sm);
+}
+
+.hook-exec-group-header::-webkit-details-marker {
+  display: none;
+}
+
+.hook-exec-group-header:hover {
+  background: var(--bg-hover);
+}
+
+.hook-exec-group-header:focus {
+  outline: none;
+}
+
+.hook-exec-group-header:focus-visible {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 42%, transparent);
+}
+
+.hook-exec-group-chevron {
+  flex-shrink: 0;
+  margin-left: auto;
+  transition: transform 0.15s ease;
+}
+
+.hook-exec-group-chevron--open {
+  transform: rotate(90deg);
 }
 
 .hook-exec-group-header svg {
@@ -20830,6 +20881,47 @@ img.tool-call-plugin-origin-icon {
   50% {
     opacity: 0.6;
   }
+}
+
+/* 运行中命令移入后台：与终止按钮同尺寸，配色保持中性（不是危险操作） */
+.tool-call-bash-detach {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-sm);
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.tool-call-bash-detach:hover:not(:disabled) {
+  border-color: var(--text-tertiary);
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+}
+
+.tool-call-bash-detach:disabled {
+  opacity: 0.7;
+  cursor: default;
+}
+
+.tool-call-bash-detach-error {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+  padding: 4px 8px;
+  border-left: 2px solid var(--accent-red-text);
+  border-radius: var(--radius-sm);
+  color: var(--accent-red-text);
+  background: var(--accent-red-bg);
+  font-size: 11.5px;
+  line-height: 1.5;
 }
 
 .tool-call-bash-kill {
@@ -29471,6 +29563,46 @@ button.user-message-source:hover {
   animation: st-ai-enter 0.28s ease both;
 }
 
+/* AI 生成页插画：表盘 + 循环轨道 + AI 星芒，动画只做缓速流转 */
+.scheduled-tasks-ai-figure {
+  width: min(300px, 100%);
+  height: auto;
+  margin-bottom: 2px;
+}
+
+.st-ai-figure-orbit,
+.st-ai-figure-hand {
+  transform-box: view-box;
+  transform-origin: 176px 90px;
+}
+
+.st-ai-figure-orbit {
+  animation: st-ai-orbit 44s linear infinite;
+}
+
+.st-ai-figure-hand-minute {
+  transform: rotate(-64deg);
+  animation: st-ai-hand-minute 28s linear infinite;
+}
+
+.st-ai-figure-hand-hour {
+  transform: rotate(-152deg);
+  animation: st-ai-hand-hour 168s linear infinite;
+}
+
+.st-ai-figure-star {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: st-ai-star-breathe 5.2s ease-in-out infinite;
+}
+
+.st-ai-figure-node-pulse {
+  opacity: 0;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: st-ai-node-pulse 3.2s ease-out infinite;
+}
+
 .scheduled-tasks-ai-inner h2 {
   margin: 0;
   color: var(--text-primary);
@@ -29573,6 +29705,68 @@ button.user-message-source:hover {
 
   to {
     opacity: 1;
+  }
+}
+
+@keyframes st-ai-orbit {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes st-ai-hand-minute {
+  from {
+    transform: rotate(-64deg);
+  }
+
+  to {
+    transform: rotate(296deg);
+  }
+}
+
+@keyframes st-ai-hand-hour {
+  from {
+    transform: rotate(-152deg);
+  }
+
+  to {
+    transform: rotate(208deg);
+  }
+}
+
+@keyframes st-ai-star-breathe {
+  0%,
+  100% {
+    opacity: 0.78;
+    transform: scale(0.94);
+  }
+
+  50% {
+    opacity: 1;
+    transform: scale(1.06);
+  }
+}
+
+@keyframes st-ai-node-pulse {
+  0% {
+    opacity: 0.55;
+    transform: scale(1);
+  }
+
+  70%,
+  100% {
+    opacity: 0;
+    transform: scale(2.5);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .st-ai-figure-orbit,
+  .st-ai-figure-hand-minute,
+  .st-ai-figure-hand-hour,
+  .st-ai-figure-star,
+  .st-ai-figure-node-pulse {
+    animation: none;
   }
 }
 
@@ -31817,7 +32011,8 @@ button.user-message-source:hover {
 
 .plus-menu-dropdown.is-closing,
 .model-dropdown.is-closing,
-.top-bar-todo-dropdown.is-closing {
+.top-bar-todo-dropdown.is-closing,
+.top-bar-timeline-dropdown.is-closing {
   animation: dropdown-pop-out 0.12s ease-in forwards;
   pointer-events: none;
 }
@@ -39131,6 +39326,11 @@ body.is-right-pane-resizing-y * {
   overflow: hidden;
 }
 
+/* 项目切换中：旧内容保留，仅禁止操作，新仓库数据就绪后直接替换 */
+.git-panel-container.is-switching {
+  pointer-events: none;
+}
+
 .git-panel-changes {
   display: flex;
   flex-direction: column;
@@ -46141,6 +46341,11 @@ body.is-git-pane-resizing :is(.git-panel-changes, .git-panel-graph) {
 .right-panel-tab-icon {
   flex-shrink: 0;
   opacity: 0.7;
+}
+
+/* 彩色图片/SVG 插件图标：保持全彩不降透明度，与站点 favicon 一致 */
+img.plugin-icon.right-panel-tab-icon {
+  opacity: 1;
 }
 
 /* 浏览器 tab 的站点 favicon：保持全彩（不套线条图标的 0.7 透明度） */
