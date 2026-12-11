@@ -1,6 +1,6 @@
 {
   "name": "snow-app",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Snow App The best AI Agent client in the universe",
   "desktopName": "snow-app",
   "author": {
@@ -65,7 +65,7 @@
     "electron-updater": "^6.8.9",
     "highlight.js": "^11.11.1",
     "katex": "^0.18.1",
-    "lucide-react": "^1.17.0",
+    "lucide-react": "^1.89.0",
     "markdown-it": "^14.2.0",
     "markdown-it-texmath": "^1.0.0",
     "mermaid": "^11.16.0",
