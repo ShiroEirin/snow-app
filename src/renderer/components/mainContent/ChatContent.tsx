@@ -25,7 +25,6 @@ import { RollbackConfirmDialog } from "./chatMessages/dialogs/RollbackConfirmDia
 import { CompactionStream } from "./chatMessages/components/CompactionStream";
 import { ChatHistorySkeleton } from "./chatMessages/components/ChatHistorySkeleton";
 import { FilePathOpenMenu } from "./chatMessages/components/FilePathOpenMenu";
-import { UserMessageRail } from "./chatMessages/components/UserMessageRail";
 import { PromptPreview } from "./chatMessages/components/PromptPreview";
 import type { MainContentView } from "./types";
 import type { RollbackMode } from "./chatMessages/utils/conversationTypes";
@@ -33,6 +32,7 @@ import { useChatScrollFollow } from "./chatMessages/hooks/useChatScrollFollow";
 import { usePetChatSnapshot } from "./chatMessages/hooks/usePetChatSnapshot";
 import { usePathClickOpen } from "./chatMessages/hooks/usePathClickOpen";
 import { useProjectSwitchAutoSelect } from "./chatMessages/hooks/useProjectSwitchAutoSelect";
+import { subscribeChatScrollToBottom } from "./chatMessages/utils/scrollToBottomRequest";
 import {
   buildTextSnippetSummary,
   INSERT_QUOTE_TAG_EVENT,
@@ -44,6 +44,7 @@ import {
   refreshToolCorrectionPreference,
   setToolCorrectionPreference,
 } from "./chatMessages/utils/toolCorrectionPreference";
+import { registerChatViewport } from "./chatMessages/utils/chatViewportStore";
 import { registerSessionDraftSaver } from "./chatInput/chatInputDraftBridge";
 
 type ChatContentProps = {
@@ -134,7 +135,6 @@ const ChatContentBody = ({
     refreshWorkflowMode,
     goalModeTokenBudget,
     setGoalModeTokenBudget,
-    conversationVersion,
     conversationListVersion,
     conversationTreeVersion,
     subAgentSessionEvents,
@@ -476,6 +476,26 @@ const ChatContentBody = ({
   // 整体重挂载、新容器 scrollTop 归零，但 activeConversationId 不变——
   // 滚动状态的复位与初始定位必须据此判断，否则新容器停在顶部。
   const chatRenderKey = `${activeDirectory?.directoryId ?? "no-project"}:${sessionViewKey}:${newChatGeneration}`;
+  // DOM 身份 key 不含 newChatGeneration：点「新建会话」时空会话页与输入区原地
+  // 复用、只更新数据，不再整块重挂载（否则工作树 / 快捷入口 / 最近会话都要
+  // 重新加载，模型选择器也会重新 hydration，视觉上闪一下）。
+  // 滚动与消息栏复位仍按 chatRenderKey（含代次）判断。
+  const chatViewKey = `${activeDirectory?.directoryId ?? "no-project"}:${sessionViewKey}`;
+
+  // 新建会话不再重建输入区：同视图内再次点击时按老行为把焦点还给输入框。
+  const contentRootRef = useRef<HTMLDivElement | null>(null);
+  const lastNewChatGenerationRef = useRef(newChatGeneration);
+  useEffect(() => {
+    if (lastNewChatGenerationRef.current === newChatGeneration) {
+      return;
+    }
+    lastNewChatGenerationRef.current = newChatGeneration;
+    requestAnimationFrame(() => {
+      contentRootRef.current
+        ?.querySelector<HTMLElement>(".chat-input-textarea")
+        ?.focus();
+    });
+  }, [newChatGeneration]);
 
   // 滚动跟随控制器（钉底资格推导、即时钉底、翻页恢复、滚动事件 handlers）。
   const {
@@ -497,11 +517,72 @@ const ChatContentBody = ({
     isUserScrollIntentRef,
   } = useChatScrollFollow({
     chatRenderKey,
+    chatProjectKey: activeDirectory?.directoryId ?? "no-project",
     isChatAreaRendered,
     isCompactingActive,
     // 消息窗口裁剪门控是模块级单例：只由主聊天表面注册。
     registerViewGate: isMainSurface,
   });
+
+  // 工作台 Tab 切换：导航完成后请求聊天区直接沉底。事件可能早于本组件的
+  // 下一次渲染提交，读取 ref 里的最新会话与滚动句柄，并补一帧重试。
+  const activeIdForBottomRequestRef = useRef(activeConversationId);
+  activeIdForBottomRequestRef.current = activeConversationId;
+  const scrollToBottomForTabRef = useRef(handleScrollToBottom);
+  scrollToBottomForTabRef.current = handleScrollToBottom;
+  useEffect(() => {
+    if (!isMainSurface) {
+      return;
+    }
+    let rafId = 0;
+    const unsubscribe = subscribeChatScrollToBottom((conversationId) => {
+      const attempt = (): void => {
+        if (activeIdForBottomRequestRef.current === conversationId) {
+          scrollToBottomForTabRef.current({ animate: false });
+        }
+      };
+      attempt();
+      if (rafId !== 0) {
+        cancelAnimationFrame(rafId);
+      }
+      rafId = requestAnimationFrame(attempt);
+    });
+    return () => {
+      unsubscribe();
+      if (rafId !== 0) {
+        cancelAnimationFrame(rafId);
+      }
+    };
+  }, [isMainSurface]);
+
+  // 顶栏会话时间轴（用户消息搜索 + 检查点）需要聊天视口做可见高亮与跨页定位：
+  // 注册滚动容器与翻页/跟随句柄，聊天区卸载时自动注销。翻页回调走 ref
+  // 读取，避免回调引用变化导致每次渲染都重注册（流式期间每帧都会触发）。
+  const loadOlderWithScrollRef = useRef(handleLoadOlderWithScroll);
+  loadOlderWithScrollRef.current = handleLoadOlderWithScroll;
+  useEffect(() => {
+    return registerChatViewport(surface, {
+      scrollContainerRef: scrollRef,
+      containerKey: `${chatRenderKey}:${isChatAreaRendered ? "mounted" : "idle"}`,
+      loadOlderMessages: (pageSize?: number) =>
+        loadOlderWithScrollRef.current(pageSize),
+      hasMoreMessages,
+      isLoadingOlderMessages,
+      shouldStickToBottomRef,
+      isInitialBottomPositioningRef,
+      isUserScrollIntentRef,
+    });
+  }, [
+    surface,
+    scrollRef,
+    chatRenderKey,
+    isChatAreaRendered,
+    hasMoreMessages,
+    isLoadingOlderMessages,
+    shouldStickToBottomRef,
+    isInitialBottomPositioningRef,
+    isUserScrollIntentRef,
+  ]);
 
   // 覆盖整个中间输出区：文件变更统计、消息正文、Thinking、工具调用和压缩输出。
   const pathClickOpenProps = usePathClickOpen(
@@ -619,7 +700,7 @@ const ChatContentBody = ({
     .join(" ");
 
   return (
-    <div className={chatContentClasses}>
+    <div className={chatContentClasses} ref={contentRootRef}>
       {isFloating && isFloatDismissed ? (
         <ChatFloatIsland onReopen={() => setIsFloatDismissed(false)} />
       ) : (
@@ -648,7 +729,7 @@ const ChatContentBody = ({
             </div>
           ) : null}
           <div
-            key={chatRenderKey}
+            key={chatViewKey}
             className={`chat-area ${isLoadingInitialHistory ? "is-loading-history" : ""}`}
             data-snow-anchor="chat.messages"
             ref={scrollRef}
@@ -716,21 +797,6 @@ const ChatContentBody = ({
             )}
           </div>
 
-          {hasMessages ? (
-            <UserMessageRail
-              conversationId={activeConversationId}
-              scrollContainerRef={scrollRef}
-              containerKey={chatRenderKey}
-              loadOlderMessages={handleLoadOlderWithScroll}
-              isLoadingOlderMessages={isLoadingOlderMessages}
-              hasMoreMessages={hasMoreMessages}
-              conversationVersion={conversationVersion}
-              shouldStickToBottomRef={shouldStickToBottomRef}
-              isInitialBottomPositioningRef={isInitialBottomPositioningRef}
-              isUserScrollIntentRef={isUserScrollIntentRef}
-            />
-          ) : null}
-
           <div className="chat-input-region" data-snow-anchor="chat.input">
             {showScrollToBottom && hasMessages ? (
               <button
@@ -764,7 +830,7 @@ const ChatContentBody = ({
               />
             ) : (
               <ChatInput
-                key={chatRenderKey}
+                key={chatViewKey}
                 projectId={activeDirectory?.directoryId}
                 projectName={activeDirectory?.name}
                 surface={surface}
@@ -833,7 +899,7 @@ const ChatContentBody = ({
         </>
       )}
 
-      {/* 正文文件路径（md-file-path）右键菜单：文件管理器 / 系统默认应用 / IDE。 */}
+      {/* 正文文件引用右键菜单：复制路径 / 文件管理器 / 系统默认应用 / IDE。 */}
       {pathClickOpenProps.pathMenu ? (
         <FilePathOpenMenu
           target={pathClickOpenProps.pathMenu}

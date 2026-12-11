@@ -12,6 +12,7 @@ import {
 import { Tooltip } from "../../common/Tooltip";
 import type {
   SshConnectionStatus,
+  WorkspaceDirectoryDeleteOptions,
   WorkspaceDirectoryRecord,
 } from "../../../../preload";
 import { DirectoryPathBadge } from "./DirectoryPathBadge";
@@ -51,7 +52,10 @@ type WorkspaceDirectoryRowProps = {
   onRenameSubmit: () => void;
   onRenameCancel: () => void;
   onActivate: (directoryId: string) => void;
-  onDelete: (directoryId: string) => void;
+  onDelete: (
+    directoryId: string,
+    options?: WorkspaceDirectoryDeleteOptions,
+  ) => void;
   onDragEnd: () => void;
   onDragOver: (directoryId: string) => void;
   onDragStart: (directoryId: string) => void;
@@ -260,14 +264,15 @@ export function WorkspaceDirectoryRow({
           disabled={isActionLocked}
           onClick={() => onActivate(directory.directoryId)}
           onDoubleClick={() => onShowDetails?.(directory.directoryId)}
-          title={directory.path}
           type="button"
         >
           {getDirectoryIcon(directory, {
             currentProject: isActive,
             sshStatus,
           })}
-          <span className="list-label">{displayName ?? directory.name}</span>
+          <span className="list-label" title={directory.path}>
+            {displayName ?? directory.name}
+          </span>
           {/* 关联合集标识：图标取合集颜色，放在目录名右侧避免左侧图标错位 */}
           {collectionColor && memberLinked ? (
             <Tooltip
@@ -314,7 +319,7 @@ export function WorkspaceDirectoryRow({
         kind={directory.kind}
         onActivate={() => onActivate(directory.directoryId)}
         onContextMenuClose={() => setContextMenuAnchor(null)}
-        onDelete={() => onDelete(directory.directoryId)}
+        onDelete={(options) => onDelete(directory.directoryId, options)}
         memberLinked={memberLinked}
         onLinkProjects={onLinkProjects ? () => onLinkProjects() : undefined}
         onToggleMemberLinked={

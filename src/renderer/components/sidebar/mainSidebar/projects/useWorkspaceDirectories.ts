@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type {
+  WorkspaceDirectoryDeleteOptions,
   WorkspaceDirectoryInput,
   WorkspaceDirectoryRecord,
 } from "../../../../../preload";
@@ -11,6 +12,10 @@ import {
   parseUnavailableState,
   toPersistableDirectoryInput,
 } from "./directoryInputs";
+import {
+  dropProjectFromTabs,
+  renameProjectInTabs,
+} from "../../../../workspace/projectWorkspaceStore";
 
 type UseWorkspaceDirectoriesOptions = {
   externalActiveDirectory?: WorkspaceDirectoryRecord | null;
@@ -331,7 +336,10 @@ export function useWorkspaceDirectories({
     }
   };
 
-  const handleDeleteDirectory = async (directoryId: string): Promise<void> => {
+  const handleDeleteDirectory = async (
+    directoryId: string,
+    options?: WorkspaceDirectoryDeleteOptions,
+  ): Promise<void> => {
     if (!directoryId) {
       return;
     }
@@ -340,9 +348,12 @@ export function useWorkspaceDirectories({
     setDirectoryError(null);
 
     try {
-      const directories =
-        await window.snow.deleteWorkspaceDirectory(directoryId);
+      const directories = await window.snow.deleteWorkspaceDirectory(
+        directoryId,
+        options,
+      );
       setWorkspaceDirectories(directories);
+      dropProjectFromTabs(directoryId);
     } catch (error) {
       setDirectoryError(
         error instanceof Error
@@ -383,6 +394,7 @@ export function useWorkspaceDirectories({
         source: directory.source,
       });
       setWorkspaceDirectories(directories);
+      renameProjectInTabs(directory.directoryId, newName);
     } catch (error) {
       setDirectoryError(
         error instanceof Error

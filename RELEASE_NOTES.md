@@ -1,5 +1,46 @@
 # Release Notes
 
+## v0.6.1
+
+### New Features
+
+- **Cron Schedules for Scheduled Tasks**: tasks accept standard 5-field cron expressions (`minute hour day month weekday`) alongside the presets, with inline validation and a preview of the next runs; the app-control tool can create cron tasks too.
+- **Plugin Renderer Hooks**: ESM plugins can register lifecycle-managed renderer hooks that run on enable and react to storage changes, and the thinking block, Git graph and chat items expose stable `data-snow-anchor` attributes for extensions.
+- **Plugin Text Completion**: `api.ai.completeText` gives plugins stateless text completion through the configured Snow App channels, reusing OAuth, proxies and custom headers without exposing provider keys.
+
+### Improvements
+
+- The floating user-message rail is merged into the top-bar conversation timeline: search and jump through user messages, inspect checkpoint file changes and roll back from one panel.
+- Switching projects keeps the previous chat list, explorer tree and Git content visible in a dimmed, non-interactive state until new data arrives, removing the clear-then-fill flicker.
+- Plugin tab icons keep their original colors, and context menus stay inside the viewport with nested "Open with" items.
+
+### Bug Fixes
+
+- Inline image payloads over the cap are downgraded to text references instead of being sent as base64, and tool results honor the session profile's token budget rather than the globally active profile.
+- Projects are no longer treated as archived based on collection names.
+- The checkpoint timeline dropdown renders in a portal and is no longer clipped by the top bar.
+
+## v0.6.0
+
+### New Features
+
+- **Workspace Layout and Project Library**: a second interface layout with persistent multi-project tabs (drag to reorder, status dots, `Ctrl+1–9` / `Ctrl+Tab` / `Ctrl+W`), a `Ctrl+K` quick-switch palette, a sidebar working set with cross-project running sessions, and a project library with grid/list/collection views, tags, archive and batch actions; the layout selector shows thumbnails, and Classic remains the default.
+- **Move Running Commands to Background**: a foreground Bash call can be moved to the background without interrupting it; remaining output goes to its log and the call returns a detached result immediately.
+- **Initialize Git While Adding a Directory**: adding a local folder that is not a repository offers to run `git init` in place.
+
+### Improvements
+
+- File references gain "Copy path" in the context menu, and project tabs get an overlay scrollbar.
+- Hook execution groups collapse and expand.
+- New chats reuse the existing chat view instead of remounting, removing the flicker; the empty-chat quick actions stay hidden until recent conversations are loaded.
+- Chat scroll positions are restored when switching conversations, and the scheduled-task AI panel gains an illustration.
+
+### Bug Fixes
+
+- Windows overwrite upgrades no longer drop the taskbar pin.
+- The top bar drag region follows the correct order, and the quick-switch palette gains a close button.
+- Deferred tool search falls back to the server name when plugin metadata is missing instead of failing.
+
 ## v0.5.31
 
 ### New Features
@@ -8,6 +49,7 @@
 - **Multiple Proxy Profiles**: keep several proxy profiles with one active and HTTP/HTTPS/SOCKS5 authentication, and bind API profiles, image generation, embeddings, reranking and decision models to their own proxy; the exit is probed before saving and existing single-proxy settings migrate automatically.
 - **AI Scheduled Task Creation**: describe the task in one sentence and an AI conversation fills in the name, prompt and schedule, then creates it.
 - **Recursive Folder Upload**: the explorer uploads folders recursively with conflict detection, on local and SSH workspaces alike.
+- **Delete Local Project Folders**: deleting a project can also remove its folder on disk; the option is off by default and requires typing a confirmation phrase, and the Rust backend refuses symlinks, the home directory and system paths.
 
 ### Improvements
 

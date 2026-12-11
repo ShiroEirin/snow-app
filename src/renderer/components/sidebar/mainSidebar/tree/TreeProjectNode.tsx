@@ -2,7 +2,10 @@ import { ChevronRight, Link2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { RefObject } from "react";
 
-import type { WorkspaceDirectoryRecord } from "../../../../../preload";
+import type {
+  WorkspaceDirectoryDeleteOptions,
+  WorkspaceDirectoryRecord,
+} from "../../../../../preload";
 import { useI18n } from "../../../../i18n";
 import { useSshConnectionStatus } from "../../../../ssh/sshConnectionStore";
 import { Tooltip } from "../../../common/Tooltip";
@@ -33,7 +36,10 @@ type TreeProjectNodeProps = {
   sectionListRef: RefObject<HTMLDivElement | null>;
   onActivate: (directoryId: string) => void;
   onToggle: (directoryId: string) => void;
-  onDelete: (directoryId: string) => void;
+  onDelete: (
+    directoryId: string,
+    options?: WorkspaceDirectoryDeleteOptions,
+  ) => void;
   onRename: (directoryId: string, newName: string) => Promise<void>;
   /** 编辑远程目录的连接信息（登录信息 / 端口 / 远程目录） */
   onEditConnection?: (directory: WorkspaceDirectoryRecord) => void;
@@ -275,14 +281,13 @@ export function TreeProjectNode({
             <button
               className="tree-project-row"
               onClick={handleRowClick}
-              title={directory.path}
               type="button"
             >
               {getDirectoryIcon(directory, {
                 currentProject: isActive,
                 sshStatus,
               })}
-              <span className="list-label">
+              <span className="list-label" title={directory.path}>
                 {displayName ?? directory.name}
               </span>
               {/* 关联合集标识：图标取合集颜色，放在目录名右侧避免左侧图标错位 */}
@@ -344,7 +349,7 @@ export function TreeProjectNode({
             memberLinked={memberLinked}
             onActivate={() => onActivate(directoryId)}
             onContextMenuClose={() => setContextMenuAnchor(null)}
-            onDelete={() => onDelete(directoryId)}
+            onDelete={(options) => onDelete(directoryId, options)}
             onLinkProjects={
               onLinkProjects ? () => onLinkProjects(directoryId) : undefined
             }

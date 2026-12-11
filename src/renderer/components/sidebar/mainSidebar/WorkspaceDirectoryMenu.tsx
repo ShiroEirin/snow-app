@@ -19,8 +19,11 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { useI18n } from "../../../i18n";
-import type { IdeInfo, WorkspaceDirectoryKind } from "../../../../preload";
-import { ConfirmDialog } from "../../common/ConfirmDialog";
+import type {
+  IdeInfo,
+  WorkspaceDirectoryDeleteOptions,
+  WorkspaceDirectoryKind,
+} from "../../../../preload";
 import { ShortcutHint } from "../../ShortcutHint";
 import { FileManagerIcon } from "../../icons/fileManagerIcons";
 import { IdeIcon } from "../../icons/ideIcons";
@@ -31,6 +34,7 @@ import {
   useOpenWithApps,
 } from "../../../hooks/useOpenWithApps";
 import { useMenuPosition } from "../../common/useMenuPosition";
+import { DirectoryDeleteConfirmDialog } from "./DirectoryDeleteConfirmDialog";
 
 type WorkspaceDirectoryMenuProps = {
   canDelete?: boolean;
@@ -43,7 +47,7 @@ type WorkspaceDirectoryMenuProps = {
   isActive?: boolean;
   onActivate?: () => void;
   kind?: WorkspaceDirectoryKind;
-  onDelete: () => void;
+  onDelete: (options?: WorkspaceDirectoryDeleteOptions) => void;
   onOpenChange?: (isOpen: boolean) => void;
   /** 与其它目录关联成一个统一项目（非关联成员行入口） */
   onLinkProjects?: () => void;
@@ -164,6 +168,8 @@ export function WorkspaceDirectoryMenu({
   }, [isOpen]);
 
   const canOpenWith = kind !== "ssh" && Boolean(directoryPath);
+  // 只有本地目录才有可清理的磁盘目录；内置默认目录由 Rust 端拒绝。
+  const canDeleteLocalFiles = kind !== "ssh" && Boolean(directoryPath);
   // SSH 目录不参与关联项目组：关联解析只聚合本地根目录。
   const canLinkProjects = kind !== "ssh" && Boolean(onLinkProjects);
 
@@ -336,8 +342,8 @@ export function WorkspaceDirectoryMenu({
     });
   };
 
-  const handleDeleteConfirm = (): void => {
-    onDelete();
+  const finishDelete = (options?: WorkspaceDirectoryDeleteOptions): void => {
+    onDelete(options);
     setIsButtonOpen(false);
     onContextMenuCloseRef.current?.();
     setShowConfirm(false);
@@ -737,19 +743,12 @@ export function WorkspaceDirectoryMenu({
             )
           : null}
       </span>
-      <ConfirmDialog
-        cancelLabel={t("common.cancel", { defaultValue: "Cancel" })}
-        confirmLabel={t("sidebar.deleteDirectory", { defaultValue: "Delete" })}
-        message={t("sidebar.directoryDeleteConfirm", {
-          defaultValue: "Are you sure you want to delete this directory?",
-        })}
+      <DirectoryDeleteConfirmDialog
+        canDeleteLocalFiles={canDeleteLocalFiles}
+        directoryPath={directoryPath}
         onCancel={handleDeleteCancel}
-        onConfirm={handleDeleteConfirm}
+        onConfirm={finishDelete}
         open={showConfirm}
-        title={t("sidebar.deleteDirectoryTitle", {
-          defaultValue: "Delete directory",
-        })}
-        variant="danger"
       />
     </>
   );
