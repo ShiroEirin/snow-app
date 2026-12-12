@@ -239,6 +239,17 @@ const raceCancellation = <T>(
 export const runToolCorrection = async (
   options: ToolCorrectionRunOptions,
 ): Promise<ToolCorrectionSuccess | null> => {
+  // 配置写入出错时不能让模型改写成全量替换，原始配置也不应转交纠错模型。
+  const configTool = /(?:^|__)config-manage$/.test(options.toolName);
+  const readOnlyConfig = (args: unknown): boolean =>
+    isRecord(args) && ["list", "get", "logs"].includes(String(args.action));
+  if (configTool) {
+    try {
+      if (!readOnlyConfig(JSON.parse(options.originalArguments))) return null;
+    } catch {
+      return null;
+    }
+  }
   const originalFailure = detectToolFailure(options.failedResult) ?? "";
   const state: ToolCorrectionState = {
     status: "running",
@@ -329,6 +340,12 @@ export const runToolCorrection = async (
       const parsed: unknown = JSON.parse(response.argumentsJson);
       if (!isRecord(parsed)) {
         throw new Error("Corrected arguments must be a JSON object.");
+      }
+      if (configTool && !readOnlyConfig(parsed)) {
+        state.status = "abandoned";
+        state.failureCode = "not_repairable";
+        publish();
+        return null;
       }
       correctedArguments = JSON.stringify(parsed);
     } catch (error) {

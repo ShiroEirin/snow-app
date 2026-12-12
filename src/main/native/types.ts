@@ -1538,6 +1538,8 @@ export type ImageLibraryRecord = {
   createdAt: string;
   /** 所属相册 id；null = 未分类 */
   albumId: string | null;
+  profileLabel?: string | null;
+  profileRevision?: number | null;
 };
 
 /** 图库相册记录 */
@@ -2733,6 +2735,20 @@ export type NativeBridge = ImageGenerationNativeApi & {
   initializeAppStorage: () => Promise<AppStorageInfo>;
   subAgentRunCommand: (commandJson: string) => Promise<string>;
 
+  /** 仅可信工作台 IPC 使用；普通 MCP 不接受来源标志。 */
+  callComfyWorkbench: NativeBridge["callMcpTool"];
+  readComfySnapshot: (imageId: string) => Promise<string>;
+  readComfySnapshotReferences: (
+    imageId: string,
+    snapshotId: string,
+  ) => Promise<string[]>;
+  /** 路径只来自主进程的保存对话框，原始图不返回 JS。 */
+  exportComfySnapshot: (imageId: string, destination: string) => Promise<void>;
+  readComfyLayoutTemplate: (
+    channelId: string,
+    model: string,
+    workflowHash: string,
+  ) => Promise<string>;
   /** ComfyUI 原生直连：列出 ComfyUI 自己保存的画布工作流（JSON 字符串数组）。 */
   listComfyuiWorkflows: (baseUrl: string) => Promise<string>;
   /** ComfyUI 服务探测：只请求 `/system_stats`，返回连接状态（JSON 字符串）。 */

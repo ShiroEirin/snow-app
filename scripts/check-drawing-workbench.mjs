@@ -1,8 +1,8 @@
 /**
  * 绘图工作台回归：契约解析 / 控件翻译 / 契约缓存键 / 种子三态 / 工作流白名单。
  *
- * 项目没有前端测试 runner，沿用 check-imagegen-settings 的做法：用 esbuild 把
- * 纯函数模块打成内存 bundle，再在 Node 里断言；不新增依赖、不落盘临时文件。
+ * 使用 Node 原生 TypeScript 支持，直接导入
+ * 纯函数模块并断言；不新增依赖、不落盘临时文件。
  *
  * 这几组断言对应工作台真实会踩的坑：
  * - 契约未就绪时只允许纯提示词（不许带尺寸 / 参考图 / 参数覆盖）；
@@ -15,33 +15,23 @@
  * 仍沿用模板 seed（Agent 复现依赖它）；只有工作台点「生成」时才显式注入随机值，
  * 否则模板 seed 固定会导致同一提示词永远出同一张图。
  */
+import { drawingJson } from "../src/renderer/components/rightPanel/drawingJson.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { build } from "esbuild";
-
 const scriptsDir = dirname(fileURLToPath(import.meta.url));
-
-const bundle = await build({
-  stdin: {
-    contents: `export * from "../src/renderer/components/rightPanel/comfyContract.ts";`,
-    resolveDir: scriptsDir,
-    loader: "ts",
-  },
-  bundle: true,
-  platform: "node",
-  format: "esm",
-  write: false,
-  logLevel: "silent",
-});
-
-const moduleUrl = `data:text/javascript;base64,${Buffer.from(
-  bundle.outputFiles[0].text,
-).toString("base64")}`;
-const {
+import {
   buildWorkflowParams,
   classifyCancelCleanup,
+  cancellationResult,
+  createDrawingRun,
+  createPromptOptimizationRun,
+  workflowBinding,
+  workflowInputIssue,
+  presetReferenceCount,
+  galleryReferenceAction,
+  matchesComfySchema,
   coerceSeedValue,
   comfyContractCacheKey,
   deriveComfyWorkbenchControls,
@@ -52,7 +42,7 @@ const {
   resolveRequestSeed,
   scaleLayout,
   workflowRequestAllowedKeys,
-} = await import(moduleUrl);
+} from "../src/renderer/components/rightPanel/comfyContract.ts";
 
 let checks = 0;
 const check = (label, fn) => {
@@ -758,7 +748,13 @@ check("[布局] 提交前丢弃空的可选字段（不往工作流里写 undefi
   ]);
 });
 
-check("[取消] 后端清理文案 → 四态（不允许一律显示「已取消」）", () => {
+check("[预设] 种子留空不覆盖，显式零仍提交", () => {
+  const options = { ...workflowSeed, usePresetDefault: true };
+  assert.deepEqual(resolveRequestSeed("", options), {});
+  assert.deepEqual(resolveRequestSeed("0", options), { seed: 0 });
+});
+
+check("[取消] 旧版清理文案不把不确定结果当成已结束", () => {
   assert.equal(
     classifyCancelCleanup(
       "ComfyUI generation cancelled by user (prompt_id=p1) (cleanup: interrupted (targeted cancel accepted by the engine))",
@@ -773,7 +769,7 @@ check("[取消] 后端清理文案 → 四态（不允许一律显示「已取�
     classifyCancelCleanup(
       "... (cleanup: not in queue (already finished or unknown))",
     ),
-    "alreadyFinished",
+    "unknown",
   );
   assert.equal(
     classifyCancelCleanup(
@@ -784,4 +780,730 @@ check("[取消] 后端清理文案 → 四态（不允许一律显示「已取�
   assert.equal(classifyCancelCleanup("something else"), "unknown");
 });
 
+const profile = {
+  label: "修图",
+  revision: 2,
+  workflowHash: "wf-a",
+  ui: {
+    gain: { label: "强度", group: "细节", widget: "slider", step: 0.2 },
+    hidden: { hidden: true },
+    locked: { hidden: false },
+  },
+  defaults: { gain: 0, enabled: false, locked: true },
+};
+const presetControls = deriveComfyWorkbenchControls(
+  {
+    inputs: [
+      input("prompt"),
+      input("hidden"),
+      input("locked", { exposure: "locked" }),
+      input("disabled", { exposed: false }),
+      input("gain", {
+        schema: { type: "number", minimum: 0, maximum: 1, multipleOf: 0.1 },
+      }),
+      input("enabled", { schema: { type: "boolean" } }),
+      input("title", {
+        schema: { type: "string", minLength: 2, maxLength: 10 },
+      }),
+      input("mode", { schema: { enum: [0, false, "0"] } }),
+      input("list", {
+        schema: {
+          type: "array",
+          minItems: 1,
+          items: { type: "integer", minimum: 0 },
+        },
+      }),
+      input("object", {
+        schema: {
+          type: "object",
+          required: ["ok"],
+          properties: { ok: { type: "boolean" } },
+          additionalProperties: false,
+        },
+      }),
+    ],
+  },
+  { profile },
+);
+check("[预设] 名称、分组和默认值来源可见，不自动覆盖或打开锁定项", () => {
+  const [gain, enabled] = presetControls.scalars;
+  assert.deepEqual(
+    [
+      gain.label,
+      gain.group,
+      gain.step,
+      gain.widget,
+      gain.templateValue,
+      gain.source,
+    ],
+    ["强度", "细节", 0.2, "slider", "0", "preset"],
+  );
+  assert.equal(enabled.templateValue, "false");
+  assert.deepEqual(
+    buildWorkflowParams(presetControls, {
+      hidden: "x",
+      disabled: "x",
+      locked: "true",
+      prompt: "x",
+      gain: "",
+    }),
+    { params: {} },
+  );
+});
+check("[预设] 保留 false / 0、自由文本和 JSON 类型，混合枚举不串型", () => {
+  const result = buildWorkflowParams(presetControls, {
+    gain: "0",
+    enabled: "false",
+    title: "  hi ",
+    list: "[0]",
+    object: '{"ok":false}',
+  });
+  assert.deepEqual(result.params, {
+    gain: 0,
+    enabled: false,
+    title: "  hi ",
+    list: [0],
+    object: { ok: false },
+  });
+  for (const value of [false, 0, "0"])
+    assert.equal(
+      buildWorkflowParams(presetControls, { mode: JSON.stringify(value) })
+        .params.mode,
+      value,
+    );
+  assert.equal(
+    buildWorkflowParams(presetControls, { gain: "0.3" }).params.gain,
+    0.3,
+  );
+});
+check("[大数] 结构化整数往返保留精度", () =>
+  assert.equal(
+    drawingJson(
+      buildWorkflowParams(presetControls, { list: "[9007199254740993]" }).params
+        .list,
+    ),
+    "[9007199254740993]",
+  ),
+);
+check("[预设] 数字、步长、布尔、枚举和嵌套结构非法时整单拒绝", () => {
+  for (const [name, values] of Object.entries({
+    gain: ["1.1", "0.12", "0x1", "1e999"],
+    enabled: ["0", "False", "no"],
+    title: ["x", "12345678901"],
+    mode: ["true", "1"],
+    list: ["{}", "[]", "[1.5]", '["0"]', "[-1]", "[18446744073709551616]"],
+    object: ["null", "{", "[]", "{}", '{"ok":1}', '{"ok":false,"k":1}'],
+  })) {
+    for (const raw of values) {
+      const built = buildWorkflowParams(presetControls, {
+        title: "test",
+        [name]: raw,
+      });
+      assert.ok(built.error, `${name}=${raw}`);
+      assert.deepEqual(built.params, {});
+    }
+  }
+  assert.equal(
+    matchesComfySchema(257, { type: "integer", multipleOf: 8 }),
+    false,
+  );
+});
+check("[预设] 顶层与 inputs 同级哈希、版本透传、冲突/未就绪禁止生成", () => {
+  const contract = { inputs: [input("prompt")] };
+  for (const payload of [
+    { contract, workflowHash: "wf-a" },
+    { contract: { ...contract, workflowHash: "wf-a" } },
+    { ...contract, workflowHash: "wf-a" },
+  ]) {
+    const parsed = parseComfyContract(JSON.stringify(payload));
+    assert.deepEqual(workflowBinding(parsed, profile), {
+      blocked: false,
+      args: { workflowHash: "wf-a", profileRevision: 2 },
+    });
+  }
+  for (const c of [null, contract, { ...contract, workflowHash: "wf-b" }])
+    assert.equal(workflowBinding(c, profile).blocked, true);
+  assert.equal(
+    parseComfyContract(
+      JSON.stringify({
+        workflowHash: "a",
+        contract: { ...contract, workflowHash: "b" },
+      }),
+    ),
+    null,
+  );
+  assert.deepEqual(workflowBinding(null), { blocked: false, args: {} });
+  for (const key of ["workflowHash", "profileRevision"])
+    for (const contractReady of [true, false])
+      assert.equal(
+        workflowRequestAllowedKeys({ contractReady }).includes(key),
+        contractReady,
+      );
+  const key = (revision) =>
+    comfyContractCacheKey({
+      ...baseParts,
+      taskContract: { profile: { ...profile, revision } },
+    });
+  assert.notEqual(key(1), key(2));
+});
+check("[预设] 槽位角色按序、锁定前槽绝不向前补位，放大无提示词须有图", () => {
+  const task = {
+    operation: "upscale",
+    profile,
+    inputs: {
+      image: { role: "base", nodePath: "1.image" },
+      image2: { role: "control", nodePath: "2.image" },
+    },
+  };
+  const slots = deriveComfyWorkbenchControls(
+    { inputs: [input("image2"), input("image")] },
+    task,
+  );
+  assert.deepEqual(slots.roles, ["base", "control"]);
+  assert.deepEqual(
+    deriveComfyWorkbenchControls(
+      { inputs: [input("image2"), input("image", { exposure: "locked" })] },
+      task,
+    ).roles,
+    [],
+  );
+  const gate = {
+    blocked: false,
+    ready: true,
+    upscale: true,
+    promptWritable: false,
+    referenceCount: 1,
+  };
+  assert.equal(workflowInputIssue(gate), null);
+  assert.equal(
+    workflowInputIssue({ ...gate, referenceCount: 0 }),
+    "needsImage",
+  );
+  assert.equal(workflowInputIssue({ ...gate, ready: false }), "unavailable");
+  assert.equal(workflowInputIssue({ ...gate, upscale: false }), "locked");
+});
+check("[预设] 新旧契约显式图槽均必须填齐，锁定槽不缩减要求", () => {
+  const inputs = {
+    image: { role: "base", nodePath: "1.image" },
+    image2: { role: "mask", nodePath: "2.image" },
+    prompt: { role: "text" },
+  };
+  const gate = {
+    blocked: false,
+    ready: true,
+    promptWritable: true,
+    upscale: false,
+    referenceCount: 0,
+    writableRoles: ["base", "mask"],
+  };
+  for (const operation of ["edit", "i2i", "upscale", "t2i"]) {
+    const task = { profile, operation, inputs };
+    const request = { ...gate, task, upscale: operation === "upscale" };
+    assert.equal(presetReferenceCount(task), 2);
+    for (const referenceCount of [0, 1, 3])
+      assert.equal(
+        workflowInputIssue({ ...request, referenceCount }),
+        "exactReferences",
+      );
+    assert.equal(workflowInputIssue({ ...request, referenceCount: 2 }), null);
+    assert.equal(
+      workflowInputIssue({
+        ...request,
+        referenceCount: 1,
+        writableRoles: ["base"],
+      }),
+      "unavailable",
+    );
+    const legacy = { ...request, task: { operation, inputs } };
+    assert.equal(presetReferenceCount(legacy.task), 2);
+    assert.equal(
+      workflowInputIssue({ ...legacy, referenceCount: 1 }),
+      "exactReferences",
+    );
+    assert.equal(workflowInputIssue({ ...legacy, referenceCount: 2 }), null);
+    const noRoles = { ...request, task: { profile, operation } };
+    assert.equal(
+      workflowInputIssue(noRoles),
+      request.upscale ? "needsImage" : "needsReference",
+    );
+    assert.equal(workflowInputIssue({ ...noRoles, referenceCount: 1 }), null);
+  }
+  assert.equal(
+    workflowInputIssue({ ...gate, task: { operation: "edit", inputs } }),
+    "exactReferences",
+  );
+  assert.equal(
+    workflowInputIssue({ ...gate, task: { operation: "edit" } }),
+    "needsReference",
+  );
+  assert.equal(workflowInputIssue({ ...gate, task: undefined }), null);
+});
+check("[图库] 满槽、重复、旧草稿均不得回填提示词", () => {
+  const skipped = { added: 0, duplicate: false, overLimit: false };
+  assert.equal(galleryReferenceAction({ ...skipped, overLimit: true }), "full");
+  assert.equal(
+    galleryReferenceAction({ ...skipped, duplicate: true }),
+    "duplicate",
+  );
+  assert.equal(galleryReferenceAction(skipped), "ignore");
+  assert.equal(galleryReferenceAction({ ...skipped, added: 1 }), "added");
+});
+check("[取消] 结构化六态优先于旧文案，提交前取消不误报已完成", () => {
+  for (const cleanupOutcome of [
+    "interrupted",
+    "removedFromQueue",
+    "notSubmitted",
+    "alreadyFinished",
+    "engineStillRunning",
+    "unknown",
+  ]) {
+    assert.equal(
+      cancellationResult(
+        JSON.stringify({
+          status: "cancelled",
+          cleanupOutcome,
+          contentPreview: "already finished",
+        }),
+        false,
+      ),
+      cleanupOutcome,
+    );
+  }
+  for (const message of ["before submit", "waiting for a concurrency slot"])
+    assert.equal(cancellationResult(message, true), "notSubmitted");
+  assert.equal(
+    cancellationResult(
+      '{"status":"cancelled","contentPreview":"cleanup: interrupted"}',
+      true,
+    ),
+    "interrupted",
+  );
+  assert.equal(cancellationResult("not in queue", true), "unknown");
+  assert.equal(cancellationResult("{}", true), "unknown");
+  assert.equal(cancellationResult("{}", false), null);
+});
+check("[优化] 取消或换稿只中止当前流一次，回执失败也屏蔽迟到回填", () => {
+  const ids = [];
+  const abort = async (id) => {
+    ids.push(id);
+    return false;
+  };
+  const a = createPromptOptimizationRun(abort);
+  const b = createPromptOptimizationRun(abort);
+  assert.ok(a.streamId && b.streamId);
+  assert.notEqual(a.streamId, b.streamId);
+  a.controller.abort();
+  a.controller.abort();
+  assert.equal(a.controller.signal.aborted, true);
+  assert.equal(b.controller.signal.aborted, false);
+  assert.deepEqual(ids, [a.streamId]);
+  b.controller.abort();
+  assert.deepEqual(ids, [a.streamId, b.streamId]);
+});
+check("[取消] 先取消后收到 ID 仍定向中止，独立运行互不影响且不重复中止", () => {
+  const ids = [];
+  const abort = async (id) => {
+    ids.push(id);
+    return false;
+  };
+  const a = createDrawingRun(abort),
+    b = createDrawingRun(abort);
+  a.cancel();
+  b.execution("b");
+  assert.deepEqual(ids, []);
+  a.execution("a");
+  a.execution("a");
+  a.cancel();
+  assert.equal(b.cancelled, false);
+  b.cancel();
+  assert.deepEqual(ids, ["a", "b"]);
+});
+
+import {
+  drawingImageSyntax,
+  resolveImagePlaceholders,
+} from "../src/renderer/components/rightPanel/drawingReferences.ts";
+import {
+  localWorkflow,
+  drawingSubmitter,
+} from "../src/renderer/components/rightPanel/drawingWorkflowBridge.ts";
+import {
+  parseDrawingSnapshot,
+  restoreDrawingDraft,
+} from "../src/renderer/components/rightPanel/drawingSnapshot.ts";
+
+check("区分人工授权与 Agent，显式禁写优先，hidden 只管展示", () => {
+  const c = parseComfyContract(
+    describeText([
+      input("gain", {
+        workbenchEditable: true,
+        agentWritable: false,
+        exposed: false,
+        exposure: "locked",
+        templateValue: 2,
+        presetValue: 3,
+        effectiveDefault: 0,
+        defaultSource: "preset",
+      }),
+      input("deny", { workbenchEditable: false, agentWritable: true }),
+      input("hidden"),
+      input("manual", { exposed: false, exposure: "locked" }),
+      input("blocked", { workbenchEditable: true }),
+      input("negative", { example: "example", effectiveDefault: "actual" }),
+      input("flag", { templateValue: false, defaultSource: "template" }),
+    ]),
+  );
+  const controls = deriveComfyWorkbenchControls(c, {
+    profile: {
+      ui: {
+        deny: { editable: true },
+        manual: { editable: true },
+        blocked: { editable: false },
+        hidden: { hidden: true },
+      },
+      defaults: { gain: 12, flag: true },
+    },
+  });
+  assert.deepEqual(
+    [...controls.writable.keys()],
+    ["gain", "hidden", "manual", "negative", "flag"],
+  );
+  assert.equal(controls.visible.has("hidden"), false);
+  assert.equal(controls.negativeTemplate, "actual");
+  assert.deepEqual(
+    controls.scalars.map((f) => [f.name, f.source, f.templateValue]),
+    [
+      ["gain", "preset", "0"],
+      ["manual", "template", undefined],
+      ["flag", "template", "false"],
+    ],
+  );
+  assert.equal(controls.scalars[0].agentWritable, false);
+  assert.equal(c.inputs[0].templateValue, 2);
+  assert.equal(c.inputs[0].presetValue, 3);
+  assert.equal(
+    parseComfyContract(
+      JSON.stringify({ draftErrors: { paramMap: "bad" }, contract: c }),
+    ),
+    null,
+  );
+});
+check("可信入口只给回环 ComfyUI；缺失时不能回退到通用工具", () => {
+  const api = { callMcpTool: () => {}, callComfyWorkbench: () => {} };
+  for (const baseUrl of [
+    "http://localhost:8188",
+    "http://127.0.0.1:8188",
+    "https://[::1]",
+    "",
+  ])
+    assert.ok(localWorkflow({ provider: "comfyui", baseUrl }));
+  for (const baseUrl of [
+    "http://localhost.invalid",
+    "http://127.0.0.1.example",
+    "https://192.168.1.2",
+    "file:///x",
+  ])
+    assert.equal(localWorkflow({ provider: "comfyui", baseUrl }), false);
+  assert.equal(
+    localWorkflow({ provider: "openai", baseUrl: "http://localhost" }),
+    false,
+  );
+  assert.equal(drawingSubmitter(true, api), api.callComfyWorkbench);
+  assert.equal(drawingSubmitter(false, api), api.callMcpTool);
+  assert.equal(
+    drawingSubmitter(true, { callMcpTool: api.callMcpTool }),
+    undefined,
+  );
+});
+check("语法按预设与旧模型区分，none 只传图，越界不猜测", () => {
+  for (const [syntax, expected] of [
+    ["angle", "<image2>"],
+    ["bracket", "[Image 2]"],
+    ["none", ""],
+  ]) {
+    const selected = drawingImageSyntax(true, "qwen-image", {
+      profile: { imageSyntax: syntax },
+    });
+    assert.equal(selected, syntax);
+    assert.equal(
+      resolveImagePlaceholders("{{Image 2}}", 2, selected).expanded,
+      expected,
+    );
+    assert.deepEqual(
+      resolveImagePlaceholders("{{Image 3}}", 2, selected).unresolved,
+      [3],
+    );
+  }
+  assert.equal(drawingImageSyntax(true, "Qwen-Image-Edit"), "angle");
+  assert.equal(drawingImageSyntax(true, "moss"), "none");
+  assert.equal(drawingImageSyntax(false, "Qwen-Image-Edit"), "bracket");
+});
+check(
+  "process 与 upscale 允许无词有图；已注册 t2i 有图槽时不使用模板图",
+  () => {
+    const gate = {
+      ready: true,
+      blocked: false,
+      promptWritable: false,
+      referenceCount: 1,
+      upscale: false,
+      writableRoles: ["base"],
+    };
+    for (const operation of ["process", "upscale"]) {
+      assert.equal(workflowInputIssue({ ...gate, task: { operation } }), null);
+      assert.ok(
+        workflowInputIssue({ ...gate, task: { operation }, referenceCount: 0 }),
+      );
+    }
+    assert.equal(
+      workflowInputIssue({
+        ...gate,
+        task: { profile, operation: "t2i" },
+        referenceCount: 0,
+        promptWritable: true,
+      }),
+      "needsReference",
+    );
+    assert.equal(
+      workflowInputIssue({
+        ...gate,
+        task: { profile },
+        writableRoles: [],
+        imageSlots: 1,
+        referenceCount: 0,
+      }),
+      "unavailable",
+    );
+  },
+);
+check("工作流 u64 在输入、校验与 JSON 传输中保持原值，云端不扩权", () => {
+  const value = "18446744073709551615";
+  assert.equal(
+    drawingJson(resolveRequestSeed(value, workflowSeed)),
+    `{"seed":${value}}`,
+  );
+  assert.ok(resolveRequestSeed("18446744073709551616", workflowSeed).error);
+  assert.ok(
+    resolveRequestSeed(value, { ...workflowSeed, workflowDriven: false }).error,
+  );
+  const c = parseComfyContract(
+    `{"inputs":[{"name":"seed","effectiveDefault":${value},"schema":{"type":"integer","maximum":${value}}}]}`,
+  );
+  assert.equal(c.inputs[0].effectiveDefault, BigInt(value));
+  assert.ok(matchesComfySchema(BigInt(value), c.inputs[0].schema));
+});
+check(
+  "恢复只写当前预设的可见授权字段；保留角色顺序、同图和大数，拒绝跨路由与半份快照",
+  () => {
+    const task = { profile, operation: "process" };
+    const contract = {
+      workflowHash: "wf-a",
+      executionHash: "run",
+      inputs: [
+        input("image2", { role: "mask" }),
+        input("image", { role: "base" }),
+        input("seed"),
+        input("flag", { valueType: "boolean" }),
+        input("hidden"),
+        input("off", { workbenchEditable: false }),
+      ],
+    };
+    const controls = deriveComfyWorkbenchControls(contract, task);
+    assert.deepEqual(controls.roles, ["base", "mask"]);
+    const target = {
+      isComfyEntry: true,
+      local: true,
+      selectedEntry: { id: "m", channelId: "ch", item: { id: "id" } },
+      task,
+      contract,
+      comfyControls: controls,
+      comfySizeOptions: [],
+    };
+    const image = { path: "image/a.png", mimeType: "image/png" };
+    const data = parseDrawingSnapshot(
+      drawingJson({
+        channelId: "ch",
+        model: "m",
+        profileId: "id",
+        workflowHash: "wf-a",
+        profileRevision: 2,
+        executionHash: "run",
+        snapshotId: "s",
+        prompt: "",
+        seed: 9007199254740993n,
+        params: { flag: false },
+        images: [image, image],
+      }),
+    );
+    const draft = restoreDrawingDraft(data, target);
+    assert.equal(draft.seed, "9007199254740993");
+    assert.deepEqual(draft.images, [image, image]);
+    assert.deepEqual(draft.values, { flag: "false" });
+    // 不可回填的显式值必须拒绝整份恢复，不能用预设值伪装成原请求。
+    for (const patch of [
+      { params: { flag: false, hidden: 1, off: true } },
+      { params: { off: false } },
+      { params: { "2.gain": 0 } },
+      { prompt: "original" },
+      { negativePrompt: "original" },
+      { size: "512x512" },
+    ])
+      assert.throws(
+        () => restoreDrawingDraft({ ...data, ...patch }, target),
+        /snapshotInput/,
+      );
+    for (const patch of [
+      { profileId: "other" },
+      { channelId: "other" },
+      { model: "other" },
+      { workflowHash: "other" },
+      { executionHash: "other" },
+      { profileRevision: 3 },
+      { profileRevision: undefined },
+    ])
+      assert.throws(
+        () => restoreDrawingDraft({ ...data, ...patch }, target),
+        /wrongPreset/,
+      );
+    for (const images of [
+      [],
+      [image, image, image],
+      [image, null],
+      [{ ...image, path: "image/../bad" }],
+    ])
+      assert.throws(
+        () => restoreDrawingDraft({ ...data, images }, target),
+        /snapshotImage/,
+      );
+    assert.throws(
+      () => restoreDrawingDraft(data, { ...target, local: false }),
+      /wrongPreset/,
+    );
+    assert.throws(() => parseDrawingSnapshot("{}"), /noSnapshot/);
+  },
+);
+import { prepareDrawingRequest } from "../src/renderer/components/rightPanel/drawingWorkflowRequest.ts";
+
+check(
+  "[历史] describe 无执行哈希：恢复后真实提交白名单保留工作台指纹，旧快照回退原指纹",
+  () => {
+    const task = { profile, operation: "t2i" };
+    const contract = parseComfyContract(
+      drawingJson({
+        workflowHash: profile.workflowHash,
+        ...describePayload([
+          input("prompt"),
+          input("gain", { valueType: "number" }),
+        ]),
+      }),
+    );
+    assert.equal(contract.executionHash, undefined);
+    const target = {
+      local: true,
+      isComfyEntry: true,
+      selectedEntry: { channelId: "ch", id: "m", item: { id: "a" } },
+      task,
+      profile,
+      contract,
+      binding: workflowBinding(contract, profile),
+      comfyControls: deriveComfyWorkbenchControls(contract, task),
+      comfySizeOptions: [],
+    };
+    const restore = (hashes) =>
+      restoreDrawingDraft(
+        parseDrawingSnapshot(
+          drawingJson({
+            snapshotId: "s",
+            channelId: "ch",
+            model: "m",
+            profileId: "a",
+            workflowHash: profile.workflowHash,
+            profileRevision: profile.revision,
+            prompt: "poster",
+            params: { gain: 0 },
+            ...hashes,
+          }),
+        ),
+        target,
+      );
+    const prepare = (draft, overrides = {}, extra = {}) => {
+      const args = {
+        provider: "ch",
+        model: "m",
+        prompt: draft.prompt,
+        quality: "high",
+        ...extra,
+      };
+      const error = prepareDrawingRequest(
+        args,
+        {
+          ...target,
+          comfySize: draft.size,
+          comfyNegative: draft.negative,
+          comfyScalarValues: draft.values,
+          comfyLayout: draft.layout,
+          executionHash: draft.executionHash,
+          ...overrides,
+        },
+        draft.seed,
+        false,
+        { locale: "en", t: (key) => key },
+      );
+      if (error) throw Error(error);
+      return JSON.parse(drawingJson(args));
+    };
+    const draft = restore({
+      executionHash: "agent",
+      workbenchExecutionHash: "bench",
+    });
+    const request = prepare(draft);
+    assert.equal(request.executionHash, "bench");
+    assert.equal(request.workflowProfileId, "a");
+    assert.equal(request.profileRevision, profile.revision);
+    assert.equal(request.workflowHash, profile.workflowHash);
+    assert.deepEqual(request.params, { gain: 0 });
+    assert.ok(
+      !("quality" in request) && !("workbenchExecutionHash" in request),
+    );
+    assert.equal(
+      prepare(restore({ executionHash: "old" })).executionHash,
+      "old",
+    );
+    assert.equal(
+      prepare(restore({ workbenchExecutionHash: "only" })).executionHash,
+      "only",
+    );
+    for (const hashes of [
+      {},
+      { executionHash: " " },
+      { workbenchExecutionHash: 1, executionHash: "old" },
+    ])
+      assert.throws(() => restore(hashes), /missingExecutionHash/);
+    // 未就绪时不能通过退化白名单生成未锁定的请求。失败后重试仍然带锁。
+    for (const override of [
+      { comfyControls: null },
+      { local: false },
+      { profile: undefined },
+    ])
+      assert.throws(() => prepare(draft, override), /Preset not ready/);
+    // 同模型下的普通预设不能继承历史指纹，也不从 describe 推断锁定。
+    const ordinary = prepare(
+      { prompt: "new", seed: "", values: {} },
+      {
+        selectedEntry: { ...target.selectedEntry, item: { id: "b" } },
+        contract: { ...contract, executionHash: "describe" },
+      },
+      request,
+    );
+    assert.equal(ordinary.workflowProfileId, "b");
+    assert.ok(!("executionHash" in ordinary));
+    assert.equal(
+      prepare({ ...draft, prompt: "edited" }).executionHash,
+      "bench",
+    );
+    const unlocked = prepare({ ...draft, executionHash: undefined });
+    assert.ok(!("executionHash" in unlocked));
+    assert.deepEqual(unlocked.params, request.params);
+  },
+);
 console.log(`\ncheck-drawing-workbench: ${checks} checks passed`);

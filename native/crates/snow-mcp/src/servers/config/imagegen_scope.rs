@@ -103,7 +103,7 @@ pub(crate) fn execute_imagegen_scope(tool_name: &str, args: &Value) -> napi::Res
                     .get("executionMode")
                     .cloned()
                     .unwrap_or_else(|| json!("auto")),
-                "note": "Channels are independent; enable one or more at once. When none is configured the imagegen-generate tool is hidden from the model. MULTI-MODEL CHANNELS: one channel (a single baseUrl + apiKey, e.g. a relay service) can host several image models — each channel entry's `models` array lists them with their own defaultSize / defaultQuality / supportedRatios / supportedResolutions / supportedThinking / customPrompt, and the entry's top-level `model` is the default primary model. `configured` is true when the channel is enabled and has at least one model (either the top-level `model` or an enabled child in `models`), plus an apiKey for credentialed providers — a comfyui channel needs no apiKey. Pass `model` to imagegen-generate with an exact child model id to use that model's own defaults. maxConcurrentImages (top-level global field, 1-8, default 4) caps how many generation requests run in parallel when the agent asks for several images at once; read it with action=get key=maxConcurrentImages, and write it with action=set value={\"maxConcurrentImages\": N} — the value MUST be an object (a bare number is rejected, and the key argument does not select this global field for writes). timeoutSecs (top-level global field, 60-3600, default 300) is the per-request timeout for image generation (including streaming); raise it if complex/high-resolution prompts time out. executionMode (top-level global field, \"auto\" | \"sync\" | \"async\", default \"auto\") configures whether generation blocks the agent loop (sync) or yields immediately and wakes up upon completion (async). Pass provider=<channelId|channelName|openai|gemini> to imagegen-generate to pick a channel. IMPORTANT when writing: an openai channel's baseUrl MUST include the /v1 path segment (e.g. https://api.openai.com/v1, or http://host:port/v1 — the same rule as the conversation API baseUrl); generation requests are built as {baseUrl}/images/generations and {baseUrl}/images/edits, so a bare host root without /v1 returns 404. A gemini channel's baseUrl must include its version segment (default https://generativelanguage.googleapis.com/v1beta). Writing `models` via {<channelId>: {models:[...]}} is a DEEP merge by model id (only the fields you pass change; other models and fields are preserved) — to fully replace the list, use the {channels:[...]} form instead. A comfyui channel's baseUrl is ComfyUI's own root (e.g. http://127.0.0.1:8188 — no /v1 and no apiKey), and its model id IS the workflow name: the per-model workflow/paramMap fields are optional overrides (leave them empty to bind by model name and derive prompt/seed/size from the workflow graph at run time).",
+                "note": "Channels are independent; enable one or more at once. When none is configured the imagegen-generate tool is hidden from the model. MULTI-MODEL CHANNELS: one channel (a single baseUrl + apiKey, e.g. a relay service) can host several image models — each channel entry's `models` array lists them with their own defaultSize / defaultQuality / supportedRatios / supportedResolutions / supportedThinking / customPrompt, and the entry's top-level `model` is the default primary model. `configured` is true when the channel is enabled and has at least one model (either the top-level `model` or an enabled child in `models`), plus an apiKey for credentialed providers — a comfyui channel needs no apiKey. Pass the exact child `model` route to imagegen-generate to use that item's defaults. maxConcurrentImages (top-level global field, 1-8, default 4) caps how many generation requests run in parallel when the agent asks for several images at once; read it with action=get key=maxConcurrentImages, and write it with action=set value={\"maxConcurrentImages\": N} — the value MUST be an object (a bare number is rejected, and the key argument does not select this global field for writes). timeoutSecs (top-level global field, 60-3600, default 300) is the per-request timeout for image generation (including streaming); raise it if complex/high-resolution prompts time out. executionMode (top-level global field, \"auto\" | \"sync\" | \"async\", default \"auto\") configures whether generation blocks the agent loop (sync) or yields immediately and wakes up upon completion (async). Pass provider=<channelId|channelName|openai|gemini> to imagegen-generate to pick a channel. IMPORTANT when writing: an openai channel's baseUrl MUST include the /v1 path segment (e.g. https://api.openai.com/v1, or http://host:port/v1 — the same rule as the conversation API baseUrl); generation requests are built as {baseUrl}/images/generations and {baseUrl}/images/edits, so a bare host root without /v1 returns 404. A gemini channel's baseUrl must include its version segment (default https://generativelanguage.googleapis.com/v1beta). Writing `models` via {<channelId>: {models:[...]}} is a DEEP merge by model id (only the fields you pass change; other models and fields are preserved) — to fully replace the list, use the {channels:[...]} form instead. A comfyui channel's baseUrl is ComfyUI's own root (e.g. http://127.0.0.1:8188 — no /v1 and no apiKey), and `model` is a compatibility route, NOT a workflow name. Bind the workflow explicitly on the item or channel; `paramMap` can override inferred semantic inputs. When available, use comfyui-profiles({}) to list bound local apps, then pass server and model to comfyui-profiles for the input contract.",
             }))
         }
         TOOL_GET => {
@@ -215,13 +215,16 @@ pub(crate) fn execute_imagegen_scope(tool_name: &str, args: &Value) -> napi::Res
                     "value must be an object like {channels: [...]} or {<channelId>: {...}}",
                 ));
             }
-            let value = route_set_value(args.get("key").and_then(Value::as_str), value);
-            // 校验必须在写前备份之前：以前校验失败直接 return，备份文件（含明文
-            // apiKey）留在 ~/.snow/.config-backups 里不会被清理。
-            validate_set_value(&value)?;
-
-            // 先迁移存储为 channels 数组格式
             let mut settings = migrate_imagegen_channels(&load_imagegen_settings_value()?);
+            let key = args.get("key").and_then(Value::as_str);
+            // new 只能追加单个渠道；不能被改写成按协议合并或全量替换。
+            let value = if key.is_some_and(|k| k.trim().eq_ignore_ascii_case("new")) {
+                route_new_channel(&settings, value)?
+            } else {
+                route_set_value(key, value)
+            };
+            // 在备份前完成全部校验，避免失败时留下含密钥的文件。
+            validate_set_value(&value)?;
             // 写前备份当前 imagegen 设置（写入期间的临时安全网），
             // 写入成功并验证后清理；防止误操作（如误清全部渠道）无法回滚。
             let backup = ConfigService::backup_db_value(
@@ -283,6 +286,10 @@ pub(crate) fn execute_imagegen_scope(tool_name: &str, args: &Value) -> napi::Res
                     // 按 provider 匹配已有渠道，其余键按渠道 id / 名称匹配。
                     // 大小写不敏感：{ComfyUI:{...}} 与 {comfyui:{...}} 指向同一协议。
                     let protocol_provider = provider_from_legacy_key(key);
+                    // 兼容旧库中名称与另一渠道 ID 冲突的情况：ID 优先，一次只合并一个目标。
+                    let exact_id = channels.iter().any(|entry| {
+                        entry.get("id").and_then(Value::as_str).is_some_and(|id| id.trim().eq_ignore_ascii_case(key))
+                    });
                     let mut merged_any = false;
                     for channel in channels.iter_mut() {
                         let matches = if let Some(protocol) = protocol_provider {
@@ -291,6 +298,8 @@ pub(crate) fn execute_imagegen_scope(tool_name: &str, args: &Value) -> napi::Res
                                 .and_then(Value::as_str)
                                 .map(|provider| provider.eq_ignore_ascii_case(protocol))
                                 .unwrap_or(false)
+                        } else if exact_id {
+                            channel.get("id").and_then(Value::as_str).is_some_and(|id| id.trim().eq_ignore_ascii_case(key))
                         } else {
                             channel_matches_key(channel, key)
                         };
@@ -318,11 +327,7 @@ pub(crate) fn execute_imagegen_scope(tool_name: &str, args: &Value) -> napi::Res
                             }
                             *channel = merged;
                             merged_any = true;
-                            // 协议键（{comfyui:{...}}）可能命中多个同协议渠道：只改
-                            // 第一个。以前没有 break，多渠道时会被同一份配置全部覆盖。
-                            if protocol_provider.is_some() {
-                                break;
-                            }
+                            break;
                         }
                     }
                     if !merged_any {
@@ -397,10 +402,71 @@ fn provider_from_legacy_key(key: &str) -> Option<&'static str> {
 }
 
 /// value 顶层的全局字段（不是渠道覆盖对象）。
-const GLOBAL_SET_FIELDS: [&str; 4] = ["channels", "maxConcurrentImages", "timeoutSecs", "executionMode"];
+const GLOBAL_SET_FIELDS: [&str; 4] = [
+    "channels",
+    "maxConcurrentImages",
+    "timeoutSecs",
+    "executionMode",
+];
 
 fn is_global_set_field(field: &str) -> bool {
     GLOBAL_SET_FIELDS.contains(&field)
+}
+
+/// 创建与修改分离。用已验证、不命中任何既有渠道的唯一键复用追加分支。
+fn route_new_channel(settings: &Value, mut channel: Value) -> napi::Result<Value> {
+    let invalid = |message: &str| Error::new(Status::InvalidArg, message.to_owned());
+    if !channel.is_object()
+        || GLOBAL_SET_FIELDS
+            .iter()
+            .any(|name| channel.get(*name).is_some())
+        || !["provider", "model", "name", "baseUrl", "id"]
+            .iter()
+            .any(|k| {
+                channel
+                    .get(*k)
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+            })
+    {
+        return Err(invalid(
+            "key=new requires one channel, not settings or channels",
+        ));
+    }
+    let id = match channel.get("id") {
+        None => format!("image-{}", uuid::Uuid::new_v4().simple()),
+        Some(Value::String(id)) => id.trim().to_owned(),
+        _ => return Err(invalid("channel id must be a string")),
+    };
+    let name = match channel.get("name") {
+        None => "",
+        Some(Value::String(name)) => name.trim(),
+        _ => return Err(invalid("channel name must be a string")),
+    };
+    if id.is_empty()
+        || provider_from_legacy_key(&id).is_some()
+        || id.eq_ignore_ascii_case("novelai")
+        || id.eq_ignore_ascii_case("auto")
+        || GLOBAL_SET_FIELDS
+            .iter()
+            .chain(["settings", "new"].iter())
+            .any(|s| s.eq_ignore_ascii_case(&id))
+        || settings
+            .get("channels")
+            .and_then(Value::as_array)
+            .is_some_and(|entries| {
+                entries.iter().any(|entry| {
+                    channel_matches_key(entry, &id)
+                        || (!name.is_empty() && channel_matches_key(entry, name))
+                })
+            })
+    {
+        return Err(invalid(
+            "key=new requires a unique, non-reserved channel id",
+        ));
+    }
+    channel["id"] = json!(id);
+    Ok(json!({(id): channel}))
 }
 
 /// 按 `key` 把 value 路由成 `{<channel>: value}`。
@@ -540,10 +606,7 @@ fn merge_channel_models(existing: Option<&Value>, incoming: &Value) -> Option<Va
                     return false;
                 };
                 let entry_id = entry_map.get("id").and_then(Value::as_str).unwrap_or("");
-                let entry_model = entry_map
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+                let entry_model = entry_map.get("model").and_then(Value::as_str).unwrap_or("");
                 entry_id.is_empty() && entry_model == item_model
             })
         } else {
@@ -585,7 +648,12 @@ fn clamp_imagegen_timeout_secs(value: Value) -> Value {
 
 /// 规范化「生图执行模式」：必须是 "auto" | "sync" | "async"；非法值回退默认 "auto"。
 fn normalize_imagegen_execution_mode(value: Value) -> Value {
-    match value.as_str().map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+    match value
+        .as_str()
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
         Some("sync") => json!("sync"),
         Some("async") => json!("async"),
         _ => json!("auto"),
@@ -724,6 +792,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn new_channel_never_merges_or_replaces_existing_entries() {
+        let settings = json!({"channels":[{"id":"c1","name":"Office"}]});
+        let appended =
+            route_new_channel(&settings, json!({"provider":"comfyui","model":"demo"})).unwrap();
+        let id = appended.as_object().unwrap().keys().next().unwrap();
+        assert!(id.starts_with("image-"));
+        assert_eq!(appended[id]["id"].as_str(), Some(id.as_str()));
+        assert_eq!(appended[id]["model"], "demo");
+        let direct =
+            route_new_channel(&settings, json!({"id":"local","provider":"comfyui"})).unwrap();
+        assert_eq!(direct["local"]["provider"], "comfyui");
+        for bad in [
+            json!({"id":"new-channel","name":" C1 "}),
+            json!({"name":"office"}),
+            json!({"id":" C1 "}),
+            json!({"id":"office"}),
+            json!({"id":"comfyui"}),
+            json!({"id":"settings"}),
+            json!({"id":"new"}),
+            json!({"channels":[]}),
+            json!({"provider":"comfyui","channels":[]}),
+            json!({}),
+        ] {
+            assert_eq!(
+                route_new_channel(&settings, bad).unwrap_err().status,
+                Status::InvalidArg
+            );
+        }
+    }
+
+    #[test]
     fn creates_comfyui_channel_with_comfyui_provider() {
         let channel = new_channel_from_override(
             "comfyui",
@@ -808,7 +907,10 @@ mod tests {
         );
         // get 无 key 时回显 key=settings：照抄它不能造出名叫 settings 的渠道。
         let overrides = json!({ "comfyui-local-native": { "models": [] } });
-        assert_eq!(route_set_value(Some("settings"), overrides.clone()), overrides);
+        assert_eq!(
+            route_set_value(Some("settings"), overrides.clone()),
+            overrides
+        );
         assert_eq!(route_set_value(Some("New"), overrides.clone()), overrides);
         assert_eq!(
             route_set_value(Some("maxconcurrentimages"), overrides.clone()),
@@ -820,7 +922,10 @@ mod tests {
             overrides
         );
         let global = json!({ "timeoutSecs": 600 });
-        assert_eq!(route_set_value(Some("comfyui-local-native"), global.clone()), global);
+        assert_eq!(
+            route_set_value(Some("comfyui-local-native"), global.clone()),
+            global
+        );
         assert_eq!(route_set_value(None, models.clone()), models);
     }
 
@@ -828,7 +933,9 @@ mod tests {
     #[test]
     fn validates_set_value_shape_before_any_write() {
         assert!(validate_set_value(&json!({ "ch": { "models": [] } })).is_ok());
-        assert!(validate_set_value(&json!({ "maxConcurrentImages": 3, "timeoutSecs": 600 })).is_ok());
+        assert!(
+            validate_set_value(&json!({ "maxConcurrentImages": 3, "timeoutSecs": 600 })).is_ok()
+        );
         assert!(validate_set_value(&json!({ "channels": [] })).is_ok());
         assert!(validate_set_value(&json!({ "channels": {} })).is_err());
         assert!(validate_set_value(&json!({ "ch": "oops" })).is_err());

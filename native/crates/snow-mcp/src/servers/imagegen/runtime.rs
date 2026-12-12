@@ -60,11 +60,148 @@ impl Admission {
     }
 }
 
+// Resolve exactly as generation will, against the same saved snapshot. A name,
+// protocol alias, disabled item or ambiguous model must never select another graph.
+fn workbench_binding<'a>(
+    args: &Value,
+    settings: &'a ImageGenSettings,
+) -> napi::Result<(&'a ImageGenChannel, ImageGenModelItem)> {
+    let denied = || {
+        profile_runtime::invalid("Expected a unique enabled local ComfyUI binding and sync mode")
+    };
+    if args.get("mode").and_then(Value::as_str) != Some("sync") {
+        return Err(denied());
+    }
+    let (_, channel) = resolve_channel(args, settings).map_err(|_| denied())?;
+    let model = args
+        .get("model")
+        .and_then(Value::as_str)
+        .ok_or_else(denied)?
+        .trim();
+    let mut matches = channel.get_model_items().into_iter().filter(|item| {
+        item.model.trim().eq_ignore_ascii_case(model) || item.id.trim().eq_ignore_ascii_case(model)
+    });
+    let item = matches.next().ok_or_else(denied)?;
+    if matches.next().is_some()
+        || settings
+            .channels
+            .iter()
+            .filter(|c| c.id.eq_ignore_ascii_case(&channel.id))
+            .count()
+            != 1
+    {
+        return Err(denied());
+    }
+    profile_runtime::check_workbench_route(args, channel, Some(&item), &channel_base_url(channel))?;
+    Ok((channel, item))
+}
+
+const MAX_LAYOUT_BYTES: usize = 256 * 1024;
+
+fn saved_layout(
+    settings: &ImageGenSettings,
+    channel_id: &str,
+    model: &str,
+    expected_hash: &str,
+) -> napi::Result<String> {
+    use crate::comfyui::{
+        convert, effective, policy::ControlPolicy, policy::Exposure, profile, workflow,
+    };
+
+    let denied =
+        || profile_runtime::invalid("No authorized layout template for this saved workflow");
+    if expected_hash.len() != 64 || !expected_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(denied());
+    }
+    let args = json!({"provider": channel_id, "model": model, "mode": "sync"});
+    let (channel, item) = workbench_binding(&args, settings)?;
+    // Never resolve user input as a path, or fall back to a canvas/network lookup.
+    let binding = [item.workflow.trim(), channel.workflow.trim()]
+        .into_iter()
+        .find(|value| !value.is_empty())
+        .ok_or_else(denied)?;
+    if binding.len() > workflow::MAX_WORKFLOW_BYTES {
+        return Err(denied());
+    }
+    let text = workflow::read_workflow_text(binding).map_err(|_| denied())?;
+    if text.len() > workflow::MAX_WORKFLOW_BYTES {
+        return Err(denied());
+    }
+    let graph: Value = serde_json::from_str(&text).map_err(|_| denied())?;
+    if profile::workflow_hash(&graph) != expected_hash {
+        return Err(profile_runtime::invalid(
+            "Workflow changed; refresh the workflow contract",
+        ));
+    }
+    let raw_map = if item.param_map.trim().is_empty() {
+        &channel.param_map
+    } else {
+        &item.param_map
+    };
+    let overrides = workflow::parse_param_map(raw_map).map_err(|_| denied())?;
+    let task = item.task_contract.as_ref();
+    let controls =
+        effective::workbench_controls(&graph, &overrides, item.agent_controls.as_ref(), task)
+            .map_err(|_| denied())?;
+    let policy = ControlPolicy::from_json(Some(&controls)).map_err(|_| denied())?;
+    let scope = profile::WorkflowScope::new(&graph, None, task);
+    let map = workflow::merge_param_map(convert::scoped_param_map(&scope), overrides);
+    let [target] = map.get("layout").ok_or_else(denied)?.as_slice() else {
+        return Err(denied());
+    };
+    let path = workflow::normalize_path(target);
+    // Only an actual literal layout socket on the active branch, not an alias to
+    // arbitrary JSON, a linked input, or another semantic's locked destination.
+    if policy.exposure_for("layout") == Exposure::Locked
+        || !path
+            .split_once('.')
+            .is_some_and(|(_, field)| field == "inputs.layout")
+        || map.iter().any(|(key, paths)| {
+            key != "layout"
+                && paths
+                    .iter()
+                    .any(|p| workflow::normalize_path(p).eq_ignore_ascii_case(&path))
+        })
+        || !scope
+            .candidates_for(None, &policy)
+            .iter()
+            .any(|c| workflow::normalize_path(&c.path) == path && c.value_type == "object")
+    {
+        return Err(denied());
+    }
+    let layout = match workflow::read_path(&scope.graph, &path) {
+        Some(Value::String(text)) if text.len() <= MAX_LAYOUT_BYTES => {
+            serde_json::from_str::<Value>(text).map_err(|_| denied())?
+        }
+        Some(value @ Value::Object(_)) => value.clone(),
+        _ => return Err(denied()),
+    };
+    if !layout.is_object() {
+        return Err(denied());
+    }
+    let output = layout.to_string();
+    if output.len() > MAX_LAYOUT_BYTES {
+        return Err(denied());
+    }
+    Ok(output)
+}
+
 impl ImageGenService {
+    pub fn read_comfy_layout_template(
+        channel_id: &str,
+        model: &str,
+        hash: &str,
+    ) -> napi::Result<String> {
+        let settings = load_imagegen_settings()
+            .map_err(|_| Error::from_reason("Image settings unavailable"))?;
+        saved_layout(&settings, channel_id, model, hash)
+    }
+
     pub async fn execute_generate(
         &self,
         args: &Value,
         on_chunk: BashStreamCallback,
+        workbench: bool,
     ) -> napi::Result<Value> {
         let args = args.clone();
         // NAPI 3 TSFs are not Clone. One Arc owns the real callback through previews and terminal enqueue.
@@ -73,7 +210,7 @@ impl ImageGenService {
         let (finished_tx, finished_rx) = oneshot::channel();
         // Admission itself is detached so cancellation during SQLite's queued commit cannot orphan a task.
         tokio::spawn(async move {
-            let result = supervise(args, on_chunk, admission_tx).await;
+            let result = supervise(args, on_chunk, admission_tx, workbench).await;
             let _ = finished_tx.send(result);
         });
         let admission = admission_rx
@@ -131,6 +268,7 @@ async fn supervise(
     args: Value,
     on_chunk: Arc<BashStreamCallback>,
     admission_tx: oneshot::Sender<napi::Result<Admission>>,
+    workbench: bool,
 ) -> napi::Result<Value> {
     let setup = guard_panic(async {
         let (database_path, settings) = tokio::task::spawn_blocking(|| {
@@ -150,10 +288,11 @@ async fn supervise(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        let asynchronous = settings
-            .as_ref()
-            .ok()
-            .is_some_and(|settings| options::asynchronous(&args, settings));
+        let asynchronous = !workbench
+            && settings
+                .as_ref()
+                .ok()
+                .is_some_and(|settings| options::asynchronous(&args, settings));
         let timeout_secs = settings
             .as_ref()
             .ok()
@@ -259,6 +398,7 @@ async fn supervise(
             &worker_admission,
             &worker_callback,
             started,
+            workbench,
         ))
         .await
     })
@@ -305,6 +445,7 @@ async fn execute_admitted(
     admission: &Admission,
     on_chunk: &BashStreamCallback,
     started: Instant,
+    workbench: bool,
 ) -> napi::Result<Value> {
     log_stage(database_path, &admission.task, "submission_committed", None);
     emit_snapshot(database_path, on_chunk, &admission.task);
@@ -331,23 +472,38 @@ async fn execute_admitted(
         "batchId": admission.task.batch_id,
     });
     let generated = guard_panic(async {
-        let settings = settings.as_ref().map_err(|_| Error::from_reason("Image generation settings could not be loaded"))?;
+        let settings = settings
+            .as_ref()
+            .map_err(|_| Error::from_reason("Image generation settings could not be loaded"))?;
+        if workbench {
+            workbench_binding(&request_args, settings)?;
+        }
         let service = ImageGenService::new();
         // 取消不再由外层直接吞掉：provider 同时检查这个 task_id token，
         // 在下一个轮询点返回带 cleanup 状态的错误，任务结果才能如实展示
         // 「Snow 已停止等待」与「引擎是否确认停止」。
         tokio::time::timeout(
-            Duration::from_millis(admission.budget_ms.saturating_sub(FINALIZATION_TIMEOUT_SECS * 1000)),
+            Duration::from_millis(
+                admission
+                    .budget_ms
+                    .saturating_sub(FINALIZATION_TIMEOUT_SECS * 1000),
+            ),
             service.generate_with_settings(
                 &request_args,
                 Some(on_chunk),
                 settings,
                 Some(&cancellation.token),
+                workbench,
             ),
         )
         .await
-        .map_err(|_| Error::from_reason("Image generation exceeded its overall task budget; it was not retried"))?
-    }).await;
+        .map_err(|_| {
+            Error::from_reason(
+                "Image generation exceeded its overall task budget; it was not retried",
+            )
+        })?
+    })
+    .await;
     let settings = settings.as_ref().ok();
     let result = match generated {
         Ok(value) => value,
@@ -361,12 +517,7 @@ async fn execute_admitted(
                     "cancelled",
                 )
             } else {
-                tasks::failure_result(
-                    &admission.task,
-                    "generation_failed",
-                    &detail,
-                    "failed",
-                )
+                tasks::failure_result(&admission.task, "generation_failed", &detail, "failed")
             }
         }
     };
@@ -535,4 +686,83 @@ fn log_stage(
             },
         );
     });
+}
+
+#[cfg(test)]
+mod workbench_tests {
+    use super::*;
+
+    fn fixture(layout: Value) -> (ImageGenSettings, String) {
+        let graph = json!({
+            "1": {"class_type":"MOSSLayoutBoard", "inputs":{"layout":layout, "prompt":"not returned"}},
+            "2": {"class_type":"SaveImage", "inputs":{"images":["1",0]}}
+        });
+        let settings = serde_json::from_value(json!({"channels":[{
+            "id":"studio", "provider":"comfyui", "enabled":true, "baseUrl":"http://127.0.0.1:8188",
+            "models":[{"model":"board", "enabled":true, "workflow":graph.to_string()}]
+        }]}))
+        .unwrap();
+        (settings, crate::comfyui::profile::workflow_hash(&graph))
+    }
+
+    #[test]
+    fn workbench_requires_explicit_unique_local_sync_route() {
+        let (mut settings, _) = fixture(json!({}));
+        let args = json!({"provider":"studio", "model":"board", "mode":"sync"});
+        assert!(workbench_binding(&args, &settings).is_ok());
+        for (key, value) in [
+            ("provider", "auto"),
+            ("provider", "comfyui"),
+            ("model", ""),
+            ("mode", "async"),
+        ] {
+            let mut invalid = args.clone();
+            invalid[key] = json!(value);
+            assert!(workbench_binding(&invalid, &settings).is_err());
+        }
+        let duplicate = settings.channels[0].clone();
+        settings.channels.push(duplicate);
+        assert!(workbench_binding(&args, &settings).is_err());
+        settings.channels.pop();
+        settings.channels[0].base_url = "https://remote.invalid".into();
+        assert!(workbench_binding(&args, &settings).is_err());
+    }
+
+    #[test]
+    fn layout_is_hash_bound_and_respects_workbench_policy() {
+        let layout = json!({"width":512,"height":512,"items":[]});
+        for raw in [layout.clone(), json!(layout.to_string())] {
+            let (mut settings, hash) = fixture(raw);
+            let read = |s: &ImageGenSettings| saved_layout(s, "studio", "board", &hash);
+            assert_eq!(read(&settings).unwrap(), layout.to_string());
+            assert!(saved_layout(&settings, "studio", "board", &"0".repeat(64)).is_err());
+            settings.channels[0].models[0].agent_controls =
+                Some(json!({"layout":{"exposure":"locked"}}));
+            assert!(read(&settings).is_err());
+            settings.channels[0].models[0].task_contract =
+                Some(json!({"profile":{"ui":{"layout":{"editable":true}}}}));
+            assert_eq!(read(&settings).unwrap(), layout.to_string());
+            for mapping in [json!([]), json!("1.prompt"), json!("2.images")] {
+                settings.channels[0].models[0].param_map = json!({"layout":mapping}).to_string();
+                assert!(read(&settings).is_err());
+            }
+            settings.channels[0].models[0].param_map.clear();
+            settings.channels[0].models[0].enabled = false;
+            assert!(read(&settings).is_err());
+        }
+    }
+
+    #[test]
+    fn layout_denies_links_non_objects_and_large_or_sensitive_payloads() {
+        for raw in [
+            json!(["1", 0]),
+            json!("[]"),
+            json!("broken"),
+            json!({"filePath":"private"}),
+            json!({"caption":"x".repeat(MAX_LAYOUT_BYTES)}),
+        ] {
+            let (settings, hash) = fixture(raw);
+            assert!(saved_layout(&settings, "studio", "board", &hash).is_err());
+        }
+    }
 }

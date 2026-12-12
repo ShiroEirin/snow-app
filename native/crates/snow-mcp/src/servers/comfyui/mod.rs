@@ -2,7 +2,8 @@
 //!
 //! 与 `imagegen` 的分工（DRY）：
 //! - 出图 / 改图 → `imagegen-generate`（渠道 provider = `comfyui`，带画廊、异步、并发、落盘）
-//! - 队列 / 模型 / 节点 / 校验 / 历史 → 本服务的 `comfyui-*` 工具
+//! - 日常应用发现 / 已绑定应用的输入契约 → `comfyui-profiles`
+//! - 队列 / 模型 / 节点 / 校验 / 历史 → 其余 `comfyui-*` 运维工具
 //!
 //! 配置来源只有一处：`imagegen_settings` 里 `provider = "comfyui"` 的渠道。
 //! 没有任何此类渠道时，`tools()` 返回空数组 —— 不配置就一个 token 都不花。
@@ -19,6 +20,9 @@ const SETTING_CODE: &str = "imagegen_settings";
 const DEFAULT_BASE_URL: &str = "http://127.0.0.1:8188";
 
 pub(crate) mod describe_contract;
+mod profiles;
+
+pub(crate) const PROFILES_FULL_NAME: &str = "comfyui-profiles";
 
 /// 最近一次 describe / validate 读到的 `/object_info`，按端点缓存。
 ///
@@ -339,6 +343,10 @@ impl ComfyUiService {
                 "No ComfyUI channel configured. Add one in Settings -> Image generation (template: \"本地 - ComfyUI（原生直连）\").",
             ));
         }
+        // 日常发现先按已绑定路由筛选；列举时不建客户端、不接触工作流库。
+        if tool_name == profiles::NAME {
+            return profiles::execute(&servers, args).await;
+        }
         let server = self.resolve(&servers, args)?;
         let client = ComfyUiClient::new(&server.base_url, Some(120)).await?;
 
@@ -384,7 +392,7 @@ impl ComfyUiService {
                                     // 该候选已收录。
                                     continue;
                                 } else {
-                                    // 模型即工作流：模型名就是解析标识。
+                                    // 仅保留旧配置的运维诊断回退；日常发现不据此推断绑定。
                                     entry.model.trim()
                                 };
                                 if !binding.is_empty()
@@ -425,7 +433,7 @@ impl ComfyUiService {
                                             crate::comfyui::validate::validate_graph(&graph, &info)
                                         {
                                             structure_issues.push(json!({
-                                                "workflow": raw,
+                                                "workflow": workflow_label(raw),
                                                 "code": problem.code,
                                                 "node": problem.node,
                                                 "message": problem.message,
@@ -438,7 +446,7 @@ impl ComfyUiService {
                                             )
                                         {
                                             missing_files.push(json!({
-                                                "workflow": raw,
+                                                "workflow": workflow_label(raw),
                                                 "resource": resource,
                                             }));
                                         }
@@ -454,7 +462,7 @@ impl ComfyUiService {
                                             )
                                         {
                                             schema_issues.push(json!({
-                                                "workflow": raw,
+                                                "workflow": workflow_label(raw),
                                                 "problem": problem,
                                             }));
                                         }
@@ -477,25 +485,25 @@ impl ComfyUiService {
                                                 // 不能报 ok。
                                                 if *declared_image_output {
                                                     warnings.push(json!({
-                                                        "workflow": raw,
+                                                        "workflow": workflow_label(raw),
                                                         "warning": issue.message(),
                                                     }));
                                                 } else {
                                                     output_issues.push(json!({
-                                                        "workflow": raw,
+                                                        "workflow": workflow_label(raw),
                                                         "issue": issue.message(),
                                                     }));
                                                 }
                                             } else {
                                                 output_issues.push(json!({
-                                                    "workflow": raw,
+                                                    "workflow": workflow_label(raw),
                                                     "issue": issue.message(),
                                                 }));
                                             }
                                         }
                                     }
                                     Err(error) => errors.push(json!({
-                                        "workflow": raw,
+                                        "workflow": workflow_label(raw),
                                         "error": error.to_string(),
                                     })),
                                 }
@@ -519,7 +527,7 @@ impl ComfyUiService {
                                 "checkedWorkflows": checked,
                                 "boundWorkflows": candidates
                                     .iter()
-                                    .map(|(workflow, _)| workflow.clone())
+                                    .map(|(workflow, _)| workflow_label(workflow))
                                     .collect::<Vec<_>>(),
                                 "missingNodeClasses": missing,
                                 "missingModelFiles": missing_files,
@@ -560,7 +568,7 @@ impl ComfyUiService {
                     "queueRunning": count_array(queue.get("queue_running")),
                     "queuePending": count_array(queue.get("queue_pending")),
                     // 区分数据来源：渠道级或任一启用模型级的显式绑定都算「有工作流」。
-                    "channelWorkflow": channel_workflow,
+                    "channelWorkflow": workflow_label(&channel_workflow),
                     "modelsWithWorkflow": models_with_workflow,
                     "hasExplicitWorkflow": has_explicit,
                     // 兼容旧调用方：语义等同于 hasExplicitWorkflow
@@ -659,6 +667,7 @@ impl ComfyUiService {
                     "libraryWorkflows": library_workflows,
                     "libraryError": library_error,
                     "configuredChannels": configured,
+                    "profiles": profile_summaries(server),
                     // 兼容旧字段：`comfyuiSavedWorkflows` / `listError` 只描述画布来源。
                     "comfyuiSavedWorkflows": canvas_workflows,
                     "listError": canvas_error,
@@ -762,27 +771,12 @@ impl ComfyUiService {
                 }
                 let runs: Vec<Value> = entries
                     .into_iter()
-                    .map(|(prompt_id, entry)| {
-                        let status = entry
-                            .get("status")
-                            .and_then(|status| status.get("status_str"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        let images = entry
-                            .get("outputs")
-                            .map(|outputs| {
-                                crate::comfyui::workflow::collect_output_images(Some(outputs))
-                                    .0
-                                    .len()
-                            })
-                            .unwrap_or(0);
-                        json!({ "promptId": prompt_id, "status": status, "outputs": images })
-                    })
+                    .map(|(prompt_id, entry)| history_summary(&prompt_id, &entry))
                     .collect();
                 Ok(json!({ "server": server.id, "total": total, "runs": runs }))
             }
             _ => Err(Error::from_reason(format!(
-                "Unknown tool: \"{tool_name}\" for MCP server \"{SERVER_ID}\". Available: [comfyui-status, comfyui-models, comfyui-nodes, comfyui-workflows, comfyui-validate, comfyui-queue, comfyui-history]"
+                "Unknown tool: \"{tool_name}\" for MCP server \"{SERVER_ID}\". Check the available tools for this project."
             ))),
         }
     }
@@ -815,7 +809,7 @@ impl McpService for ComfyUiService {
                 .collect::<Vec<_>>()
                 .join(", ")
         );
-        vec![
+        let mut tools = vec![
             tool(
                 "status",
                 &format!("ComfyUI connection status: version, devices, queue depth, and which workflow bindings are explicit (channelWorkflow / modelsWithWorkflow / hasExplicitWorkflow / models[]). workflowConfigured is a compatibility alias of hasExplicitWorkflow. {server_hint}"),
@@ -837,7 +831,7 @@ impl McpService for ComfyUiService {
             ),
             tool(
                 "workflows",
-                "List the two distinct workflow sources: canvasWorkflows (ComfyUI /userdata canvas workflows, UI format) and libraryWorkflows (Snow's local API-format workflow library, each with boundBy channel ids). canvasError / libraryError explain a failed read instead of reporting an empty list. Canvas workflows must be pulled once in Settings -> Image generation to be converted into the local library.",
+                "List enabled local profiles (model route, operation, revision, label) and the two distinct workflow sources: canvasWorkflows (ComfyUI /userdata canvas workflows, UI format) and libraryWorkflows (Snow's local API-format workflow library, each with boundBy channel ids). canvasError / libraryError explain a failed read instead of reporting an empty list. Canvas workflows must be pulled once in Settings -> Image generation to be converted into the local library.",
                 json!({ "type": "object", "properties": { "server": { "type": "string" } } }),
             ),
             tool(
@@ -868,13 +862,15 @@ impl McpService for ComfyUiService {
             ),
             tool(
                 "history",
-                "Recent ComfyUI runs from the engine's /history (flat projection: promptId / status / output count). The engine keeps only recent runs and clears them on restart.",
+                "Recent ComfyUI runs from the engine's /history (flat projection: promptId / status / outputs total / images / videos). The engine keeps only recent runs and clears them on restart.",
                 json!({ "type": "object", "properties": {
                     "limit": { "type": "number", "description": "Max runs, 1-50 (default 10)" },
                     "server": { "type": "string" }
                 } }),
             ),
-        ]
+        ];
+        tools.extend(profiles::definition(&servers));
+        tools
     }
 
     /// 异步工具：所有实现都在 `execute_async` 里；同步路径只允许显式错误。
@@ -910,6 +906,47 @@ fn has_explicit_workflow(server: &ComfyServer) -> bool {
     !server.workflow.trim().is_empty() || count_models_with_workflow(server) > 0
 }
 
+/// 保留文件名与画布标识，绝不将内联模板作为标识回传给 Agent。
+fn workflow_label(raw: &str) -> &str {
+    if raw.trim_start().starts_with('{') {
+        "inline JSON"
+    } else {
+        raw
+    }
+}
+
+/// 只列所选渠道的可执行预设，不传播 UI、默认值或模板。路由键是 model 而非条目 id。
+fn profile_summaries(server: &ComfyServer) -> Vec<Value> {
+    server
+        .models
+        .iter()
+        .filter(|entry| server.enabled && entry.enabled)
+        .filter_map(|entry| {
+            let task = entry.task_contract.as_ref()?;
+            let profile = task.get("profile")?;
+            let revision = profile.get("revision")?.as_u64()?;
+            let label = profile.get("label")?.as_str()?;
+            Some(json!({
+                "model": entry.model,
+                "operation": task.get("operation").and_then(Value::as_str),
+                "revision": revision,
+                "label": label,
+            }))
+        })
+        .collect()
+}
+
+fn history_summary(prompt_id: &str, entry: &Value) -> Value {
+    let status = entry
+        .pointer("/status/status_str")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let media = crate::comfyui::workflow::collect_output_media(entry.get("outputs"));
+    let images = media.images.len();
+    let videos = media.videos.len();
+    json!({"promptId":prompt_id, "status":status, "outputs":images + videos, "images":images, "videos":videos})
+}
+
 /// 模型项摘要：`workflow` 空字符串表示未显式绑定。
 fn model_workflow_summaries(server: &ComfyServer) -> Vec<Value> {
     server
@@ -921,7 +958,7 @@ fn model_workflow_summaries(server: &ComfyServer) -> Vec<Value> {
                 "id": entry.id,
                 "model": entry.model,
                 "enabled": entry.enabled,
-                "workflow": workflow,
+                "workflow": workflow_label(workflow),
                 "hasExplicitWorkflow": !workflow.is_empty(),
             })
         })
@@ -1145,6 +1182,46 @@ mod tests {
         "output_node": false
       }
     }"#;
+
+    #[test]
+    fn workflows_list_only_enabled_profiles_without_templates_or_ui() {
+        let task = json!({"operation":"upscale", "profile":{
+            "label":"放大", "revision":7, "workflowHash":"stored", "ui":{"scale":{"widget":"slider"}}
+        }});
+        let mut server = parse_comfy_server(&json!({"provider":"comfyui", "models":[
+            {"id":"item-id", "model":"route", "workflow":"{\"private\":true}", "taskContract":task},
+            {"model":"off", "enabled":false, "taskContract":task},
+            {"model":"legacy", "workflow":"legacy.json"}
+        ]}))
+        .unwrap();
+        assert_eq!(
+            profile_summaries(&server),
+            vec![json!({
+                "model":"route", "operation":"upscale", "revision":7, "label":"放大"
+            })]
+        );
+        assert_eq!(
+            model_workflow_summaries(&server)[0]["workflow"],
+            "inline JSON"
+        );
+        server.enabled = false;
+        assert!(profile_summaries(&server).is_empty());
+    }
+
+    #[test]
+    fn history_includes_videos_without_counting_temp_images_twice() {
+        let entry = json!({"status":{"status_str":"success"},"outputs":{
+            "1":{"images":[{"filename":"a.png"},{"filename":"preview.png","type":"temp"},{"filename":"clip.mp4"}]},
+            "2":{"gifs":[{"filename":"clip.webm"}]}
+        }});
+        assert_eq!(
+            history_summary("job", &entry),
+            json!({
+                "promptId":"job", "status":"success", "outputs":3, "images":1, "videos":2
+            })
+        );
+        assert_eq!(history_summary("empty", &Value::Null)["outputs"], 0);
+    }
 
     fn codes(value: &Value) -> Vec<String> {
         value["problems"]

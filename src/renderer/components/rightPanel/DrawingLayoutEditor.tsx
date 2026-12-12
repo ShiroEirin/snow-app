@@ -21,13 +21,19 @@ import {
 import { Plus, Trash2 } from "lucide-react";
 import { useI18n } from "../../i18n";
 import {
-  parseLayoutJson,
   scaleLayout,
-  validateLayout,
   type ComfyLayout,
   type ComfyLayoutError,
   type ComfyLayoutItem,
 } from "./comfyContract";
+import {
+  layoutShortcut,
+  resolveLayoutDraft,
+  translateLayoutBox,
+} from "./drawingLayoutDraft";
+import { drawingLabels } from "./drawingLabels";
+import { drawingJson } from "./drawingJson";
+import "./drawingLayout.css";
 
 type CanvasSize = { width: number; height: number };
 
@@ -64,8 +70,6 @@ const LABEL_OPTIONS = ["object", "text", "character"] as const;
 const clamp = (value: number, min: number, max: number): number =>
   Math.max(min, Math.min(max, Math.round(value)));
 
-const emptyLayout = (): ComfyLayout => ({ items: [] });
-
 export const DrawingLayoutEditor = ({
   open,
   layout,
@@ -73,12 +77,12 @@ export const DrawingLayoutEditor = ({
   onApply,
   onClose,
 }: DrawingLayoutEditorProps): React.JSX.Element | null => {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [draft, setDraft] = useState<ComfyLayout>(layout);
   const [tab, setTab] = useState<"canvas" | "json">("canvas");
   const [selected, setSelected] = useState<number>(-1);
-  const [jsonText, setJsonText] = useState("");
-  const [jsonError, setJsonError] = useState<string | null>(null);
+  const [jsonText, setJsonText] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
   const [drag, setDrag] = useState<DragState | null>(null);
   const canvasRef = useRef<HTMLDivElement | null>(null);
   const wrapRef = useRef<HTMLDivElement | null>(null);
@@ -101,13 +105,19 @@ export const DrawingLayoutEditor = ({
     if (!open) {
       return;
     }
-    const initial = layout.items.length > 0 ? layout : emptyLayout();
+    const initial = layout;
     setDraft(initial);
     setTab("canvas");
     setSelected(initial.items.length > 0 ? 0 : -1);
-    setJsonText(JSON.stringify(initial, null, 2));
-    setJsonError(null);
+    setJsonText(null);
+    setDrag(null);
     prevSizeRef.current = size;
+    const previousFocus = document.activeElement;
+    dialogRef.current?.focus({ preventScroll: true });
+    return () => {
+      if (previousFocus instanceof HTMLElement)
+        previousFocus.focus({ preventScroll: true });
+    };
     // 只在打开瞬间同步：编辑过程中外部 size 变化由下面的等比缩放处理。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
@@ -154,14 +164,7 @@ export const DrawingLayoutEditor = ({
     const observer = new ResizeObserver(compute);
     observer.observe(wrapper);
     return () => observer.disconnect();
-  }, [open, canvasSize.height, canvasSize.width]);
-
-  useEffect(() => {
-    if (tab === "json") {
-      setJsonText(JSON.stringify(draft, null, 2));
-      setJsonError(null);
-    }
-  }, [tab, draft]);
+  }, [open, tab, canvasSize.height, canvasSize.width]);
 
   const sizeLabel = `${canvasSize.width}×${canvasSize.height}`;
 
@@ -381,9 +384,9 @@ export const DrawingLayoutEditor = ({
     setDrag(null);
   };
 
-  const validation = useMemo(
-    () => validateLayout(draft, canvasSize),
-    [draft, canvasSize],
+  const { layout: candidate, error: validation } = useMemo(
+    () => resolveLayoutDraft(draft, jsonText, canvasSize),
+    [draft, jsonText, canvasSize],
   );
 
   const errorText = useCallback(
@@ -434,26 +437,83 @@ export const DrawingLayoutEditor = ({
 
   const selectedItem = selected >= 0 ? draft.items[selected] : undefined;
 
-  const applyJson = (): void => {
-    const parsed = parseLayoutJson(jsonText);
-    if (!parsed.layout) {
-      setJsonError(
-        `${t("rightPanel.aiDrawing.layout.jsonInvalid", {
-          defaultValue: "JSON 无效",
-        })}: ${parsed.error ?? ""}`,
+  const showCanvas = (): void => {
+    // 未动过 JSON 时允许回到尚未填完的画布（包括空布局）。
+    if (jsonText !== null) {
+      if (!candidate) return;
+      setDraft(candidate);
+      setSelected(clamp(selected, 0, candidate.items.length - 1));
+      setJsonText(null);
+    }
+    setTab("canvas");
+    dialogRef.current?.focus({ preventScroll: true });
+  };
+
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLDivElement>): void => {
+    const target = event.target as HTMLElement;
+    if (event.key === "Tab") {
+      if (
+        event.defaultPrevented ||
+        event.ctrlKey ||
+        event.altKey ||
+        event.metaKey
+      )
+        return;
+      // 切换视图或校验失败时首尾控件会变；中间的 Tab 顺序交给浏览器。
+      const dialog = event.currentTarget;
+      const stops = Array.from(
+        dialog.querySelectorAll<HTMLElement>(
+          "button, input, textarea, select, [tabindex]",
+        ),
+      ).filter(
+        (el) =>
+          el.tabIndex >= 0 &&
+          !el.matches(":disabled") &&
+          el.getClientRects().length > 0,
       );
+      const first = stops[0];
+      const last = stops[stops.length - 1];
+      if (
+        !first ||
+        target === dialog ||
+        target === (event.shiftKey ? first : last)
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+        ((event.shiftKey ? last : first) ?? dialog).focus();
+      }
       return;
     }
-    setDraft({
-      ...parsed.layout,
-      width: canvasSize.width,
-      height: canvasSize.height,
-    });
-    setJsonError(null);
+    const action = layoutShortcut(
+      event.nativeEvent,
+      target.isContentEditable ||
+        !!target.closest('input, textarea, select, [role="textbox"]'),
+      tab === "canvas" && !drag && !!selectedItem,
+    );
+    if (!action) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (action === "close") {
+      onClose();
+    } else if (action === "delete") {
+      removeItem(selected);
+      dialogRef.current?.focus({ preventScroll: true });
+    } else if (selectedItem) {
+      const box = translateLayoutBox(
+        selectedItem.box,
+        canvasSize,
+        action.dx,
+        action.dy,
+      );
+      if (box !== selectedItem.box) updateItem(selected, { box });
+    }
   };
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
+      onKeyDown={handleKeyDown}
       className="ai-drawing-layout-overlay"
       role="dialog"
       aria-modal="true"
@@ -462,6 +522,8 @@ export const DrawingLayoutEditor = ({
       })}
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) {
+          // 避免鼠标默认聚焦覆盖关闭时恢复的焦点。
+          event.preventDefault();
           onClose();
         }
       }}
@@ -478,7 +540,8 @@ export const DrawingLayoutEditor = ({
             <button
               type="button"
               className={tab === "canvas" ? "is-active" : ""}
-              onClick={() => setTab("canvas")}
+              onClick={showCanvas}
+              disabled={jsonText !== null && !candidate}
             >
               {t("rightPanel.aiDrawing.layout.canvasTab", {
                 defaultValue: "画布",
@@ -499,6 +562,8 @@ export const DrawingLayoutEditor = ({
             <div className="ai-drawing-layout-canvas-wrap" ref={wrapRef}>
               <div
                 ref={canvasRef}
+                tabIndex={0}
+                aria-label={drawingLabels[locale].shortcuts}
                 className="ai-drawing-layout-canvas"
                 style={
                   fit
@@ -562,27 +627,27 @@ export const DrawingLayoutEditor = ({
           ) : (
             <div className="ai-drawing-layout-json">
               <textarea
-                value={jsonText}
+                value={jsonText ?? drawingJson(draft, 2)}
                 spellCheck={false}
                 onChange={(event) => setJsonText(event.target.value)}
+                aria-invalid={!!validation}
                 aria-label="layout json"
               />
               <div className="ai-drawing-layout-json-actions">
-                <button type="button" onClick={applyJson}>
+                <button
+                  type="button"
+                  disabled={!candidate}
+                  onClick={showCanvas}
+                >
                   {t("rightPanel.aiDrawing.layout.jsonApply", {
                     defaultValue: "应用 JSON",
                   })}
                 </button>
-                {jsonError ? (
-                  <span className="ai-drawing-layout-json-error">
-                    {jsonError}
-                  </span>
-                ) : null}
               </div>
             </div>
           )}
 
-          <div className="ai-drawing-layout-side">
+          <div className="ai-drawing-layout-side" hidden={tab === "json"}>
             <div className="ai-drawing-layout-list">
               {draft.items.map((item, index) => (
                 <button
@@ -734,10 +799,17 @@ export const DrawingLayoutEditor = ({
           </div>
         </div>
 
+        {tab === "canvas" && (
+          <span className="ai-drawing-layout-shortcuts">
+            {drawingLabels[locale].shortcuts}
+          </span>
+        )}
         <div className="ai-drawing-layout-footer">
           {validation ? (
-            <span className="ai-drawing-layout-error">
-              {errorText(validation)}
+            <span className="ai-drawing-layout-error" role="status">
+              {validation.code === "json"
+                ? `${t("rightPanel.aiDrawing.layout.jsonInvalid", { defaultValue: "JSON 无效" })}: ${validation.detail ?? ""}`
+                : errorText(validation)}
             </span>
           ) : (
             <span className="ai-drawing-layout-ok">
@@ -755,10 +827,10 @@ export const DrawingLayoutEditor = ({
             <button
               type="button"
               className="is-primary"
-              disabled={validation !== null}
-              onClick={() =>
-                onApply(normalizeForApply(draft, canvasSize), canvasSize)
-              }
+              disabled={!candidate}
+              onClick={() => {
+                if (candidate) onApply(candidate, canvasSize);
+              }}
             >
               {t("rightPanel.aiDrawing.layout.apply", {
                 defaultValue: "应用",
@@ -770,13 +842,3 @@ export const DrawingLayoutEditor = ({
     </div>
   );
 };
-
-/** 应用时补上画布尺寸：后端会用它同步布局板与 latent。 */
-const normalizeForApply = (
-  layout: ComfyLayout,
-  size: CanvasSize,
-): ComfyLayout => ({
-  width: size.width,
-  height: size.height,
-  items: layout.items,
-});

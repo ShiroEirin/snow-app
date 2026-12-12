@@ -117,7 +117,7 @@ pub(crate) async fn describe_contract_for_server(
     // 的优先级和后缀匹配完全一致。
     let object_info_text = client.object_info_text().await.ok();
     let (graph, workflow_source) =
-        crate::comfyui::resolve_workflow_graph(&client, &workflow, object_info_text.as_deref())
+        crate::comfyui::resolve_workflow_graph(client, &workflow, object_info_text.as_deref())
             .await?;
     if !graph.is_object() {
         return Err(Error::from_reason(
@@ -156,56 +156,164 @@ pub(crate) async fn describe_contract_for_server(
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| server.param_map.clone())
     };
-    let mut overrides = if param_map_raw.trim().is_empty() {
-        None
-    } else {
-        Some(crate::comfyui::workflow::parse_param_map(&param_map_raw)?)
-    };
-    // 与执行一致：taskContract.inputs 的有效 nodePath 覆盖自动映射，
-    // 否则 describe 展示的图片槽位与真实注入不一致。
-    if binding_matches {
-        if let Some(contract) = selected_model.and_then(|entry| entry.task_contract.as_ref()) {
-            let declared =
-                crate::comfyui::workflow::declared_image_slot_map(contract.get("inputs"), &graph)
-                    .map_err(Error::from_reason)?;
-            if !declared.is_empty() {
-                let map = overrides.get_or_insert_with(std::collections::HashMap::new);
-                for (semantic, paths) in declared {
-                    map.insert(semantic, paths);
-                }
-            }
-        }
+    let overrides = crate::comfyui::workflow::parse_param_map(&param_map_raw)?;
+    // object_info 不可用时仍返回输入清单；契约里会标注缺文档。
+    let object_info = object_info_text
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+    // 留给同步构建的工具摘要：那里不能发网络请求，但需要节点范围。
+    if let Some(info) = object_info.as_ref() {
+        crate::servers::comfyui::remember_object_info(&server.base_url, info);
     }
-                // object_info 不可用时仍返回输入清单；契约里会标注缺文档。
-                let object_info = object_info_text
-                    .as_deref()
-                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
-                // 留给同步构建的工具摘要：那里不能发网络请求，但需要节点范围。
-                if let Some(info) = object_info.as_ref() {
-                    crate::servers::comfyui::remember_object_info(&server.base_url, info);
-                }
-    // describe 与执行共用同一份控制策略：锁定的语义在这里就展示为
-    // locked / exposed=false，避免 Agent 先试错再被拒绝。
-    let policy = if binding_matches {
-        crate::comfyui::policy::ControlPolicy::from_json(
-            selected_model.and_then(|entry| entry.agent_controls.as_ref()),
-        )
-        .map_err(Error::from_reason)?
-    } else {
-        // 显式 workflow 未绑定到该模型时，不借用它的 agentControls。
-        crate::comfyui::policy::ControlPolicy::default()
-    };
-    let contract = crate::comfyui::contract::derive_contract_with_policy(
+    // 显式换图不能借用原绑定的策略、映射或本地预设。
+    let bound = selected_model.filter(|_| binding_matches);
+    let task = bound.and_then(|entry| entry.task_contract.as_ref());
+    let resolved = crate::comfyui::effective::resolve(
         &graph,
         object_info.as_ref(),
-        overrides.as_ref(),
-        Some(&policy),
+        &overrides,
+        bound.and_then(|entry| entry.agent_controls.as_ref()),
+        task,
+    )
+    .map_err(Error::from_reason)?;
+    if resolved.slot_error.is_some() {
+        return Err(Error::from_reason(
+            "Invalid image slots for selected outputs",
+        ));
+    }
+    let mut contract = resolved.contract;
+    if !binding_matches {
+        // 换图只允许查看形状，不借其他绑定的权限读取模板值。
+        for input in &mut contract.inputs {
+            input.redact_values = true;
+        }
+    }
+    let mut response = describe_response(
+        &server.id,
+        selected_model.map(|entry| entry.model.as_str()),
+        &workflow,
+        &workflow_source,
+        &contract,
     );
-    Ok(json!({
-        "server": server.id,
-        "model": selected_model.map(|entry| entry.model.clone()),
-        "workflow": workflow,
-        "source": workflow_source,
-        "contract": contract,
-    }))
+    response["recommendedOperation"] = json!(resolved.recommended_operation);
+    if let Some(task) = task {
+        if let Some(operation) = task
+            .get("operation")
+            .and_then(Value::as_str)
+            .filter(|op| matches!(*op, "edit" | "t2i" | "i2i" | "process" | "upscale"))
+        {
+            response["operation"] = json!(operation);
+        }
+        if let Some(profile) = task.get("profile") {
+            response["profileRevision"] = json!(profile.get("revision").and_then(Value::as_u64));
+            response["profileStale"] =
+                json!(profile.get("workflowHash") != response.get("workflowHash"));
+        }
+    }
+    Ok(response)
+}
+
+fn describe_response(
+    server: &str,
+    model: Option<&str>,
+    workflow: &str,
+    source: &str,
+    contract: &crate::comfyui::contract::WorkflowContract,
+) -> Value {
+    let label = super::workflow_label(workflow).rsplit(['/', '\\']).next();
+    let source = if source.contains(['/', '\\']) {
+        "workflow library"
+    } else {
+        source
+    };
+    json!({
+        "server": server,
+        "model": model.and_then(|name| super::workflow_label(name).rsplit(['/', '\\']).next()),
+        "workflow": label,
+        "source": source,
+        "workflowHash": contract.workflow_hash,
+        "contract": crate::comfyui::effective::agent_projection(contract),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn declared_slots_cannot_reopen_disabled_image_inputs() {
+        use crate::comfyui::{contract, workflow};
+        let graph = json!({
+            "1": {"class_type":"LoadImage", "inputs":{"image":"a.png"}},
+            "2": {"class_type":"LoadImage", "inputs":{"image":"b.png"}},
+            "3": {"class_type":"SaveImage", "inputs":{"images":["1",0], "second":["2",0]}}
+        });
+        let roles = json!({"image":{"nodePath":"1.image"}, "image2":{"nodePath":"2.image"}});
+        let mut overrides =
+            workflow::parse_param_map(r#"{"image":[],"image2":"1.image"}"#).unwrap();
+        let declared = workflow::declared_image_slot_map(Some(&roles), &graph).unwrap();
+        workflow::merge_declared_image_slots(&mut overrides, declared);
+        let contract = contract::derive_contract(&graph, None, Some(&overrides));
+        let image = contract
+            .inputs
+            .iter()
+            .find(|input| input.name == "image")
+            .unwrap();
+        assert!(!image.exposed);
+        assert!(image.maps_to.is_empty());
+        assert_eq!(image.reason.as_deref(), Some("disabled by paramMap"));
+        assert_eq!(overrides["image2"], ["2.image"]);
+    }
+
+    #[test]
+    fn describe_redacts_local_only_values_and_truncates_text() {
+        let graph = json!({
+            "1":{"class_type":"Encoder","inputs":{"brief":"字".repeat(300),"extra":"local-only-template"}},
+            "2":{"class_type":"SaveImage","inputs":{"images":["1",0]}}
+        });
+        let map =
+            crate::comfyui::workflow::parse_param_map(r#"{"prompt":"1.brief","detail":"1.extra"}"#)
+                .unwrap();
+        let agent =
+            json!({"detail":{"exposure":"locked","recommended":"local-only-recommendation"}});
+        let task = json!({"profile":{"ui":{"detail":{"editable":true}},"defaults":{"detail":"local-only-preset"}}});
+        let resolved =
+            crate::comfyui::effective::resolve(&graph, None, &map, Some(&agent), Some(&task))
+                .unwrap();
+        let payload = describe_response(
+            "local",
+            None,
+            "D:/private/file.json",
+            "D:/private/file.json",
+            &resolved.contract,
+        );
+        assert_eq!(payload["contract"]["inputs"][0]["exampleTruncated"], true);
+        let out = payload.to_string();
+        for forbidden in ["local-only", "1.extra", "D:/private", &"字".repeat(121)] {
+            assert!(!out.contains(forbidden));
+        }
+    }
+
+    #[test]
+    fn describe_reports_identity_not_inline_graph_or_settings_candidates() {
+        let graph = json!({"1":{"class_type":"LoadImage","inputs":{"image":"private.png"}}});
+        let contract = crate::comfyui::contract::derive_contract(&graph, None, None);
+        let payload = describe_response(
+            "local",
+            Some("edit"),
+            &graph.to_string(),
+            "inline JSON",
+            &contract,
+        );
+        assert_eq!(
+            payload["workflowHash"],
+            crate::comfyui::profile::workflow_hash(&graph)
+        );
+        assert_eq!(payload["workflowHash"], payload["contract"]["workflowHash"]);
+        assert!(payload["contract"]["inputs"].is_array());
+        assert_eq!(payload["workflow"], "inline JSON");
+        for forbidden in ["private.png", "candidates", "outputNodes", "class_type"] {
+            assert!(!payload.to_string().contains(forbidden));
+        }
+    }
 }

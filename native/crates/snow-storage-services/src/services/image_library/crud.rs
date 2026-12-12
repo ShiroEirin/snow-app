@@ -26,19 +26,23 @@ fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ImageLibraryRecord> {
         provider: row.get(9)?,
         created_at: row.get(10)?,
         album_id: row.get(11)?,
+        profile_label: row.get(12)?,
+        profile_revision: row.get(13)?,
     })
 }
+
+// 列表和单图使用同一投影，工作流指纹只保留在库内。
+const IMAGE_SELECT: &str = "SELECT id, relative_path, file_name, mime_type, size_bytes, width, height,
+                                  prompt, model, provider, created_at, album_id,
+                                  profile_label, profile_revision FROM image_library";
 
 /// 列出全部图片（按创建时间倒序）。
 pub fn list_images(database_path: &Path) -> Result<Vec<ImageLibraryRecord>> {
     database::open_connection(database_path)
         .and_then(|connection| {
-            let mut statement = connection.prepare(
-                "SELECT id, relative_path, file_name, mime_type, size_bytes, width, height,
-                        prompt, model, provider, created_at, album_id
-                   FROM image_library
-                  ORDER BY created_at DESC, id DESC",
-            )?;
+            let mut statement = connection.prepare(&format!(
+                "{IMAGE_SELECT} ORDER BY created_at DESC, id DESC"
+            ))?;
             let rows = statement.query_map([], map_row)?;
             rows.collect()
         })
@@ -351,7 +355,9 @@ pub fn delete_image(database_path: &Path, id: &str) -> Result<()> {
     tx.commit()
         .map_err(|error| database::database_error(database_path, "commit image delete", error))?;
 
-    // 3) 物理删除文件（索引已删，失败仅产生孤儿文件，不阻断）
+    // 3) 提交后再回收快照缓存；失败留待下次重试。
+    super::snapshot::cleanup_cache(&mut connection, database_path);
+    // 物理删除文件（索引已删，失败仅产生孤儿文件，不阻断）
     let root = image_library_root()?;
     let file_path = library_file_path(&root, &relative_path);
     if let Ok(canonical_root) = root.canonicalize() {
@@ -391,19 +397,12 @@ fn detect_mime(bytes: &[u8], fallback_ext: &str) -> String {
 }
 
 /// 按 id 查询图片记录。
-fn find_image(
+pub(super) fn find_image(
     connection: &rusqlite::Connection,
     id: &str,
 ) -> rusqlite::Result<Option<ImageLibraryRecord>> {
     connection
-        .query_row(
-            "SELECT id, relative_path, file_name, mime_type, size_bytes, width, height,
-                    prompt, model, provider, created_at, album_id
-               FROM image_library
-              WHERE id = ?1",
-            params![id],
-            map_row,
-        )
+        .query_row(&format!("{IMAGE_SELECT} WHERE id = ?1"), params![id], map_row)
         .optional()
 }
 
@@ -678,6 +677,7 @@ pub fn delete_conversation_images_with_progress(
     tx.commit()
         .map_err(|error| database::database_error(database_path, "commit image cascade", error))?;
 
+    super::snapshot::cleanup_cache(&mut connection, database_path);
     // 物理删除文件（失败仅产生孤儿文件，不阻断会话删除）
     total += removed_files.len();
     report(on_progress, done, total);

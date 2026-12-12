@@ -23,6 +23,10 @@ import {
   type ImageGenErrorKind,
 } from "../mainContent/chatMessages/toolCalls/imagegenUtils";
 import type { DrawingGalleryItem, StreamingImageItem } from "./drawingTypes";
+import { resolveLibraryDataUrl, resolveUploadDataUrl } from "./LibraryImage";
+import { drawingAnimation, type DrawingAnimation } from "./drawingAnimation";
+import { drawingLabels } from "./drawingLabels";
+import "./drawingLayout.css";
 
 /** 流式预览图项。 */
 export type { StreamingImageItem };
@@ -192,6 +196,49 @@ const GenerativeSkeletonCard = memo(function GenerativeSkeletonCard({
       <div className="ai-drawing-skeleton-bottom-glow" />
     </div>
   );
+});
+
+/** 只为成品检查帧结构。后缀和 MIME 仅用于限制本地 IPC 读取，不请求远程地址。 */
+const AnimationBadge = memo(function AnimationBadge({
+  item,
+}: {
+  item: CanvasGalleryItem;
+}) {
+  const { locale } = useI18n();
+  const [result, setResult] = useState<{
+    item: CanvasGalleryItem;
+    format: DrawingAnimation;
+  } | null>(null);
+  useEffect(() => {
+    const path = item.path || item.image?.path;
+    const mime = item.image?.mimeType ?? item.record?.mimeType;
+    let active = true;
+    const check = (data: string | null): void => {
+      if (!active || !data) return;
+      const format = drawingAnimation(data);
+      if (format) setResult({ item, format });
+    };
+    if (!path) {
+      check(item.image?.data || item.src);
+    } else if (
+      /\.(gif|webp)$/i.test(path) ||
+      /^image\/(gif|webp)$/i.test(mime ?? "")
+    ) {
+      if (path.startsWith("image/"))
+        void resolveLibraryDataUrl(path).then(check);
+      else if (path.startsWith("upload/"))
+        void resolveUploadDataUrl(path).then(check);
+    }
+    return () => {
+      active = false;
+    };
+  }, [item]);
+
+  return result?.item === item ? (
+    <span className="ai-drawing-animated">
+      {drawingLabels[locale].animated} · {result.format}
+    </span>
+  ) : null;
 });
 
 export const DrawingCanvasArea = memo(function DrawingCanvasArea({
@@ -394,6 +441,7 @@ export const DrawingCanvasArea = memo(function DrawingCanvasArea({
               {/* 成品卡片角标序号 */}
               <div className="ai-drawing-gallery-item-badge">
                 {String(itemIdx + 1).padStart(2, "0")}
+                <AnimationBadge item={item} />
               </div>
               <div className="ai-drawing-gallery-actions">
                 <button

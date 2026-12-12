@@ -14,7 +14,8 @@ use napi_derive::napi;
 use snow_mcp::comfyui::client::ComfyUiClient;
 use snow_mcp::comfyui::contract;
 use snow_mcp::comfyui::convert;
-use snow_mcp::comfyui::policy::{ControlPolicy, Exposure};
+#[cfg(test)]
+use snow_mcp::comfyui::policy::ControlPolicy;
 use snow_mcp::comfyui::workflow;
 
 fn encode(value: serde_json::Value) -> Result<String> {
@@ -167,6 +168,7 @@ pub async fn check_comfyui_service(base_url: String) -> Result<String> {
 /// `referenceRolesConfirmed` 由这里按**执行侧同一套规则**算出。候选槽位数量
 /// 不等于可提交数量——没有 Autogrow 的多 LoadImage 在角色未确认时执行侧只能
 /// 接受一张图。
+#[cfg(test)]
 fn workflow_readiness(
     graph: &serde_json::Value,
     object_info: Option<&serde_json::Value>,
@@ -184,6 +186,7 @@ fn workflow_readiness(
     )
 }
 
+#[cfg(test)]
 fn workflow_readiness_with_roles(
     graph: &serde_json::Value,
     object_info: Option<&serde_json::Value>,
@@ -191,6 +194,25 @@ fn workflow_readiness_with_roles(
     declared_input_roles: Option<&serde_json::Value>,
     declared_image_output: bool,
     policy: Option<&ControlPolicy>,
+) -> serde_json::Value {
+    let contract = contract::derive_contract_with_policy(graph, object_info, overrides, policy);
+    readiness_for_contract(
+        graph,
+        object_info,
+        overrides,
+        declared_input_roles,
+        declared_image_output,
+        &contract,
+    )
+}
+
+fn readiness_for_contract(
+    graph: &serde_json::Value,
+    object_info: Option<&serde_json::Value>,
+    overrides: Option<&std::collections::HashMap<String, Vec<String>>>,
+    declared_input_roles: Option<&serde_json::Value>,
+    declared_image_output: bool,
+    contract: &contract::WorkflowContract,
 ) -> serde_json::Value {
     use serde_json::json;
     let mut issues: Vec<serde_json::Value> = Vec::new();
@@ -250,6 +272,20 @@ fn workflow_readiness_with_roles(
         },
         None => std::collections::HashMap::new(),
     };
+    // 声明的槽位必须全部提供，但显式关闭的槽位在执行时禁止上传。
+    let disabled = |name: &str| {
+        overrides
+            .and_then(|map| map.get(name))
+            .is_some_and(Vec::is_empty)
+    };
+    let slot_conflict = declared_slots.keys().any(|name| disabled(name));
+    if slot_conflict {
+        issues.push(json!({
+            "code": "reference_roles_invalid",
+            "severity": "error",
+            "message": "taskContract.inputs 声明了被 paramMap 禁用的图片槽位，请移除冲突的声明或恢复映射",
+        }));
+    }
     let declared_cover_slots = loaders > 0
         && (0..loaders).all(|index| {
             let name = if index == 0 {
@@ -269,8 +305,7 @@ fn workflow_readiness_with_roles(
     match workflow::classify_output_family_with_info(graph, object_info) {
         Ok(()) => {}
         Err(
-            workflow::OutputFamilyIssue::NoTerminal
-            | workflow::OutputFamilyIssue::Unconfirmed(_),
+            workflow::OutputFamilyIssue::NoTerminal | workflow::OutputFamilyIssue::Unconfirmed(_),
         ) if declared_image_output => {
             // 用户明确声明这是图片适配器时才放行「无法确认」；
             // 已知视频/音频/混合输出仍然阻断。
@@ -375,31 +410,32 @@ fn workflow_readiness_with_roles(
     } else {
         "offline"
     };
-    let semantic_map = convert::semantic_param_map(graph);
     let has_input = |name: &str| {
-        semantic_map
-            .get(name)
-            .map(|paths| !paths.is_empty())
-            .unwrap_or(false)
+        contract
+            .inputs
+            .iter()
+            .any(|i| i.name == name && !i.maps_to.is_empty())
     };
-    // 可写性必须同时满足「有落点」与「策略不锁定」：后端两者可以并存，
-    // 只看前者会让锁定的 seed 在绘图台照常显示，点下去却被执行侧拒绝。
     let writable = |name: &str| {
-        has_input(name)
-            && policy
-                .map(|policy| policy.exposure_for(name) != Exposure::Locked)
-                .unwrap_or(true)
+        contract
+            .inputs
+            .iter()
+            .any(|i| i.name == name && i.workbench_editable)
     };
     let has_seed = has_input("seed");
     let seed_writable = writable("seed");
     // 可提交的参考图数量：Autogrow 槽位天然已确认落点；否则多 LoadImage 只有
     // 每个槽位都被 paramMap 显式覆盖才算角色已确认，否则执行侧只接受一张。
     let reference_slots = loaders;
-    let reference_roles_confirmed = reference_slots <= 1 || has_autogrow || explicit_image_slots;
-    let max_reference_images = if reference_slots == 0 {
+    let reference_roles_confirmed =
+        !slot_conflict && (reference_slots <= 1 || has_autogrow || explicit_image_slots);
+    // 参考图按序上传，不能越过已关闭的槽位。声明与禁用冲突时整组不可提交。
+    let max_reference_images = if slot_conflict || reference_slots == 0 || disabled("image") {
         0
     } else if reference_roles_confirmed {
-        reference_slots
+        (2..=reference_slots)
+            .find(|index| disabled(&format!("image{index}")))
+            .map_or(reference_slots, |index| index - 1)
     } else {
         1
     };
@@ -458,7 +494,7 @@ pub async fn describe_comfyui_workflow(
         },
         _ => None,
     };
-    // 控制策略：非法 JSON 同样不阻断，退回默认 exposure。
+    // 非法控制草稿保留发现结果供修正，但不授予写权限。
     let mut policy_error: Option<String> = None;
     let agent_controls_value = agent_controls_json
         .as_deref()
@@ -471,13 +507,7 @@ pub async fn describe_comfyui_workflow(
                 None
             }
         });
-    let policy = match ControlPolicy::from_json(agent_controls_value.as_ref()) {
-        Ok(policy) => policy,
-        Err(message) => {
-            policy_error = Some(message);
-            ControlPolicy::from_json(None).expect("empty policy is always valid")
-        }
-    };
+
     // `taskContract.outputs.adapter=image`：与执行侧 `declared_image_output` 同规则，
     // 用于放行「无法从节点名识别、但用户明确声明是图片」的自定义输出。
     // `taskContract.inputs` 里的显式槽位也要参与角色消歧（MOSS 的
@@ -486,7 +516,9 @@ pub async fn describe_comfyui_workflow(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+        .map(serde_json::from_str::<serde_json::Value>)
+        .transpose()
+        .map_err(|_| Error::from_reason("Invalid taskContract JSON"))?;
     let declared_input_roles = task_contract_value
         .as_ref()
         .and_then(|value| value.get("inputs"));
@@ -498,9 +530,6 @@ pub async fn describe_comfyui_workflow(
         .map(|adapter| adapter.eq_ignore_ascii_case("image"))
         .unwrap_or(false);
 
-    let param_map = convert::semantic_param_map(&graph);
-    let params = convert::derive_workflow_params(&graph);
-    let hint = convert::format_workflow_params(&params, 12);
     let node_count = graph.as_object().map(|nodes| nodes.len()).unwrap_or(0);
 
     // 节点定义用于补齐类型 / 必填 / 文档；拉不到不阻断，契约会如实标注。
@@ -516,23 +545,76 @@ pub async fn describe_comfyui_workflow(
             }
         }
     }
-    let contract = contract::derive_contract_with_policy(
-        &graph,
-        object_info.as_ref(),
-        overrides.as_ref(),
-        Some(&policy),
-    );
-    let readiness = workflow_readiness_with_roles(
-        &graph,
+    let empty = std::collections::HashMap::new();
+    let resolve = |agent: Option<&serde_json::Value>| {
+        snow_mcp::comfyui::effective::resolve(
+            &graph,
+            object_info.as_ref(),
+            overrides.as_ref().unwrap_or(&empty),
+            agent,
+            task_contract_value.as_ref(),
+        )
+    };
+    let mut resolved_contract = match resolve(agent_controls_value.as_ref()) {
+        Ok(result) => result,
+        Err(message) => {
+            policy_error = Some(message);
+            resolve(None).map_err(Error::from_reason)?
+        }
+    };
+    // 草稿仍可修正，但错误配置不能等价于一份更宽松的有效授权。
+    if policy_error.is_some() || override_error.is_some() {
+        for input in &mut resolved_contract.contract.inputs {
+            input.exposure = "locked".into();
+            input.exposed = false;
+            input.agent_required = false;
+            input.agent_writable = false;
+            input.workbench_editable = false;
+            input.reason = Some("invalid draft".into());
+        }
+    }
+    let scope = &resolved_contract.scope;
+    let candidates = &resolved_contract.candidates;
+    let param_map = &resolved_contract.param_map;
+    // 旧版提示带有当前值，不能从这里重新列出候选已排除的路径、凭证或输出配置。
+    let allowed: std::collections::HashSet<_> =
+        candidates.iter().map(|c| c.path.as_str()).collect();
+    let mut params = convert::derive_workflow_params(&scope.graph);
+    params.retain(|param| allowed.contains(param.key.as_str()));
+    let hint = convert::format_workflow_params(&params, 12);
+    let contract = &resolved_contract.contract;
+    let mut readiness = readiness_for_contract(
+        &scope.graph,
         object_info.as_ref(),
         overrides.as_ref(),
         declared_input_roles,
         declared_image_output,
-        Some(&policy),
+        contract,
     );
+    let max_images = readiness["maxReferenceImages"].as_u64().unwrap_or_default();
+    let writable = (1..=max_images)
+        .take_while(|index| {
+            let name = if *index == 1 {
+                "image".to_owned()
+            } else {
+                format!("image{index}")
+            };
+            contract
+                .inputs
+                .iter()
+                .any(|i| i.name == name && i.workbench_editable)
+        })
+        .count();
+    readiness["maxReferenceImages"] = serde_json::json!(writable);
 
     let mut payload = serde_json::json!({
         "ok": true,
+        "workflowHash": contract.workflow_hash,
+        "recommendedOperation": resolved_contract.recommended_operation,
+        "operation": task_contract_value.as_ref().and_then(|t| t.get("operation")).and_then(serde_json::Value::as_str).unwrap_or(resolved_contract.recommended_operation),
+        "warnings": contract.warnings,
+        "candidates": candidates,
+        "outputNodes": scope.output_nodes,
         "identifier": path,
         "resolvedPath": resolved,
         "paramMap": param_map,
@@ -542,7 +624,7 @@ pub async fn describe_comfyui_workflow(
         "nodeCount": node_count,
         // 预检：服务连接与图片可用性分开报告；设置页只展示，不阻断编辑。
         "readiness": readiness,
-        // 分析结果：Agent 侧用 contractJson 按需读取完整结构。
+        // 仅本地设置和工作台可读取原始默认值；MCP 入口必须单独裁剪。
         "contract": contract,
         "contractJson": serde_json::to_string(&contract).unwrap_or_default(),
     });
@@ -653,6 +735,117 @@ mod tests {
         assert!(!looks_like_system_stats(&json!({ "system": "html" })));
         assert!(looks_like_system_stats(&json!({ "system": {} })));
         assert!(looks_like_system_stats(&json!({ "devices": [] })));
+    }
+
+    #[test]
+    fn offline_process_contract_projects_roles_defaults_and_workbench_access() {
+        let graph = json!({
+            "1":{"class_type":"LoadImage","inputs":{"image":"original.png"}},
+            "2":{"class_type":"Processor","inputs":{"source":["1",0],"gain":2}},
+            "3":{"class_type":"SaveImage","inputs":{"images":["2",0]}}
+        });
+        let task = json!({"operation":"process","inputs":{"image":{"nodePath":"1.image","role":"source"}},
+            "profile":{"ui":{"gain":{"editable":true}},"defaults":{"gain":0}}});
+        let result = futures::executor::block_on(describe_comfyui_workflow(
+            graph.to_string(),
+            None,
+            Some(json!({"gain":"2.gain"}).to_string()),
+            Some(json!({"gain":{"exposure":"locked","recommended":"0-3"}}).to_string()),
+            Some(task.to_string()),
+        ))
+        .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&result).unwrap();
+        let contract: serde_json::Value =
+            serde_json::from_str(payload["contractJson"].as_str().unwrap()).unwrap();
+        assert_eq!(contract, payload["contract"]);
+        assert_eq!(payload["recommendedOperation"], "process");
+        let image = &contract["inputs"][0];
+        assert_eq!(image["valueType"], "image");
+        assert_eq!(image["role"], "source");
+        assert_eq!(image["agentRequired"], true);
+        let gain = &contract["inputs"][1];
+        assert_eq!(gain["workbenchEditable"], true);
+        assert_eq!(gain["agentWritable"], false);
+        assert_eq!(gain["exposed"], false);
+        assert_eq!(gain["recommended"], "0-3");
+        assert_eq!(gain["templateValue"], 2);
+        assert_eq!(gain["presetValue"], 0);
+        assert_eq!(gain["effectiveDefault"], 0);
+        assert_eq!(gain["defaultSource"], "preset");
+    }
+
+    #[test]
+    fn settings_describe_keeps_disabled_declared_image_blocked() {
+        let graph = json!({
+            "1": {"class_type":"LoadImage", "inputs":{"image":"a.png"}},
+            "2": {"class_type":"SaveImage", "inputs":{"images":["1",0]}}
+        });
+        let task = json!({
+            "operation":"upscale",
+            "inputs":{"image":{"role":"base", "nodePath":"1.image"}},
+            "outputs":{"nodeIds":["2"], "adapter":"image"}
+        });
+        let raw = futures::executor::block_on(describe_comfyui_workflow(
+            graph.to_string(),
+            None,
+            Some(json!({"image":[]}).to_string()),
+            None,
+            Some(task.to_string()),
+        ))
+        .expect("offline describe");
+        let payload: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let image = &payload["contract"]["inputs"][0];
+        assert_eq!(image["name"], "image");
+        assert_eq!(image["exposed"], false);
+        assert_eq!(image["mapsTo"], json!([]));
+        assert_eq!(payload["paramMap"]["image"], json!([]));
+        let report = &payload["readiness"];
+        assert_eq!(report["status"], "blocked");
+        assert_eq!(report["maxReferenceImages"], 0);
+        assert_eq!(report["referenceRolesConfirmed"], false);
+        assert!(issue_codes(report).contains(&"reference_roles_invalid".to_string()));
+    }
+
+    #[test]
+    fn settings_describe_scopes_candidates_without_granting_access() {
+        let graph = json!({
+            "1":{"class_type":"LoadImage","inputs":{"image":"orphan.png"}},
+            "2":{"class_type":"LoadImage","inputs":{"image":"active.png"}},
+            "3":{"class_type":"Edit","inputs":{"image":["2",0], "gain.value":0.5, "api_key":"hidden"}},
+            "4":{"class_type":"SaveImage","inputs":{"images":["3",0],"filename_prefix":"test"}},
+            "5":{"class_type":"KSampler","inputs":{"seed":1}},
+            "6":{"class_type":"SaveImage","inputs":{"images":["5",0]}}
+        });
+        let task = json!({"outputs":{"adapter":"image", "nodeIds":["4"]}});
+        let raw = futures::executor::block_on(describe_comfyui_workflow(
+            graph.to_string(),
+            None,
+            None,
+            None,
+            Some(task.to_string()),
+        ))
+        .expect("offline describe");
+        let payload: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            payload["workflowHash"],
+            snow_mcp::comfyui::profile::workflow_hash(&graph)
+        );
+        assert_eq!(payload["workflowHash"], payload["contract"]["workflowHash"]);
+        assert_eq!(
+            payload["outputNodes"],
+            json!([{"id":"4","nodeType":"SaveImage"},{"id":"6","nodeType":"SaveImage"}])
+        );
+        assert_eq!(
+            payload["candidates"],
+            json!([
+                {"path":"2.image","type":"image","nodeType":"LoadImage"},
+                {"path":"3.gain.value","type":"number","nodeType":"Edit"}
+            ])
+        );
+        assert_eq!(payload["paramMap"], json!({"image":["2.image"]}));
+        assert_eq!(payload["readiness"]["referenceSlots"], 1);
+        assert_eq!(payload["contract"]["inputs"].as_array().unwrap().len(), 1);
+        assert!(payload["contract"].get("candidates").is_none());
     }
 
     /// 单图 + 图片输出：离线时只能算「完成离线分析」，绝不能亮绿灯。
@@ -819,8 +1012,7 @@ mod tests {
             "image": { "nodePath": "5.image" },
             "image2": { "nodePath": "5.reference_images.reference_0" }
         });
-        let report =
-            workflow_readiness_with_roles(&graph, None, None, Some(&roles), false, None);
+        let report = workflow_readiness_with_roles(&graph, None, None, Some(&roles), false, None);
         assert_eq!(report["referenceRolesConfirmed"], json!(true));
         assert_eq!(report["maxReferenceImages"], json!(2));
     }
@@ -993,9 +1185,18 @@ mod tests {
         let report = workflow_readiness(&image_saver, Some(&saver_info), None, false, None);
         assert_eq!(report["status"], json!("ready"));
         let codes = issue_codes(&report);
-        assert!(!codes.contains(&"unsupported_output".to_string()), "{codes:?}");
-        assert!(!codes.contains(&"output_unverified".to_string()), "{codes:?}");
-        assert!(!codes.contains(&"output_no_images".to_string()), "{codes:?}");
+        assert!(
+            !codes.contains(&"unsupported_output".to_string()),
+            "{codes:?}"
+        );
+        assert!(
+            !codes.contains(&"output_unverified".to_string()),
+            "{codes:?}"
+        );
+        assert!(
+            !codes.contains(&"output_no_images".to_string()),
+            "{codes:?}"
+        );
 
         // 真实 Image Saver 关闭预览：会保存图片，但不会返回 images[]。
         let saver_without_preview = json!({
@@ -1004,13 +1205,8 @@ mod tests {
                 "show_preview": false
             } }
         });
-        let report = workflow_readiness(
-            &saver_without_preview,
-            Some(&saver_info),
-            None,
-            false,
-            None,
-        );
+        let report =
+            workflow_readiness(&saver_without_preview, Some(&saver_info), None, false, None);
         assert_eq!(report["status"], json!("blocked"));
         let codes = issue_codes(&report);
         assert!(codes.contains(&"output_no_images".to_string()), "{codes:?}");
@@ -1049,7 +1245,10 @@ mod tests {
         });
         let report = workflow_readiness(&loader, Some(&loader_info), None, false, None);
         let codes = issue_codes(&report);
-        assert!(codes.contains(&"models_unverified".to_string()), "{codes:?}");
+        assert!(
+            codes.contains(&"models_unverified".to_string()),
+            "{codes:?}"
+        );
         assert!(!codes.contains(&"missing_models".to_string()), "{codes:?}");
     }
 }
@@ -1090,8 +1289,27 @@ fn attach_contract(
     // 拿不到 paramMap / agentControls，也拿不到 taskContract。所以这里返回的
     // contract 只是「图本身的能力」，不能当作执行时的完整契约；用户绑定模型项
     // 后由 `describe_comfyui_workflow`（带策略重算）覆盖 paramsSchema。
-    let contract = contract::derive_contract(graph, Some(&info_value), None);
-    payload["readiness"] = workflow_readiness(graph, Some(&info_value), None, false, None);
+    let resolved = snow_mcp::comfyui::effective::resolve(
+        graph,
+        Some(&info_value),
+        &Default::default(),
+        None,
+        None,
+    )
+    .map_err(Error::from_reason)?;
+    let contract = &resolved.contract;
+    payload["workflowHash"] = serde_json::json!(contract.workflow_hash);
+    payload["recommendedOperation"] = serde_json::json!(resolved.recommended_operation);
+    payload["candidates"] = serde_json::json!(resolved.candidates);
+    payload["outputNodes"] = serde_json::json!(resolved.scope.output_nodes);
+    payload["readiness"] = readiness_for_contract(
+        &resolved.scope.graph,
+        Some(&info_value),
+        None,
+        None,
+        false,
+        contract,
+    );
     payload["contract"] = serde_json::to_value(&contract).unwrap_or(serde_json::Value::Null);
     payload["contractJson"] =
         serde_json::json!(serde_json::to_string(&contract).unwrap_or_default());

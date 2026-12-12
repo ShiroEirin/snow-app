@@ -15,27 +15,53 @@ import { build } from "esbuild";
 
 const scriptsDir = dirname(fileURLToPath(import.meta.url));
 
-const bundle = await build({
-  stdin: {
-    contents: `
-      export * from "../src/renderer/components/sidebar/imagegenSettings/constants.ts";
-      export * from "../src/renderer/components/sidebar/imagegenSettings/utils.ts";
-      export * from "../src/renderer/components/sidebar/imagegenSettings/panelLogic.ts";
-      export * from "../src/renderer/components/rightPanel/modelCapabilities.ts";
-    `,
-    resolveDir: scriptsDir,
-    loader: "ts",
-  },
-  bundle: true,
-  platform: "node",
-  format: "esm",
-  write: false,
-  logLevel: "silent",
-});
-
-const moduleUrl = `data:text/javascript;base64,${Buffer.from(
-  bundle.outputFiles[0].text,
-).toString("base64")}`;
+const modules = [
+  "sidebar/imagegenSettings/constants",
+  "sidebar/imagegenSettings/utils",
+  "sidebar/imagegenSettings/panelLogic",
+  "sidebar/imagegenSettings/workflowProfile",
+  "sidebar/imagegenSettings/appDraft",
+  "sidebar/imagegenSettings/profileBindings",
+  "mainContent/chatMessages/hooks/toolCorrection",
+  "rightPanel/modelCapabilities",
+].map((name) => `../src/renderer/components/${name}.ts`);
+async function loadHelpers() {
+  // Node 24 可直接运行纯 TS，不用打包；仅本脚本的相对导入补齐扩展名。
+  if (process.argv.includes("--native")) {
+    const { registerHooks } = await import("node:module");
+    const hooks = registerHooks({
+      resolve(name, context, next) {
+        return next(
+          name.startsWith(".") && !name.endsWith(".ts") ? `${name}.ts` : name,
+          context,
+        );
+      },
+    });
+    try {
+      return Object.assign(
+        {},
+        ...(await Promise.all(modules.map((name) => import(name)))),
+      );
+    } finally {
+      hooks.deregister();
+    }
+  }
+  const bundle = await build({
+    stdin: {
+      contents: modules.map((name) => `export * from "${name}";`).join("\n"),
+      resolveDir: scriptsDir,
+      loader: "ts",
+    },
+    bundle: true,
+    platform: "node",
+    format: "esm",
+    write: false,
+    logLevel: "silent",
+  });
+  return import(
+    `data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString("base64")}`
+  );
+}
 const {
   DEFAULT_IMAGE_GEN_CHANNEL,
   DEFAULT_IMAGE_GEN_EXECUTION_MODE,
@@ -51,7 +77,22 @@ const {
   toImageGenForm,
   toImageGenSettingsJson,
   withContractReadiness,
-} = await import(moduleUrl);
+  buildProfile,
+  insertApp,
+  removeApp,
+  scopeProfile,
+  missingPrompt,
+  recommendsAngle,
+  copyProfileItem,
+  profileKey,
+  startProfile,
+  readProfileGraph,
+  readParamMap,
+  validProfileShape,
+  rejectedDefault,
+  parseTaskContractJson,
+  runToolCorrection,
+} = await loadHelpers();
 
 let checks = 0;
 const check = (label, fn) => {
@@ -241,4 +282,637 @@ check("过期探测不清空当前地址，也不再发起预检", () => {
   assert.equal(comfyEndpointKey(""), "http://127.0.0.1:8188");
 });
 
-console.log(`\ncheck-imagegen-settings: ${checks} checks passed`);
+// 3. 应用预设只测试合成数据，不读取用户配置或请求服务。
+const graph = {
+  workflowHash: "graph-a",
+  contractJson: contract([input("prompt", { mapsTo: ["6.text"] })]),
+  candidates: [
+    ["6.text", "string"],
+    ["1.width", "integer"],
+    ["2.width", "integer"],
+    ["1.amount", "number"],
+    ["2.flag", "boolean"],
+    ["2.count", "integer"],
+    ["3.image", "image"],
+    ["4.image", "image"],
+    ["5.seed", "integer"],
+    ["5.sampler_name", "string"],
+    ["5.scheduler", "string"],
+  ].map(([path, type]) => ({
+    path,
+    type,
+    nodeType: type === "image" ? "LoadImage" : "Test",
+  })),
+  outputNodes: [{ id: "9", nodeType: "SaveImage" }],
+};
+const original = {
+  id: "stable",
+  model: "workflow",
+  workflow: "workflow.api.json",
+  paramMap:
+    '{"width":["1.width","2.width"],"negative":[],"sampler_name":"5.sampler_name"}',
+  agentControls: {
+    sampler_name: { exposure: "locked" },
+    seed: { exposure: "locked", description: "keep" },
+  },
+  taskContract: {
+    operation: "edit",
+    outputs: { adapter: "image", extra: 42 },
+    legacy: "keep",
+  },
+};
+const beforeProfile = structuredClone(original);
+const map = readParamMap(original.paramMap);
+const row = {
+  name: "strength",
+  path: "1.amount",
+  ui: { hidden: true, group: "Light", widget: "slider", step: 0.1 },
+  exposure: "advanced",
+  value: "0.4",
+};
+const preset = {
+  ...startProfile(original, map),
+  label: "Lighting",
+  rows: [row],
+  references: [
+    { role: "base", nodePath: "3.image" },
+    { role: "mask", nodePath: "4.image" },
+  ],
+  outputs: ["9"],
+};
+const make = (patch = {}, g = graph) =>
+  buildProfile(original, map, { ...preset, ...patch }, g, undefined, "");
+const configured = make().item;
+check("发现信息只接收完整的顶层图元数据，非法映射不能被空对象覆盖", () => {
+  assert.deepEqual(readProfileGraph(JSON.stringify(graph)), graph);
+  for (const invalid of [
+    "{",
+    "{}",
+    JSON.stringify({ ...graph, workflowHash: "" }),
+    JSON.stringify({
+      ...graph,
+      candidates: [{ path: "1.bad", nodeType: "Test", type: "other" }],
+    }),
+  ])
+    assert.equal(readProfileGraph(invalid), null);
+  for (const raw of ["null", "[]", "{", '{"a":123}'])
+    assert.equal(readParamMap(raw), null);
+  assert.equal(validProfileShape({ profile: { ui: [] } }), false);
+});
+check(
+  "预设写入及回读：路由和 ID 稳定，高级字段、多落点、显式关闭均保留",
+  () => {
+    const saved = readImageGenSettingsJson(
+      toImageGenSettingsJson({
+        ...form,
+        channels: [
+          { ...channel, model: configured.model, models: [configured] },
+        ],
+      }),
+    ).channels[0].models[0];
+    assert.equal(saved.model, original.model);
+    assert.equal(saved.id, original.id);
+    assert.equal(typeof saved.paramMap, "string");
+    assert.deepEqual(JSON.parse(saved.paramMap), {
+      ...map,
+      strength: row.path,
+    });
+    assert.deepEqual(saved.agentControls, {
+      ...original.agentControls,
+      strength: { exposure: "advanced" },
+    });
+    assert.equal(
+      parseTaskContractJson(JSON.stringify(saved.taskContract)).ok,
+      true,
+    );
+    assert.deepEqual(saved.taskContract.inputs, {
+      image: preset.references[0],
+      image2: preset.references[1],
+    });
+    assert.deepEqual(saved.taskContract.outputs, {
+      ...original.taskContract.outputs,
+      nodeIds: ["9"],
+    });
+    assert.equal(saved.taskContract.legacy, "keep");
+    assert.deepEqual(saved.taskContract.profile, {
+      label: "Lighting",
+      imageSyntax: "none",
+      revision: 1,
+      ui: { strength: row.ui },
+      workflowHash: graph.workflowHash,
+      defaults: { strength: 0.4 },
+    });
+    assert.deepEqual(original, beforeProfile);
+  },
+);
+check("同图复制生成唯一兼容路由，固定隐式工作流，副本和源项互不污染", () => {
+  const source = { ...configured, workflow: "" };
+  const copy = copyProfileItem(
+    source,
+    [source, { model: "WORKFLOW-2" }],
+    source.model,
+    "fresh",
+    "Copy",
+  );
+  assert.equal(copy.model, "workflow-3");
+  assert.equal(copy.workflow, "workflow");
+  assert.equal(copy.id, "fresh");
+  copy.taskContract.profile.ui.strength.hidden = false;
+  assert.equal(source.taskContract.profile.ui.strength.hidden, true);
+  assert.equal(source.workflow, "");
+  const copyMap = readParamMap(copy.paramMap);
+  assert.equal(
+    buildProfile(
+      copy,
+      copyMap,
+      startProfile(copy, copyMap),
+      graph,
+      { ...source.taskContract.profile, revision: 8 },
+      "",
+      true,
+    ).item.taskContract.profile.revision,
+    1,
+  );
+});
+check("显式空串在编辑、复制与回读后保留，取消勾选或锁定可恢复继承", () => {
+  const textGraph = {
+    ...graph,
+    candidates: [
+      ...graph.candidates,
+      { path: "1.caption", type: "string", nodeType: "Test" },
+    ],
+  };
+  const textRow = {
+    ...row,
+    name: "caption",
+    path: "1.caption",
+    ui: {},
+    value: "",
+  };
+  const create = (explicitEmpty) =>
+    make({ rows: [{ ...textRow, explicitEmpty }] }, textGraph).item;
+  assert.equal(create(false).taskContract.profile.defaults, undefined);
+  const source = create(true);
+  const copy = copyProfileItem(
+    source,
+    [source],
+    source.workflow,
+    "fresh",
+    "Copy",
+  );
+  for (const item of [source, copy]) {
+    const mapping = readParamMap(item.paramMap);
+    const draft = startProfile(item, mapping);
+    const apply = () =>
+      buildProfile(
+        item,
+        mapping,
+        draft,
+        textGraph,
+        source.taskContract.profile,
+        "",
+        item === copy,
+      ).item;
+    assert.equal(draft.rows[0].explicitEmpty, true);
+    draft.label = "Renamed";
+    const saved = readImageGenSettingsJson(
+      toImageGenSettingsJson({
+        ...form,
+        channels: [{ ...channel, model: item.model, models: [apply()] }],
+      }),
+    ).channels[0].models[0];
+    assert.deepEqual(saved.taskContract.profile.defaults, { caption: "" });
+    draft.rows[0].explicitEmpty = false;
+    assert.equal(apply().taskContract.profile.defaults, undefined);
+    draft.rows[0].exposure = "locked";
+    assert.equal(apply().taskContract.profile.defaults, undefined);
+  }
+});
+check("图变更只接受当前哈希的显式确认；预览不盖章，应用递增版本", () => {
+  const p = configured.taskContract.profile;
+  const nextGraph = { ...graph, workflowHash: "graph-b" };
+  const mapping = readParamMap(configured.paramMap);
+  const edit = (confirmation) =>
+    buildProfile(
+      configured,
+      mapping,
+      startProfile(configured, mapping),
+      nextGraph,
+      p,
+      confirmation,
+    );
+  for (const token of ["", p.workflowHash, "wrong"])
+    assert.equal(edit(token).error, "version");
+  const next = edit("graph-b").item;
+  assert.equal(next.taskContract.profile.revision, 2);
+  assert.equal(next.taskContract.profile.workflowHash, "graph-b");
+  assert.equal(p.workflowHash, "graph-a");
+  assert.equal(p.revision, 1);
+});
+check("同图不同项、端点、权限必须隔离，快照刷新不算编辑", () => {
+  const key = (m, endpoint = "a") =>
+    profileKey(m, m.workflow, m.paramMap, endpoint);
+  for (const patch of [
+    { id: "another" },
+    { model: "another" },
+    { workflow: "another" },
+    { agentControls: {} },
+    { paramMap: "{}" },
+    { taskContract: {} },
+  ])
+    assert.notEqual(key({ ...configured, ...patch }), key(configured));
+  assert.notEqual(key(configured, "b"), key(configured));
+  assert.equal(key({ ...configured, paramsSchema: "{}" }), key(configured));
+});
+check("隐藏不是授权；锁定清空默认值且不覆盖原有阈值，拒绝越界", () => {
+  const mapping = readParamMap(configured.paramMap);
+  const draft = startProfile(configured, mapping);
+  const item = {
+    ...configured,
+    agentControls: {
+      ...configured.agentControls,
+      strength: { exposure: "advanced", max: 0.3 },
+    },
+  };
+  const compile = () =>
+    buildProfile(item, mapping, draft, graph, item.taskContract.profile, "");
+  assert.equal(compile().error, "invalidDefault");
+  draft.rows[0].exposure = "locked";
+  draft.rows[0].ui.hidden = false;
+  assert.equal(compile().error, "invalidDefault");
+  draft.rows[0].value = "";
+  const locked = compile().item;
+  assert.equal(locked.taskContract.profile.defaults, undefined);
+  assert.deepEqual(locked.agentControls.strength, {
+    exposure: "locked",
+    max: 0.3,
+  });
+});
+check("保留字、特殊参数别名、无候选、重复和非显式授权的默认值均拒绝", () => {
+  for (const name of [
+    "seed",
+    "width",
+    "negativePrompt",
+    "noise_seed",
+    "image2",
+    "steps",
+    "prompt",
+    "constructor",
+    "__proto__",
+    "1.amount",
+    "scheduler",
+    "sampler_name",
+  ])
+    assert.ok(make({ rows: [{ ...row, name }] }).error, name);
+  for (const path of [
+    "5.seed",
+    "5.scheduler",
+    "5.sampler_name",
+    "3.image",
+    "6.missing",
+  ])
+    assert.ok(make({ rows: [{ ...row, path }] }).error, path);
+  const aliasGraph = {
+    ...graph,
+    contractJson: contract([input("prompt", { mapsTo: ["1.amount"] })]),
+  };
+  assert.ok(make({}, aliasGraph).error);
+  for (const exposure of ["locked", "basic", ""])
+    assert.ok(make({ rows: [{ ...row, exposure }] }).error);
+  assert.ok(make({ rows: [row, { ...row, name: "alias" }] }).error);
+  assert.ok(make({ rows: [{ ...row, path: "2.count", value: "1.2" }] }).error);
+  assert.equal(
+    make({ rows: [{ ...row, path: "2.flag", value: "false" }] }).item
+      .taskContract.profile.defaults.strength,
+    false,
+  );
+});
+check("默认值必须通过最终实时契约的 exposure、落点和范围校验", () => {
+  const verify = (patch) =>
+    rejectedDefault(
+      configured,
+      contract([
+        input("strength", {
+          exposure: "advanced",
+          mapsTo: ["1.amount"],
+          ...patch,
+        }),
+      ]),
+    );
+  assert.equal(verify({}), undefined);
+  for (const patch of [
+    { exposed: false },
+    { exposure: "locked" },
+    { mapsTo: [] },
+    { schema: { maximum: 0.3 } },
+  ])
+    assert.equal(verify(patch), "strength");
+  assert.equal(rejectedDefault(configured, "{"), "strength");
+});
+check("参考图角色映射和输出必须完整、唯一且属于本图", () => {
+  for (const references of [
+    [],
+    [preset.references[0]],
+    [preset.references[0], preset.references[0]],
+    [{ role: "base", nodePath: "1.amount" }],
+  ])
+    assert.equal(make({ references }).error, "invalidReference");
+  for (const outputs of [["absent"], ["9", "9"]])
+    assert.equal(make({ outputs }).error, "invalidOutput");
+  assert.equal(
+    make({ outputs: [] }).item.taskContract.outputs.nodeIds,
+    undefined,
+  );
+});
+const fresh = { id: "clean", model: "new", workflow: "demo.json" };
+const staged = {
+  workflowHash: "stages",
+  outputNodes: graph.outputNodes,
+  candidates: [
+    { path: "1.brief", nodeType: "Unknown", type: "string" },
+    ...["4.steps", "5.steps", "4.seed", "6.count"].map((path) => ({
+      path,
+      nodeType: "KSampler",
+      type: "integer",
+    })),
+    { path: "4.scheduler", nodeType: "KSampler", type: "string" },
+  ],
+  contractJson: contract([
+    input("steps", { mapsTo: ["4.steps"], valueType: "integer" }),
+  ]),
+};
+const stageDraft = () => {
+  const d = startProfile(fresh, {}, staged);
+  d.standard.find((r) => r.name === "prompt").path = "1.brief";
+  return d;
+};
+const compileStage = (draft, g = staged) =>
+  buildProfile(fresh, {}, draft, g, undefined, "");
+check("陌生字符串明确绑定主提示词，候选或失效契约不等于绑定", () => {
+  assert.equal(
+    compileStage(startProfile(fresh, {}, staged)).error,
+    "missingPrompt",
+  );
+  const d = stageDraft();
+  const result = compileStage(d).item;
+  assert.deepEqual(readParamMap(result.paramMap), { prompt: "1.brief" });
+  assert.equal(missingPrompt(result, staged, { prompt: "1.brief" }), true);
+  assert.equal(
+    missingPrompt(
+      result,
+      {
+        ...staged,
+        contractJson: contract([input("prompt", { mapsTo: ["1.brief"] })]),
+      },
+      { prompt: "1.brief" },
+    ),
+    false,
+  );
+  d.standard[0].path = "4.scheduler";
+  assert.ok(compileStage(d).error);
+});
+check("双采样器主阶段可切换，别名默认值、工作台与 AI 权限独立往返", () => {
+  for (const [first, other] of [
+    ["4.steps", "5.steps"],
+    ["5.steps", "4.steps"],
+  ]) {
+    const d = stageDraft();
+    Object.assign(
+      d.standard.find((r) => r.name === "steps"),
+      { path: first, value: "24" },
+    );
+    d.rows = [
+      {
+        name: "refineSteps",
+        path: other,
+        value: "9",
+        exposure: "locked",
+        ui: { editable: true, hidden: true, custom: "keep" },
+      },
+    ];
+    const out = compileStage(d).item;
+    assert.deepEqual(readParamMap(out.paramMap), {
+      prompt: "1.brief",
+      steps: first,
+      refineSteps: other,
+    });
+    assert.deepEqual(out.taskContract.profile.defaults, {
+      steps: 24,
+      refineSteps: 9,
+    });
+    assert.equal(out.agentControls.refineSteps.exposure, "locked");
+    const re = startProfile(out, readParamMap(out.paramMap), staged);
+    assert.deepEqual(re.rows[0].ui, d.rows[0].ui);
+    const final = (allow) =>
+      contract([
+        input("steps", { mapsTo: [first], agentWritable: true }),
+        input("refineSteps", {
+          mapsTo: [other],
+          exposure: "locked",
+          exposed: false,
+          agentWritable: false,
+          workbenchEditable: allow,
+        }),
+      ]);
+    assert.equal(rejectedDefault(out, final(true)), undefined);
+    assert.equal(rejectedDefault(out, final(false)), "refineSteps");
+    d.rows[0].path = first;
+    assert.ok(compileStage(d).error);
+    d.rows[0].path = other;
+    d.rows[0].ui.editable = false;
+    assert.equal(compileStage(d).error, "invalidDefault");
+  }
+});
+check("角色别名、规范化路径和采样器字段不得越过默认值保护", () => {
+  for (const key of ["seed", "width", "height", "prompt"]) {
+    const d = stageDraft();
+    const path = key === "prompt" ? "1.brief" : "6.count";
+    d.rows = [
+      {
+        name: "alias",
+        path,
+        value: "12",
+        ui: { editable: true },
+        exposure: "locked",
+      },
+    ];
+    const g = {
+      ...staged,
+      contractJson: contract([
+        input(key, { mapsTo: [path.replace(".", ".inputs.")] }),
+      ]),
+    };
+    assert.ok(compileStage(d, g).error, key);
+  }
+});
+check(
+  "Qwen 编码节点与有效图片按选中输出重算，未知槽位必须确认，通用处理和放大不需词",
+  () => {
+    const g = {
+      ...staged,
+      candidates: [
+        {
+          path: "1.brief",
+          nodeType: "TextEncodeQwenImageEditPlus",
+          type: "string",
+        },
+        { path: "4.image", nodeType: "LoadImage", type: "image" },
+      ],
+      contractJson: contract([
+        input("prompt", { mapsTo: ["1.brief"] }),
+        input("image", { mapsTo: ["4.image"], valueType: "image" }),
+      ]),
+    };
+    const d = startProfile(fresh, {}, g);
+    assert.equal(d.operation, "edit");
+    assert.equal(d.imageSyntax, "none");
+    assert.ok(recommendsAngle(g));
+    assert.equal(recommendsAngle(staged), false);
+    assert.deepEqual(d.references, [{ nodePath: "4.image", role: "base" }]);
+    assert.equal(
+      compileStage({ ...d, operation: "t2i", references: [] }, g).error,
+      "imageHint",
+    );
+    const item = compileStage({ ...d, imageSyntax: "angle" }, g).item;
+    assert.equal(item.taskContract.profile.imageSyntax, "angle");
+    const none = scopeProfile(d, staged, {});
+    assert.equal(none.operation, "t2i");
+    assert.deepEqual(none.references, []);
+    const other = {
+      ...g,
+      candidates: [
+        { path: "9.image", nodeType: "LoadImageCustom", type: "image" },
+      ],
+      contractJson: contract([]),
+    };
+    const moved = scopeProfile(d, other, {});
+    assert.deepEqual(moved.references, []);
+    assert.equal(compileStage(moved, other).error, "invalidReference");
+    moved.references = [{ nodePath: "9.image", role: "base" }];
+    assert.equal(compileStage(moved, other).error, "missingPrompt");
+    for (const operation of ["process", "upscale"]) {
+      const result = compileStage({ ...moved, operation }, other).item;
+      assert.equal(result.taskContract.operation, operation);
+      assert.ok(parseTaskContractJson(JSON.stringify(result.taskContract)).ok);
+      assert.ok(compileStage({ ...none, operation }, staged).error);
+    }
+  },
+);
+check(
+  "创建仅替换空占位，删除按 ID 且默认路由避开禁用项，拒绝重复和过期删除",
+  () => {
+    const placeholder = {
+      ...channel,
+      provider: "comfyui",
+      model: "comfyui-local",
+      workflow: "",
+      models: [{ id: "p", model: "comfyui-local" }],
+    };
+    const a = insertApp(placeholder, fresh);
+    assert.equal(a.index, 0);
+    assert.equal(a.channel.model, "new");
+    assert.equal(placeholder.models[0].id, "p");
+    assert.equal(
+      insertApp(a.channel, { ...fresh, id: "other", model: "NEW" }),
+      null,
+    );
+    assert.equal(insertApp(a.channel, { ...fresh, model: "other" }), null);
+    const b = insertApp(a.channel, { id: "b", model: "b", enabled: false });
+    const c = insertApp(b.channel, configured);
+    assert.equal(c.index, 2);
+    assert.equal(c.channel.model, "new");
+    const removed = removeApp(c.channel, "clean", 2);
+    assert.equal(removed.channel.model, configured.model);
+    assert.equal(removed.index, 1);
+    assert.equal(removeApp(removed.channel, "clean", 0), null);
+    assert.equal(removeApp(a.channel, "clean", 0), null);
+    assert.equal(removeApp(c.channel, configured.id, 1).index, 1);
+  },
+);
+check("版本键按有效尺寸及能力，旧语法缺省与扩展字段保留，非法字段拒绝", () => {
+  const key = (m, c = {}) => profileKey(m, "w", "{}", "a", c);
+  for (const field of [
+    "defaultSize",
+    "supportedRatios",
+    "supportedResolutions",
+    "supportedThinking",
+    "supportedQualities",
+  ]) {
+    const patch = { [field]: "new" };
+    assert.notEqual(key(fresh), key({ ...fresh, ...patch }));
+    assert.notEqual(key(fresh), key(fresh, patch));
+    assert.equal(
+      key({ ...fresh, ...patch }),
+      key({ ...fresh, ...patch }, { [field]: "ignored" }),
+    );
+  }
+  const old = structuredClone(configured);
+  const p = old.taskContract.profile;
+  delete p.imageSyntax;
+  p.extension = { future: 1 };
+  p.ui.strength.extra = 2;
+  const m = readParamMap(old.paramMap);
+  const item = buildProfile(
+    old,
+    m,
+    startProfile(old, m, graph),
+    graph,
+    p,
+    "",
+  ).item;
+  assert.equal(item.taskContract.profile.imageSyntax, undefined);
+  assert.deepEqual(item.taskContract.profile.extension, p.extension);
+  assert.equal(item.taskContract.profile.ui.strength.extra, 2);
+  assert.equal(
+    validProfileShape({ profile: { ...p, imageSyntax: "other" } }),
+    false,
+  );
+  assert.equal(
+    validProfileShape({
+      profile: { ...p, ui: { strength: { editable: "false" } } },
+    }),
+    false,
+  );
+});
+// 失败的创建请求不能被纠错自动改成替换全部渠道，读请求也不能升级为写入。
+let proposals = 0;
+const correction = (action) =>
+  runToolCorrection({
+    toolName: "config-manage",
+    originalArguments: JSON.stringify({
+      scope: "imagegen",
+      key: "new",
+      action,
+    }),
+    failedResult: "Error: invalid channel",
+    isCancelled: () => false,
+    getToolDefinition: async () => null,
+    onUpdate: () => {},
+    requestCorrection: async () => {
+      proposals++;
+      return {
+        retry: true,
+        argumentsJson: JSON.stringify({
+          action: "set",
+          scope: "imagegen",
+          value: { channels: [] },
+        }),
+        reasoning: "",
+      };
+    },
+    authorize: () => assert.fail("unexpected authorization"),
+    execute: () => assert.fail("unexpected execution"),
+  });
+const oldWindow = globalThis.window;
+try {
+  globalThis.window = { setInterval, clearInterval };
+  assert.equal(await correction("set"), null);
+  assert.equal(await correction("delete"), null);
+  assert.equal(proposals, 0);
+  assert.equal(await correction("get"), null);
+  assert.equal(proposals, 1);
+} finally {
+  if (oldWindow === undefined) delete globalThis.window;
+  else globalThis.window = oldWindow;
+}
+console.log(`\ncheck-imagegen-settings: ${checks + 1} checks passed`);

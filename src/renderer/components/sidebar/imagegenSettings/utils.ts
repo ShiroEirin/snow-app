@@ -132,14 +132,14 @@ export const formatJsonObject = (value: unknown): string => {
 
 /** 高级 JSON 字段的解析结果：value 为 undefined 表示「留空 = 不声明」。 */
 export type AdvancedJsonParseResult<T> =
-  | { ok: true; value: T | undefined }
-  | { ok: false; error: string };
+  { ok: true; value: T | undefined } | { ok: false; error: string };
 
 const TASK_CONTRACT_OPERATIONS: readonly ImageGenTaskOperation[] = [
   "t2i",
   "i2i",
   "upscale",
   "edit",
+  "process",
 ];
 
 const AGENT_EXPOSURES: readonly ImageGenAgentExposure[] = [
@@ -149,7 +149,12 @@ const AGENT_EXPOSURES: readonly ImageGenAgentExposure[] = [
 ];
 
 /** 与 Rust `ensure_reference_roles` 的 role 枚举保持一致。 */
-const TASK_CONTRACT_INPUT_ROLES = ["base", "mask", "control", "reference"] as const;
+const TASK_CONTRACT_INPUT_ROLES = [
+  "base",
+  "mask",
+  "control",
+  "reference",
+] as const;
 
 /** 当前 image provider 只接受图片输出。 */
 const TASK_CONTRACT_OUTPUT_ADAPTERS = ["image"] as const;
@@ -216,11 +221,9 @@ const validateTaskContract = (
   }
   if (
     value.operation !== undefined &&
-    !TASK_CONTRACT_OPERATIONS.includes(
-      value.operation as ImageGenTaskOperation,
-    )
+    !TASK_CONTRACT_OPERATIONS.includes(value.operation as ImageGenTaskOperation)
   ) {
-    return 'taskContract.operation 只能是 "t2i" | "i2i" | "upscale" | "edit"';
+    return `taskContract.operation: ${TASK_CONTRACT_OPERATIONS.join(" | ")}`;
   }
   if (value.inputs !== undefined) {
     if (!isRecord(value.inputs)) {
@@ -321,8 +324,7 @@ export const parseTaskContractJson = (
   if (!isRecord(parsed)) {
     return {
       ok: false,
-      error:
-        "taskContract 必须是 JSON object，不能是数组、字符串、数字或 null",
+      error: "taskContract 必须是 JSON object，不能是数组、字符串、数字或 null",
     };
   }
   if (!hasKeys(parsed)) {

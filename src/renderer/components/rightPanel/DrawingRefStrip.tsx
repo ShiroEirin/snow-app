@@ -15,6 +15,8 @@ import { useI18n } from "../../i18n";
 export type DrawingRefImage = {
   path: string;
   mimeType: string;
+  /** 仅当前草稿持有的已校验快照参考图；不参与工具参数序列化。 */
+  snapshotSrc?: string;
 };
 
 export type DrawingRefStripProps = {
@@ -23,6 +25,9 @@ export type DrawingRefStripProps = {
   maxRefLimit: number;
   /** ComfyUI 工作流模式：文案区分「工作流没有该输入」与「模型不支持」。 */
   workflowDriven?: boolean;
+  /** 槽位按实际提交顺序展示，即使尚未上传也能看清角色。 */
+  roles?: string[];
+  promptWritable?: boolean;
   /** 当前模型是否明确不支持参考图（如 dall-e-3 / imagen）。 */
   referenceUnsupported: boolean;
   /** 点击「上传参考图」（原生多选对话框）。 */
@@ -32,7 +37,7 @@ export type DrawingRefStripProps = {
   /** 点击「查看」：在灯箱中放大该参考图。 */
   onPreview: (index: number) => void;
   /** 移除某张参考图。 */
-  onRemove: (path: string) => void;
+  onRemove: (path: string, index: number) => void;
   renderImage: (props: {
     path: string;
     alt: string;
@@ -52,6 +57,8 @@ export const DrawingRefStrip = memo(function DrawingRefStrip({
   refImages,
   maxRefLimit,
   workflowDriven,
+  roles,
+  promptWritable = true,
   referenceUnsupported,
   onUpload,
   onInsert,
@@ -71,6 +78,18 @@ export const DrawingRefStrip = memo(function DrawingRefStrip({
 
   return (
     <div className="ai-drawing-ref-strip">
+      {!!roles?.length && (
+        <div className="drawing-workflow-roles">
+          {roles.map((role, index) => (
+            <span
+              key={index}
+              className={index === refImages.length ? "is-next" : undefined}
+            >
+              {index + 1} · {role}
+            </span>
+          ))}
+        </div>
+      )}
       {hasRefs ? (
         <>
           <div className="ai-drawing-ref-strip-head">
@@ -82,6 +101,7 @@ export const DrawingRefStrip = memo(function DrawingRefStrip({
               {refImages.length} / {maxRefLimit}
             </span>
             <span
+              style={promptWritable ? undefined : { display: "none" }}
               className="ai-drawing-ref-strip-affordance"
               title={t("rightPanel.aiDrawing.refPlaceholderHint")}
             >
@@ -103,23 +123,39 @@ export const DrawingRefStrip = memo(function DrawingRefStrip({
             {refImages.map((ref, index) => (
               <div
                 className="ai-drawing-ref-card"
-                key={ref.path}
-                title={t("rightPanel.aiDrawing.refInsert", {
-                  values: { n: index + 1 },
-                })}
+                key={`${index}-${ref.path}`}
+                title={
+                  !promptWritable
+                    ? t("rightPanel.aiDrawing.refOpenImage")
+                    : t("rightPanel.aiDrawing.refInsert", {
+                        values: { n: index + 1 },
+                      })
+                }
               >
                 <button
                   type="button"
                   className="ai-drawing-ref-card-main"
-                  onClick={() => onInsert(index + 1)}
+                  onClick={() =>
+                    promptWritable ? onInsert(index + 1) : onPreview(index)
+                  }
                 >
-                  {renderImage({
-                    path: ref.path,
-                    alt: t("toolCall.imagegen.refImage", {
-                      defaultValue: "Reference image",
-                    }),
-                    className: "ai-drawing-ref-card-thumb",
-                  })}
+                  {ref.snapshotSrc ? (
+                    <img
+                      src={ref.snapshotSrc}
+                      alt={t("toolCall.imagegen.refImage", {
+                        defaultValue: "Reference image",
+                      })}
+                      className="ai-drawing-ref-card-thumb"
+                    />
+                  ) : (
+                    renderImage({
+                      path: ref.path,
+                      alt: t("toolCall.imagegen.refImage", {
+                        defaultValue: "Reference image",
+                      }),
+                      className: "ai-drawing-ref-card-thumb",
+                    })
+                  )}
                 </button>
                 <span className="ai-drawing-ref-card-badge">{index + 1}</span>
                 <div className="ai-drawing-ref-card-actions">
@@ -140,7 +176,7 @@ export const DrawingRefStrip = memo(function DrawingRefStrip({
                     title={t("rightPanel.aiDrawing.removeReference")}
                     onClick={(event) => {
                       event.stopPropagation();
-                      onRemove(ref.path);
+                      onRemove(ref.path, index);
                     }}
                   >
                     <X size={12} strokeWidth={1.8} />

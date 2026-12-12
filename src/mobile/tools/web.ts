@@ -26,7 +26,12 @@
  * 纯文本展示（不做外跳链接）；未登记的操作 / 无法解析的输入返回 null 交给兜底卡。
  */
 import type { SnowRemoteToolCall } from "../../renderer/types/remoteControl";
-import { t } from "../i18n";
+import { localeBcp47, t } from "../i18n";
+import {
+  historyRows,
+  readImageGenHistory,
+  type ImageGenHistory,
+} from "../../renderer/components/mainContent/chatMessages/toolCalls/imagegenHistory";
 import { iconMarkup, type MobileIconName } from "../icons";
 import type { ToolModule } from "./types";
 import {
@@ -704,7 +709,7 @@ type ImageGenArgs = {
 
 type GenImage = { data: string; mimeType: string; path?: string };
 
-type ImageGenResult =
+type ImageGenResult = { history?: ImageGenHistory } & (
   | {
       kind: "ok";
       imageCount: number;
@@ -715,7 +720,8 @@ type ImageGenResult =
     }
   | { kind: "error"; message: string }
   | { kind: "raw"; text: string }
-  | { kind: "none" };
+  | { kind: "none" }
+);
 
 /** 持久化时 image block 的 base64 被占位符替换，图片追加为 `@@image:…@@`（data URL 或 upload/ 路径）。 */
 const INLINE_IMAGE_TAG_RE = /@@image:([^@]+)@@/g;
@@ -761,7 +767,7 @@ const parseImageGenArgs = (raw?: string): ImageGenArgs | null => {
   };
 };
 
-const parseImageGenResult = (raw?: string): ImageGenResult => {
+export const parseImageGenResult = (raw?: string): ImageGenResult => {
   if (!raw) return { kind: "none" };
 
   const inlineDataUrls: string[] = [];
@@ -775,8 +781,12 @@ const parseImageGenResult = (raw?: string): ImageGenResult => {
   const record = parseJsonRecord(stripped);
   if (!record) return { kind: "raw", text: raw };
 
+  const history = readImageGenHistory(record);
   const error = readString(record, "error");
-  if (error) return { kind: "error", message: error };
+  if (error) return { kind: "error", message: error, history };
+  if (record.status === "pending" && typeof record.taskId === "string") {
+    return { kind: "none", history };
+  }
 
   const images: GenImage[] = [];
   for (const block of records(readArray(record, "content"))) {
@@ -795,11 +805,12 @@ const parseImageGenResult = (raw?: string): ImageGenResult => {
   );
 
   if (images.length === 0 && remoteUrls.length === 0) {
-    return { kind: "raw", text: raw };
+    return { kind: "raw", text: raw, history };
   }
 
   return {
     kind: "ok",
+    history,
     imageCount:
       readNumber(record, "imageCount") ?? images.length + remoteUrls.length,
     images,
@@ -942,7 +953,7 @@ const partialFailure = (preview: string): string => {
 const renderImageGen = (tool: SnowRemoteToolCall): HTMLElement | null => {
   const args = parseImageGenArgs(tool.arguments);
   const result = parseImageGenResult(tool.result);
-  if (!args && result.kind === "raw") return null; // 交给兜底卡展示原文
+  if (!args && result.kind === "raw" && !result.history) return null;
   const prompt = args?.prompt ?? "";
   const body = document.createDocumentFragment();
 
@@ -954,6 +965,11 @@ const renderImageGen = (tool: SnowRemoteToolCall): HTMLElement | null => {
     );
     const flags = imageGenFlags(args);
     if (flags.length > 0) body.append(flagsHost(...flags));
+  }
+
+  if (result.history) {
+    const rows = historyRows(result.history, localeBcp47());
+    body.append(paramsHost(...rows.map(([key, value]) => kv(key, value))));
   }
 
   if (result.kind === "error") {

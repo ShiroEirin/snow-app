@@ -1,0 +1,29 @@
+.ai-drawing-layout-side[hidden] {
+  display: none;
+}
+
+.ai-drawing-layout-tabs button:disabled,
+.ai-drawing-layout-json-actions button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.ai-drawing-layout-shortcuts {
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.ai-drawing-layout-json textarea[aria-invalid="true"] {
+  border-color: var(--danger-color, #e5534b);
+}
+
+.ai-drawing-layout-footer .ai-drawing-layout-error {
+  overflow-wrap: anywhere;
+}
+
+.ai-drawing-gallery-item-badge .ai-drawing-animated {
+  margin-inline-start: 5px;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-weight: 600;
+}

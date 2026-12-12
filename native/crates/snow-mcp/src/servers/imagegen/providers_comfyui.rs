@@ -19,6 +19,12 @@ use crate::comfyui::validate::{format_problems, validate_graph, Problem};
 use crate::comfyui::workflow;
 use tokio_util::sync::CancellationToken;
 
+#[path = "comfy_receipt.rs"]
+mod receipt;
+#[path = "comfy_write_guard.rs"]
+mod write_guard;
+use receipt::RunReceipt;
+
 /// 轮询间隔：ComfyUI 出图通常在秒级，500ms 足够且不吵闹。
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// 即便调用方给了更小的超时，也至少等 30 秒（模型加载/首次运行很慢）。
@@ -132,13 +138,28 @@ impl ImageGenService {
         images: &[&[ReferenceImage]],
         seed: Option<u64>,
         timeout_secs: Option<u64>,
+        workbench: bool,
     ) -> napi::Result<Value> {
         // --- 0. 选模型项：未知 model 必须报错，不能静默回退到别的工作流 ---
         let model_item = match channel_config.find_model_config_strict(model) {
             Ok(item) => item,
-            Err(message) => return Err(generic_error(message)),
+            Err(message) => return Err(profile_runtime::invalid(message)),
         };
 
+        if workbench {
+            profile_runtime::check_workbench_route(
+                args,
+                channel_config,
+                model_item.as_ref(),
+                base_url,
+            )?;
+        }
+        // 请求可用模型项 ID，但图库、回执和重跑始终使用规范路由，身份由 profileId 保留。
+        let model = model_item
+            .as_ref()
+            .map(|m| m.model.trim())
+            .filter(|m| !m.is_empty())
+            .unwrap_or(model);
         // --- 1. 工作流：模型项 > 渠道级 > 「模型名就是工作流名」 ---
         let item_workflow = model_item
             .as_ref()
@@ -179,6 +200,25 @@ impl ImageGenService {
         )
         .await?;
 
+        let requests = n.max(1);
+        if args
+            .get("seed")
+            .is_some_and(|raw| raw.as_u64().is_none() || raw.as_u64() != seed)
+        {
+            return Err(profile_runtime::invalid(
+                "`seed` must be an unsigned integer",
+            ));
+        }
+        if seed.is_some_and(|s| s.checked_add((requests - 1) as u64).is_none()) {
+            return Err(profile_runtime::invalid("batch seed would overflow"));
+        }
+        let mut execution = profile_runtime::Execution::resolve(
+            args,
+            model_item.as_ref(),
+            &template,
+            (0..requests).map(|index| images.get(index).map_or(0, |group| group.len())),
+        )?;
+
         // --- 2. 语义名映射：显式配置优先；留空则由工作流图运行时推导 ---
         let item_param_map = model_item
             .as_ref()
@@ -192,7 +232,13 @@ impl ImageGenService {
         let mut notes: Vec<String> = Vec::new();
         // 自动推导打底 + 用户显式覆盖逐项合并：只写 `{"negative": []}` 的渠道
         // 不该因此丢掉 prompt / seed / width / height 的自动映射。
-        let derived = crate::comfyui::convert::semantic_param_map(&template);
+        let derived = {
+            let info = object_info_text
+                .as_deref()
+                .and_then(|text| serde_json::from_str::<Value>(text).ok());
+            let scope = execution.scope(&template, info.as_ref())?;
+            crate::comfyui::convert::scoped_param_map(&scope)
+        };
         let overrides = if param_map_raw.is_empty() {
             HashMap::new()
         } else {
@@ -225,13 +271,26 @@ impl ImageGenService {
         let explicit_image_slots = explicit_image_slots_from_overrides(&overrides, image_count);
         // 锁集合需要在 merge 之后继续使用推导映射，先留一份克隆。
         let derived_for_locks = derived.clone();
-        let param_map = workflow::merge_param_map(derived, overrides);
+        let agent = model_item.as_ref().and_then(|m| m.agent_controls.as_ref());
+        let task = model_item.as_ref().and_then(|m| m.task_contract.as_ref());
+        // 权限来源只取宿主分派；MCP 参数不能选择人类策略。
+        let workbench_policy = if workbench {
+            Some(
+                crate::comfyui::effective::workbench_controls(&template, &overrides, agent, task)
+                    .map_err(profile_runtime::invalid)?,
+            )
+        } else {
+            None
+        };
+        let controls = workbench_policy.as_ref().or(agent);
+        let policy = ControlPolicy::from_json(controls).map_err(profile_runtime::invalid)?;
+        let param_map = workflow::merge_param_map(derived, overrides.clone());
         // 有效尺寸来源：请求 / 模型默认 / 渠道默认 > 模板自带尺寸 > 1024 兜底。
         // 显式请求必须先过语法与能力白名单：不能出现「要 16:9、静默拿到模板
         // 尺寸」这种假成功（sanitize_size 丢弃与 parse_size 失败都必须报错）。
         // 显式传了非字符串（数字/对象）时明确报错，不能静默当作省略。
         if let Some(raw_value) = args.get("size") {
-            if !raw_value.is_null() && raw_value.as_str().is_none() {
+            if raw_value.as_str().is_none_or(|s| s.trim().is_empty()) {
                 return Err(Error::new(
                     napi::Status::InvalidArg,
                     "`size` must be a string like `1024x1024`".to_string(),
@@ -275,13 +334,11 @@ impl ImageGenService {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_string);
-        // Agent 控制策略：模型项 `agentControls` 稀疏覆盖默认 exposure。
-        let policy = ControlPolicy::from_json(
-            model_item
-                .as_ref()
-                .and_then(|item| item.agent_controls.as_ref()),
-        )
-        .map_err(|message| Error::new(napi::Status::InvalidArg, message))?;
+        if args.get("negativePrompt").is_some_and(|v| !v.is_string()) {
+            return Err(profile_runtime::invalid(
+                "`negativePrompt` must be a string",
+            ));
+        }
         // 锁集合基于**原始** paramMap 计算：后续 effective map 会剔除被锁
         // 语义，在裁剪后的映射上重算会丢失显式重映射的原目标。
         let locked_paths = locked_targets(&policy, &param_map, &derived_for_locks);
@@ -323,7 +380,14 @@ impl ImageGenService {
         // locked + 显式 → 拒绝；locked + 隐式（随机 seed / 默认尺寸）→ 保留模板值。
         // 只在 params 上做校验会让 `negativePrompt` / `size` 直接绕过策略。
         let mut requested_writes: Vec<(String, WriteSource)> = vec![
-            ("prompt".to_string(), WriteSource::Explicit),
+            (
+                "prompt".to_string(),
+                if prompts.iter().any(|s| !s.trim().is_empty()) {
+                    WriteSource::Explicit
+                } else {
+                    WriteSource::Absent
+                },
+            ),
             (
                 "negative".to_string(),
                 if negative.is_some() {
@@ -404,6 +468,17 @@ impl ImageGenService {
                 }
             }
         }
+        // 默认尺寸遇到锁别名也必须整体保留；布局同步不能单独绕开尺寸锁。
+        size_locked |= explicit_size.is_none()
+            && ["width", "height"].iter().any(|name| {
+                param_map.get(*name).is_some_and(|paths| {
+                    paths.is_empty()
+                        || paths.iter().any(|path| {
+                            locked_paths
+                                .contains(&workflow::normalize_path(path).to_ascii_lowercase())
+                        })
+                })
+            });
         if size_locked {
             effective_param_map.remove("width");
             effective_param_map.remove("height");
@@ -414,35 +489,120 @@ impl ImageGenService {
                     .to_string(),
             );
         }
-        // 模型项 taskContract 显式声明图片输出时跳过静态识别；否则必须在提交前
-        // 确认工作流只有图片输出（视频/音频/混合媒体一律拒绝）。
-        let declared_image_output = model_item
-            .as_ref()
-            .and_then(|item| item.task_contract.as_ref())
-            .and_then(|contract| contract.get("outputs"))
-            .and_then(|outputs| outputs.get("adapter"))
-            .and_then(Value::as_str)
-            .map(|adapter| adapter.eq_ignore_ascii_case("image"))
-            .unwrap_or(false);
-        let declared_input_roles = model_item
-            .as_ref()
-            .and_then(|item| item.task_contract.as_ref())
-            .and_then(|contract| contract.get("inputs"));
-        // 显式 nodePath 必须真正参与注入：只声明 role 不足以放行，否则执行侧仍会
-        // 按 LoadImage 节点 ID 排序，把声明为 base 的图写进 mask 槽。
-        let declared_image_paths =
-            workflow::declared_image_slot_map(declared_input_roles, &template)
-                .map_err(|message| Error::new(napi::Status::InvalidArg, message))?;
-        let has_declared_image_paths = !declared_image_paths.is_empty();
-        if has_declared_image_paths {
-            for (semantic, paths) in declared_image_paths {
-                effective_param_map.insert(semantic, paths);
+        // 角色声明在通过锁校验后覆盖自动图片槽位。
+        effective_param_map.extend(execution.slots.clone());
+        let conditions = receipt::Conditions {
+            channel: channel_config,
+            endpoint: client.base_url(),
+            model,
+            item: model_item.as_ref(),
+            default_size: configured_default.as_deref(),
+            workflow_hash: &execution.hash,
+            controls,
+            workbench,
+            param_map: &param_map,
+            overrides: &overrides,
+        };
+        let execution_hash = conditions.check(args)?;
+        // 本地快照另存同一配置在工作台入口的指纹，不向工具开放切换执行来源的能力。
+        let workbench_hash = if !workbench && task.and_then(|t| t.get("profile")).is_some() {
+            let local =
+                crate::comfyui::effective::workbench_controls(&template, &overrides, agent, task)
+                    .map_err(profile_runtime::invalid)?;
+            receipt::Conditions {
+                workbench: true,
+                controls: Some(&local),
+                ..conditions
+            }
+            .fingerprint()?
+        } else {
+            execution_hash.clone()
+        };
+        let sources = execution.params(args, &param_map, &derived_for_locks)?;
+        let mut visible_params = sources.explicit;
+        if !sources.defaults.is_empty() {
+            let info = object_info_text
+                .as_deref()
+                .and_then(|text| serde_json::from_str::<Value>(text).ok());
+            let effective = crate::comfyui::effective::resolve(
+                &template,
+                info.as_ref(),
+                &overrides,
+                agent,
+                task,
+            )
+            .map_err(profile_runtime::invalid)?;
+            for (name, value) in sources.defaults {
+                let field = effective
+                    .contract
+                    .inputs
+                    .iter()
+                    .find(|i| i.name == name && i.preset_value.as_ref() == Some(&value))
+                    .ok_or_else(|| {
+                        profile_runtime::invalid(format!("unsafe profile default `{name}`"))
+                    })?;
+                let (here, other) = if workbench {
+                    (field.workbench_editable, field.agent_writable)
+                } else {
+                    (field.agent_writable, field.workbench_editable)
+                };
+                if here {
+                    // 本端可写的默认值继续走通常校验与回读。
+                    visible_params.insert(name, value);
+                } else if other {
+                    execution.fixed_defaults.insert(name, value);
+                } else {
+                    return Err(profile_runtime::invalid(format!(
+                        "profile default `{name}` is locked"
+                    )));
+                }
+            }
+            if !execution.fixed_defaults.is_empty() {
+                // 另一端的策略只校验配置里保存且没有被覆盖的值，绝不交给调用方。
+                let local;
+                let alternate = if workbench {
+                    agent
+                } else {
+                    local = crate::comfyui::effective::workbench_controls(
+                        &template, &overrides, agent, task,
+                    )
+                    .map_err(profile_runtime::invalid)?;
+                    Some(&local)
+                };
+                let author =
+                    ControlPolicy::from_json(alternate).map_err(profile_runtime::invalid)?;
+                let locks = locked_targets(&author, &param_map, &derived_for_locks);
+                for (key, value) in &execution.fixed_defaults {
+                    check_param_write(
+                        key,
+                        value,
+                        &param_map,
+                        &derived_for_locks,
+                        &locks,
+                        info.as_ref(),
+                        &template,
+                        &author,
+                    )
+                    .map_err(|_| {
+                        profile_runtime::invalid(format!("invalid profile default `{key}`"))
+                    })?;
+                }
+                let contract = contract::derive_scoped_contract(
+                    &template,
+                    &effective.scope,
+                    info.as_ref(),
+                    Some(&param_map),
+                    Some(&author),
+                );
+                profile_runtime::validate_params(
+                    &param_map,
+                    &contract,
+                    Some(&execution.fixed_defaults),
+                )
+                .map_err(|_| profile_runtime::invalid("invalid profile defaults"))?;
             }
         }
-        // 有效 nodePath 参与注入，但「是否已消歧」必须由 `ensure_reference_roles`
-        // 检查**全部槽位**：只要存在任意 nodePath 就置 explicit 会提前放行，
-        // 两张图只声明一个槽位仍会按节点顺序猜第二张。
-        let extra_params = args.get("params").and_then(Value::as_object);
+        let extra_params = (!visible_params.is_empty()).then_some(&visible_params);
         // 用户停止时由调用层注册的取消令牌 id（见 call.rs）。
         let cancel_id = args
             .get("__snowComfyCancelId")
@@ -457,28 +617,15 @@ impl ImageGenService {
             .and_then(crate::api::cancel::get_tool_execution_token);
 
         let client_id = format!("snow-{:x}-{}", now_nanos(), std::process::id());
-        let requests = n.max(1);
-
         let cancel_token = cancel_id
             .as_deref()
             .and_then(crate::api::cancel::get_tool_execution_token);
         let mut content: Vec<Value> = Vec::new();
         let mut last_error: Option<String> = None;
         let mut cancelled = false;
-        let mut cleanup_detail: Option<String> = None;
+        let mut receipt = RunReceipt::default();
         // Agent 显式传入的值（只记录显式项）：结果卡片用它和提交图做对照。
         let mut requested = serde_json::Map::new();
-        if let Some(value) = seed {
-            // 与 effective 保持一致：超出 JS 安全整数时用字符串传递。
-            requested.insert(
-                "seed".to_string(),
-                if value > 9_007_199_254_740_991 {
-                    json!(value.to_string())
-                } else {
-                    json!(value)
-                },
-            );
-        }
         if let Some(text) = negative.as_deref() {
             requested.insert("negative".to_string(), json!(text));
         }
@@ -486,7 +633,7 @@ impl ImageGenService {
             // 保留请求原文（比例 / 档位）；最终像素尺寸在 effective 里。
             requested.insert("size".to_string(), json!(raw));
         }
-        if let Some(extra) = extra_params {
+        if let Some(extra) = args.get("params").and_then(Value::as_object) {
             for (key, value) in extra {
                 if !workflow::RESERVED_EXTRA_KEYS.contains(&key.as_str()) {
                     requested.insert(key.clone(), value.clone());
@@ -494,11 +641,21 @@ impl ImageGenService {
             }
         }
         let requested = Value::Object(requested);
-        // 多请求时摘要只取第一张（`prompts` 数组允许每张提示词都不同，因此
-        // 不能假定它们"只差 seed"）。
+        // 旧顶层摘要保留首个成功请求，全批次在 requestSummaries。
         let mut summary: Option<ComfyRequestSummary> = None;
+        // 请求索引不能随失败项压缩；只保存成功且已入库的应用预设，不触碰旧渠道。
+        let snapshot_enabled = model_item
+            .as_ref()
+            .and_then(|m| m.task_contract.as_ref())
+            .and_then(|t| t.get("profile"))
+            .is_some();
+        let mut snapshot_requests = vec![Value::Null; requests];
+        let mut snapshot_available = snapshot_enabled;
+        let mut remaining = 86 * 1024 * 1024usize; // 约 64 MiB 图片转为 base64 的上限
 
         for index in 0..requests {
+            receipt.request_index = index;
+            receipt.cleanup = CleanupOutcome::NotSubmitted;
             // 已取消：不要继续提交剩余的 n 个请求。
             if user_cancelled(cancel_token.as_ref(), runtime_cancel_token.as_ref()) {
                 cancelled = true;
@@ -512,11 +669,11 @@ impl ImageGenService {
             let request_images: &[ReferenceImage] = images.get(index).copied().unwrap_or(&[]);
             // 只有显式给 seed 时才写：省略 seed 保留模板值（可复现），不能
             // 悄悄换成随机值让调用方以为模板 seed 仍在生效。
-            let request_seed = seed.map(|value| value.wrapping_add(index as u64));
+            let request_seed = seed.map(|value| value + index as u64);
 
             match run_comfyui_request(
                 &client,
-                &client_id,
+                &format!("{client_id}-{index}"),
                 &template,
                 &effective_param_map,
                 prompt,
@@ -534,8 +691,8 @@ impl ImageGenService {
                 explicit_size.is_some(),
                 &policy,
                 allow_layout_overflow,
-                declared_image_output,
-                declared_input_roles,
+                Some(&execution),
+                &mut receipt,
                 explicit_image_slots,
                 &locked_paths,
                 Some(args),
@@ -546,7 +703,42 @@ impl ImageGenService {
             )
             .await
             {
-                Ok((blocks, mut request_notes, request_summary)) => {
+                Ok((mut blocks, mut request_notes, request_summary)) => {
+                    receipt.record_outputs(index, &request_summary.outputs);
+                    if snapshot_available {
+                        let bytes: usize =
+                            request_images.iter().map(|image| image.data.len()).sum();
+                        if let Some(rest) = remaining.checked_sub(bytes) {
+                            remaining = rest;
+                            let refs: Vec<Value> = request_images
+                                .iter()
+                                .map(|image| json!({"mimeType":image.mime_type,"data":image.data}))
+                                .collect();
+                            let actual_size = match (
+                                request_summary.effective["width"].as_u64(),
+                                request_summary.effective["height"].as_u64(),
+                            ) {
+                                (Some(w), Some(h)) if w > 0 && h > 0 => Some(format!("{w}x{h}")),
+                                _ => None,
+                            };
+                            snapshot_requests[index] = json!({
+                                "prompt":prompt,"negativePrompt":negative,"images":refs,
+                                // 只恢复请求指定的输入，不把首个节点的读回值广播给其他阶段。
+                                "size":actual_size.filter(|_| explicit_size.is_some()),"params":args.get("params"),
+                                "seed":request_seed.map(receipt::js_seed),
+                            });
+                        } else {
+                            snapshot_available = false;
+                            snapshot_requests.clear();
+                        }
+                    }
+                    // 一次请求可能有多个输出。入库必须用本次提示词，而非整个批次的第一条。
+                    let _ = crate::storage::persist_generated_images(
+                        prompt,
+                        model,
+                        "comfyui",
+                        &mut blocks,
+                    );
                     content.extend(blocks);
                     notes.append(&mut request_notes);
                     if summary.is_none() {
@@ -554,6 +746,12 @@ impl ImageGenService {
                     }
                 }
                 Err(error) => {
+                    if error.status == Status::InvalidArg
+                        && content.is_empty()
+                        && !user_cancelled(cancel_token.as_ref(), runtime_cancel_token.as_ref())
+                    {
+                        return Err(error);
+                    }
                     // reason 而非 Display，避免把 "GenericFailure, " 状态前缀拼进用户可见文本。
                     let message = error.reason.clone();
                     eprintln!(
@@ -565,14 +763,12 @@ impl ImageGenService {
                     // 普通错误不能留下可能被后续取消误用的详情。
                     if user_cancelled(cancel_token.as_ref(), runtime_cancel_token.as_ref()) {
                         cancelled = true;
-                        if message.contains("(cleanup:") {
-                            cleanup_detail = Some(message);
-                        }
                         break;
                     }
                 }
             }
         }
+        cancelled |= user_cancelled(cancel_token.as_ref(), runtime_cancel_token.as_ref());
 
         // --- 3. 汇总：至少一张图才算成功（取消是例外） ---
         let generated = content.len();
@@ -584,7 +780,7 @@ impl ImageGenService {
                     .unwrap_or_default()
             )));
         }
-        let mut result = build_result(
+        let mut result = finish_image_result(
             prompts.first().copied().unwrap_or_default(),
             model,
             "comfyui",
@@ -592,11 +788,42 @@ impl ImageGenService {
             content,
             Vec::new(),
         );
+        result["channelId"] = json!(channel_config.id.trim());
+        execution.annotate(&mut result);
+        result["executionHash"] = json!(execution_hash);
+        result["promptIds"] = json!(receipt.prompt_ids);
+        result["artifacts"] = Value::Array(receipt.artifacts);
+        result["requestSummaries"] = Value::Array(receipt.requests);
+        if snapshot_enabled && generated > 0 {
+            // 只投影版本、图和输入。切勿将原图、参考资产或渠道配置混入工具回执。
+            let mut snapshot = json!({
+                "channelId":result["channelId"],"model":result["model"],
+                "profileId":result["profileId"],"profileRevision":result["profileRevision"],
+                "workflowHash":result["workflowHash"],"executionHash":execution_hash,
+                "workbenchExecutionHash":workbench_hash
+            });
+            snapshot["graph"] = template;
+            snapshot["requests"] = Value::Array(snapshot_requests);
+            if !snapshot_available
+                || snow_storage_services::services::image_library::save_workflow_snapshot(
+                    &result, &snapshot,
+                )
+                .is_err()
+            {
+                notes.push("Workflow snapshot unavailable; image preserved but historical inputs cannot be restored".to_owned());
+            }
+        }
+        if snow_storage_services::services::image_library::save_execution_summary(&mut result)
+            .is_err()
+        {
+            notes.push(
+                "could not save the workflow profile metadata to the image library".to_owned(),
+            );
+        }
         if cancelled {
             result["status"] = json!("cancelled");
-            let detail = cleanup_detail
-                .as_deref()
-                .unwrap_or("cancelled before the engine confirmed cleanup");
+            result["cleanupOutcome"] = json!(receipt.cleanup.code());
+            let detail = receipt.cleanup.as_str();
             result["contentPreview"] = json!(format!(
                 "Image generation cancelled after {generated} image(s). {detail}"
             ));
@@ -744,6 +971,14 @@ fn check_param_write(
     if !dotted {
         semantics.push(key.to_string());
     }
+    // 不自动暴露采样器。即使映射用了别名，也必须符合该工作流的控制策略。
+    if !semantics.is_empty() {
+        for target in &targets {
+            if let Some(field @ ("sampler_name" | "scheduler")) = target.rsplit('.').next() {
+                semantics.push(field.to_owned());
+            }
+        }
+    }
     semantics.sort();
     semantics.dedup();
     // 点号键没有映射到任何语义 = 未知 raw 目标，默认拒绝（不能直写
@@ -761,6 +996,13 @@ fn check_param_write(
                 "`{key}` targets `{target}`, which is locked for this workflow"
             ));
         }
+        if workflow::is_link_target(template, target)
+            || workflow::would_inject_link(template, target, raw_value)
+        {
+            return Err(format!(
+                "`{key}` cannot alter workflow wiring at `{target}`"
+            ));
+        }
         if workflow::read_path(template, target).is_none()
             && !workflow::input_declared_in_object_info(object_info, template, target)
         {
@@ -771,6 +1013,11 @@ fn check_param_write(
         }
     }
     for semantic in &semantics {
+        if crate::comfyui::policy::is_image_semantic(semantic) || semantic == "seed" {
+            return Err(format!(
+                "`{key}` targets a reserved input; use top-level images or seed"
+            ));
+        }
         if let Some(problem) = policy.check_value(semantic, raw_value) {
             return Err(format!("`{key}` rejected: {problem}"));
         }
@@ -788,6 +1035,19 @@ fn check_param_write(
         if let Some(problem) = workflow::check_input_bounds(&bounds, &value, target, skip_options) {
             return Err(format!("`{key}` rejected: {problem}"));
         }
+    }
+    for target in &targets {
+        // 仅允许作者逐项声明的同名语义；不因节点上有字段而自动开放，也不接受别名。
+        let field = target.rsplit('.').next().unwrap_or_default();
+        if matches!(field, "sampler_name" | "scheduler")
+            && key == field
+            && policy.control(key).is_some()
+            && policy.exposure_for(key) != crate::comfyui::policy::Exposure::Locked
+            && semantics.iter().all(|name| name == key)
+        {
+            continue;
+        }
+        write_guard::check_target(None, target, param_map, derived)?;
     }
     Ok(())
 }
@@ -844,6 +1104,12 @@ fn validate_top_level_writes(
             }
         }
         for path in paths {
+            write_guard::check_target(Some(*semantic), path, param_map, derived)?;
+            if *explicit && workflow::is_link_target(template, path) {
+                return Err(format!(
+                    "`{semantic}` cannot alter workflow wiring at `{path}`"
+                ));
+            }
             let Some(bounds) = workflow::input_bounds(object_info, template, path) else {
                 continue;
             };
@@ -895,6 +1161,7 @@ struct ComfyRequestSummary {
     applied: Vec<Value>,
     diff: Vec<Value>,
     reference_slots: Vec<Value>,
+    outputs: Vec<workflow::OutputImage>,
 }
 
 /// 单个请求：构建图 → 预检 → 上传参考图 → 提交 → 轮询 → 取图。
@@ -923,10 +1190,8 @@ async fn run_comfyui_request(
     policy: &ControlPolicy,
     // 显式接受的布局 box 越界（默认 false：拒绝提交）。
     allow_layout_overflow: bool,
-    // 模型项 taskContract 是否已显式声明图片输出。
-    declared_image_output: bool,
-    // 模型项 taskContract.inputs：多参考图的角色声明。
-    declared_input_roles: Option<&Value>,
+    execution: Option<&profile_runtime::Execution<'_>>,
+    receipt: &mut RunReceipt,
     // 用户是否**显式**在 paramMap 里声明了参考图槽位（image / image2 / …）：
     // 只有全部槽位都来自 paramMap 才放开多图，否则保守按 1 张处理。
     explicit_image_slots: bool,
@@ -978,7 +1243,11 @@ async fn run_comfyui_request(
         .and_then(|text| serde_json::from_str::<Value>(&text).ok());
     // 锁定语义：`paramMap` 空数组关闭的语义，以及 agentControls / 默认 exposure
     // 为 locked 的语义，其目标路径禁止被任何别名直写。只藏起语义名不够。
-    let derived = crate::comfyui::convert::semantic_param_map(template);
+    let scope = match execution {
+        Some(execution) => execution.scope(template, object_info.as_ref())?,
+        None => crate::comfyui::profile::WorkflowScope::new(template, object_info.as_ref(), None),
+    };
+    let derived = crate::comfyui::convert::scoped_param_map(&scope);
     // 锁集合由调用方基于**原始映射**传进来：这里可能已经是裁剪后的
     // effective map，重算会丢失被锁语义的显式重映射目标。
     // R3：顶层参数与 `params` 必须走同一套策略 + 技术边界（节点 `/object_info`
@@ -986,14 +1255,22 @@ async fn run_comfyui_request(
     // 显式值才应用 `agentControls` 的 min/max/options（随机 seed / 默认尺寸
     // 属于引擎隐式值，不能用策略范围去拒绝模板默认）。
     let top_level_writes: [(&str, Value, bool); 5] = [
-        ("prompt", json!(prompt), true),
+        (
+            "prompt",
+            if prompt.trim().is_empty() {
+                Value::Null
+            } else {
+                json!(prompt)
+            },
+            !prompt.trim().is_empty(),
+        ),
         (
             "seed",
             seed.map(Value::from).unwrap_or(Value::Null),
             seed.is_some(),
         ),
-        ("width", json!(width), explicit_size),
-        ("height", json!(height), explicit_size),
+        ("width", json!(sync_size.then_some(width)), explicit_size),
+        ("height", json!(sync_size.then_some(height)), explicit_size),
         (
             "negative",
             negative.map(Value::from).unwrap_or(Value::Null),
@@ -1023,7 +1300,7 @@ async fn run_comfyui_request(
                 raw_value,
                 param_map,
                 &derived,
-                &locked_paths,
+                locked_paths,
                 object_info.as_ref(),
                 template,
                 policy,
@@ -1031,30 +1308,29 @@ async fn run_comfyui_request(
             .map_err(|message| Error::new(napi::Status::InvalidArg, message))?;
         }
     }
-    let request_contract = contract::derive_contract_with_policy(
+    let request_contract = contract::derive_scoped_contract(
         template,
+        &scope,
         object_info.as_ref(),
         Some(param_map),
         Some(policy),
     );
-    let param_problems =
-        contract::validate_params(param_map, Some(&request_contract), extra_params);
-    if !param_problems.is_empty() {
-        return Err(generic_error(format!(
-            "ComfyUI params rejected before submit: {}",
-            param_problems.join(" | ")
-        )));
-    }
+    profile_runtime::validate_params(param_map, &request_contract, extra_params)?;
 
     // 提交前识别输出家族：只有确认是图片输出才允许走 imagegen 结果管线。
     // `taskContract` 只能为「完全无法识别」放行；已知视频/音频/混合输出绝不能
     // 因为声明 adapter=image 而绕过（结构化状态，不靠错误文本判断）。
-    match workflow::classify_output_family_with_info(template, object_info.as_ref()) {
+    let node_ids = execution.map(|e| e.node_ids.as_slice()).unwrap_or_default();
+    let output_graph = if node_ids.is_empty() {
+        template
+    } else {
+        scope.graph.as_ref()
+    };
+    match workflow::classify_output_family_with_info(output_graph, object_info.as_ref()) {
         Ok(()) => {}
         Err(
-            workflow::OutputFamilyIssue::NoTerminal
-            | workflow::OutputFamilyIssue::Unconfirmed(_),
-        ) if declared_image_output => {
+            workflow::OutputFamilyIssue::NoTerminal | workflow::OutputFamilyIssue::Unconfirmed(_),
+        ) if execution.is_some_and(|e| e.image_output) => {
             // 用户明确声明这是图片适配器、但无法从节点清单确认：允许，并在
             // history 结果阶段仍按 images[] 收集。
         }
@@ -1064,23 +1340,49 @@ async fn run_comfyui_request(
     }
     // 多参考图角色不明时拒绝：不能按节点 ID 顺序猜 base / mask / control。
     workflow::ensure_reference_roles(
-        template,
+        &scope.graph,
         explicit_image_slots,
         request_images.len(),
-        declared_input_roles,
+        execution.and_then(|e| e.inputs),
     )
     .map_err(|message| Error::new(napi::Status::InvalidArg, message))?;
-    let prepared = workflow::prepare_graph(
-        template,
+    // 预检、注入和 /prompt 使用同一张图；显式选择输出时不执行其他终点分支。
+    // 调用方所有显式写入已通过原策略。仅构图时合入已单独验证的固定值；
+    // 它们不属于 requested/applied/diff，也不能影响上传和后续权限判定。
+    let fixed = execution
+        .map(|e| &e.fixed_defaults)
+        .filter(|m| !m.is_empty());
+    let mut graph_locks = std::borrow::Cow::Borrowed(locked_paths);
+    let mut graph_params = extra_params.map(std::borrow::Cow::Borrowed);
+    if let Some(defaults) = fixed {
+        let values = graph_params
+            .get_or_insert_with(|| std::borrow::Cow::Owned(serde_json::Map::new()))
+            .to_mut();
+        for (key, value) in defaults {
+            values.insert(key.clone(), value.clone());
+            for path in &param_map[key] {
+                graph_locks
+                    .to_mut()
+                    .remove(&workflow::normalize_path(path).to_ascii_lowercase());
+            }
+        }
+    }
+    let size_mode = if sync_size {
+        workflow::SizeMode::NodesAndLayout
+    } else {
+        workflow::SizeMode::Template
+    };
+    let prepared = workflow::prepare_graph_with_size_mode(
+        output_graph,
         param_map,
         prompt,
         negative,
         width,
         height,
         seed,
-        extra_params,
-        sync_size,
-        &locked_paths,
+        graph_params.as_deref(),
+        size_mode,
+        &graph_locks,
     );
     // resolve 阶段的默认尺寸可能因为 width/height 映射被关闭/锁定而与
     // 最终图不同：用注入后的有效尺寸再查一次预算。
@@ -1088,10 +1390,40 @@ async fn run_comfyui_request(
         workflow::ensure_pixel_budget(width, height)
             .map_err(|message| Error::new(napi::Status::InvalidArg, message))?;
     }
+    // 多阶段无统一尺寸时逐节点核验预算，不能以首个目标替代其他阶段。
+    if !sync_size {
+        for path in read_param_map.get("width").into_iter().flatten() {
+            let Some((node, _)) = path.split_once('.') else {
+                continue;
+            };
+            let Some(w) = workflow::read_path(&prepared.graph, path).and_then(Value::as_u64) else {
+                continue;
+            };
+            for h_path in read_param_map
+                .get("height")
+                .into_iter()
+                .flatten()
+                .filter(|p| p.split_once('.').is_some_and(|(id, _)| id == node))
+            {
+                if let Some(h) =
+                    workflow::read_path(&prepared.graph, h_path).and_then(Value::as_u64)
+                {
+                    workflow::ensure_pixel_budget(w, h).map_err(profile_runtime::invalid)?;
+                }
+            }
+        }
+    }
     let layout_overflow = prepared.layout_overflow.clone();
     let mut graph = prepared.graph;
     let mut injected = prepared.injected;
     let mut warnings = prepared.warnings;
+    if param_map.get("cfg").is_some_and(|paths| {
+        paths
+            .iter()
+            .any(|path| locked_paths.contains(&workflow::normalize_path(path).to_ascii_lowercase()))
+    }) {
+        warnings.retain(|message| message != workflow::CFG_ONE_WARNING);
+    }
     // 布局 box 越界默认拒绝：缩小画布后继续执行可能裁切/构图错误。
     if let Some(overflow) = layout_overflow.as_ref() {
         if !allow_layout_overflow {
@@ -1108,6 +1440,8 @@ async fn run_comfyui_request(
     if !explicit_size && sync_size {
         warnings.extend(size_warning_messages(param_map, width, height));
     }
+    write_guard::verify_prompt(prompt, &scope.graph, &graph, param_map, &injected)
+        .map_err(profile_runtime::invalid)?;
     // 尺寸解析通过不代表真的写进图：paramMap 关闭（`width: []`）、路径拼错或
     // 目标输入不存在时，注入会静默跳过并继续按模板尺寸执行。**显式**请求必须
     // 拒绝；默认尺寸写不进时只保留 prepare_graph 的告警（放大类工作流本来
@@ -1157,7 +1491,7 @@ async fn run_comfyui_request(
                 };
                 // 用户明确给了参考图却没有落点：静默跳过会让模型以为图已生效。
                 // 提交前失败，让调用方补 paramMap 或去掉多余的图。
-                return Err(generic_error(format!(
+                return Err(profile_runtime::invalid(format!(
                     "reference image #{} was provided but the workflow has no `{semantic}` slot. Add an explicit paramMap entry (\"{semantic}\": \"<node>.<input>\") or remove the image.",
                     index + 1
                 )));
@@ -1165,16 +1499,20 @@ async fn run_comfyui_request(
             // 上传前确认每个落点都真实存在，且不同请求不能共用同一落点：
             // 两个槽位都连到同一个 LoadImage 时，后一张会静默覆盖前一张。
             for path in &paths {
-                if workflow::read_path(&graph, path).is_none() {
-                    return Err(generic_error(format!(
-                        "reference image #{} maps to `{path}`, which does not exist in the workflow",
+                write_guard::check_target(None, path, param_map, &derived)
+                    .map_err(profile_runtime::invalid)?;
+                if injected.contains(&workflow::normalize_path(path).to_ascii_lowercase())
+                    || !workflow::read_path(&graph, path).is_some_and(Value::is_string)
+                {
+                    return Err(profile_runtime::invalid(format!(
+                        "reference image #{} maps to `{path}`, which is not a free filename input",
                         index + 1
                     )));
                 }
                 // 参考图是显式写入：目标被任何别名锁定时必须拒绝，不能靠
                 // `set_value` 的静默跳过（那会留下模板旧图）。
                 if locked_paths.contains(&workflow::normalize_path(path).to_ascii_lowercase()) {
-                    return Err(generic_error(format!(
+                    return Err(profile_runtime::invalid(format!(
                         "reference image #{} targets `{path}`, which is locked for this workflow",
                         index + 1
                     )));
@@ -1182,7 +1520,7 @@ async fn run_comfyui_request(
                 // 用归一化路径作为 key：`5.image` 与 `5.inputs.image`
                 // 写入同一个输入，必须视为同一个目标。
                 if let Some(previous) = used_paths.insert(workflow::normalize_path(path), index) {
-                    return Err(generic_error(format!(
+                    return Err(profile_runtime::invalid(format!(
                         "reference image #{} and #{} both map to `{path}`; the workflow cannot hold two different images in one slot",
                         previous + 1,
                         index + 1
@@ -1202,7 +1540,7 @@ async fn run_comfyui_request(
                 &mut warnings,
             );
             if written.len() < paths.len() {
-                return Err(generic_error(format!(
+                return Err(profile_runtime::invalid(format!(
                     "reference image #{} could not be written to all mapped inputs ({} of {}); the workflow would run with the template's old image",
                     index + 1,
                     written.len(),
@@ -1217,6 +1555,23 @@ async fn run_comfyui_request(
     // 保留模板值 —— 三者都只有最终图能如实反映。读取用原始映射（含被锁
     // 语义的重映射目标），不能用已裁剪的写入映射。
     let mut effective = effective_params(&graph, read_param_map, &derived);
+    if let Some(map) = effective.as_object_mut() {
+        // steps/cfg 也可能是固定预设参数；不能通过摘要或同目标别名回显。
+        for name in ["steps", "cfg"] {
+            if read_param_map
+                .get(name)
+                .filter(|v| !v.is_empty())
+                .or_else(|| derived.get(name))
+                .is_some_and(|paths| {
+                    paths.iter().any(|path| {
+                        locked_paths.contains(&workflow::normalize_path(path).to_ascii_lowercase())
+                    })
+                })
+            {
+                map.remove(name);
+            }
+        }
+    }
     // 省略 seed 时图里读到的是模板值：标明来源，避免调用方把模板 seed
     // 误当成「本次请求的 seed」。
     if effective.get("seed").is_some() {
@@ -1246,12 +1601,20 @@ async fn run_comfyui_request(
             })
         })
         .collect();
-    let summary = ComfyRequestSummary {
+    let mut requested = requested.clone();
+    if !prompt.trim().is_empty() {
+        requested["prompt"] = json!(prompt);
+    }
+    if let Some(seed) = seed {
+        requested["seed"] = receipt::js_seed(seed);
+    }
+    let mut summary = ComfyRequestSummary {
         effective,
-        requested: requested.clone(),
+        requested,
         applied,
         diff: extra_diff,
         reference_slots,
+        outputs: Vec::new(),
     };
 
     // --- b. 提交前预检：缺节点 / 断链 / 缺必填连线输入，就地失败 ---
@@ -1276,8 +1639,10 @@ async fn run_comfyui_request(
     }
     // 提交前武装：即使 ComfyUI 已受理但响应丢失，守卫也能按 client_id 找回。
     let mut cleanup_guard = ComfyCleanupGuard::new(client, client_id);
+    receipt.cleanup = CleanupOutcome::Unknown;
     let prompt_id = client.submit_prompt(&graph, client_id).await?;
     cleanup_guard.set_prompt_id(&prompt_id);
+    receipt.submitted(&prompt_id, &summary);
     // --- d. 轮询 history（可被用户取消） ---
     let media = match wait_comfyui_history(
         client,
@@ -1286,6 +1651,7 @@ async fn run_comfyui_request(
         timeout_secs,
         cancel_token.as_ref(),
         runtime_cancel,
+        node_ids,
     )
     .await
     {
@@ -1294,6 +1660,7 @@ async fn run_comfyui_request(
             // 只清理自己提交的 prompt：排队中删队列，运行中定向取消。
             // 查询失败不构成全局中断的理由（那会误伤别人的任务）。
             let cleanup = cleanup_comfyui_task(client, Some(&prompt_id), client_id).await;
+            receipt.cleanup = cleanup;
             cleanup_guard.disarm();
             return Err(generic_error(format!(
                 // 用 reason 而不是 Display：后者是 "{status:?}, {reason}"，层层包装后
@@ -1304,54 +1671,30 @@ async fn run_comfyui_request(
             )));
         }
     };
+    cleanup_guard.disarm();
+    receipt.cleanup = CleanupOutcome::AlreadyFinished;
     if media.used_preview {
-        warnings.push(
-            "workflow has no SaveImage node; returned PreviewImage (temp) files instead"
-                .to_string(),
-        );
+        warnings.push("returned selected PreviewImage (temp) files".to_string());
     }
-    if media.from_gifs_key {
-        warnings.push(
-            "workflow wrote its animation to the `gifs` key (VideoHelperSuite); collected it as an image"
-                .to_string(),
-        );
-    }
-    // 视频不回传：只报文件名，别把 mp4 当 PNG 塞给 UI。
-    let video_names = media
-        .videos
-        .iter()
-        .filter_map(|reference| reference.get("filename").and_then(Value::as_str))
-        .collect::<Vec<_>>();
-    if !video_names.is_empty() {
+    if !media.videos.is_empty() {
         warnings.push(format!(
-            "workflow also produced {} video file(s) ({}); video output is not downloaded by this version — open it from ComfyUI's output folder",
-            video_names.len(),
-            video_names.join(", ")
+            "{} video file(s) skipped; video download is not supported",
+            media.videos.len()
         ));
     }
     if media.images.is_empty() {
-        cleanup_guard.disarm();
-        let mut message = if video_names.is_empty() {
-            format!(
-                "ComfyUI workflow finished (prompt_id={prompt_id}) without any image output; make sure the workflow contains a SaveImage / PreviewImage node."
-            )
-        } else {
-            format!(
-                "ComfyUI workflow finished (prompt_id={prompt_id}) but produced only video output ({}); \
-                 this version returns images only, so open the video from ComfyUI's output folder.",
-                video_names.join(", ")
-            )
-        };
-        if !warnings.is_empty() {
-            message.push_str(&format!(" Warnings: {}", warnings.join(" | ")));
-        }
-        return Err(generic_error(message));
+        return Err(generic_error(format!("ComfyUI workflow finished without image output (prompt_id={prompt_id}); this provider does not download video")));
     }
     let references = &media.images;
 
     // --- e. 取图 ---
     let mut blocks = Vec::with_capacity(references.len());
-    for reference in references {
+    for (reference, node) in references.iter().zip(&media.image_nodes) {
+        if user_cancelled(cancel_token.as_ref(), runtime_cancel) {
+            return Err(generic_error(
+                "ComfyUI cancelled during download".to_string(),
+            ));
+        }
         let filename = reference
             .get("filename")
             .and_then(Value::as_str)
@@ -1369,9 +1712,22 @@ async fn run_comfyui_request(
             .filter(|value| !value.is_empty())
             .unwrap_or("output");
         let bytes = client.view_image(filename, subfolder, kind).await?;
-        blocks.push(workflow::image_block(&bytes, filename));
+        let preview = kind == "temp"
+            || graph[node.as_str()]["class_type"]
+                .as_str()
+                .is_some_and(|class| class.to_ascii_lowercase().contains("preview"));
+        let Some((output, block)) = workflow::OutputImage::decode(&bytes, node, preview) else {
+            warnings.push("ignored non-image or unsupported ComfyUI output".into());
+            continue;
+        };
+        summary.outputs.push(output);
+        blocks.push(block);
     }
-    cleanup_guard.disarm();
+    if blocks.is_empty() {
+        return Err(generic_error(
+            "ComfyUI returned no recognized image data".to_string(),
+        ));
+    }
     Ok((blocks, warnings, summary))
 }
 
@@ -1404,7 +1760,7 @@ fn effective_params(
         // seed 超出 JS Number 安全整数（2^53-1）时前端会丢位：用十进制字符串
         // 传递，前端同时兼容旧后端的数字形式。
         let serialized = match (semantic, value.as_u64()) {
-            ("seed", Some(raw)) if raw > 9_007_199_254_740_991 => json!(raw.to_string()),
+            ("seed", Some(raw)) => receipt::js_seed(raw),
             _ => value.clone(),
         };
         summary.insert(semantic.to_string(), serialized);
@@ -1417,7 +1773,7 @@ fn effective_params(
 /// 返回 `(applied, diff)`：
 /// - `applied`：真正写进图（或因值相同而由顶层参数写入）的条目；
 /// - `diff`：请求了但没写进去 / 被顶层参数抢占 / 目标被连线接管的条目。
-/// 读不到值的一律不标成「生效」。
+///   读不到值的一律不标成「生效」。
 fn applied_workflow_params(
     graph: &Value,
     param_map: &HashMap<String, Vec<String>>,
@@ -1455,7 +1811,7 @@ fn applied_workflow_params(
             }
             let normalized_path = workflow::normalize_path(target).to_ascii_lowercase();
             let actual = workflow::read_path(graph, target);
-            if injected.iter().any(|path| *path == normalized_path) {
+            if injected.contains(&normalized_path) {
                 // 顶层参数也写了同一目标：只有值一致才算 params 生效。
                 if actual == Some(&expected) {
                     written = actual.cloned();
@@ -1557,12 +1913,9 @@ fn container_covers(expected: &Value, actual: &Value) -> bool {
         }
         (Value::Array(expected_items), Value::Array(actual_items)) => {
             expected_items.len() == actual_items.len()
-                && expected_items
-                    .iter()
-                    .zip(actual_items.iter())
-                    .all(|(expected_item, actual_item)| {
-                        container_covers(expected_item, actual_item)
-                    })
+                && expected_items.iter().zip(actual_items.iter()).all(
+                    |(expected_item, actual_item)| container_covers(expected_item, actual_item),
+                )
         }
         (Value::Number(expected_number), Value::Number(actual_number)) => {
             match (expected_number.as_f64(), actual_number.as_f64()) {
@@ -1653,10 +2006,13 @@ fn user_cancelled(
             .unwrap_or(false)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum CleanupOutcome {
+    #[default]
+    NotSubmitted,
+    AlreadyFinished,
     RemovedFromQueue,
-    /// 运行中被**定向**取消（`/api/jobs/{id}/cancel`），GPU 已释放。
+    /// 引擎已受理定向取消，不推断 GPU 状态。
     Interrupted,
     LeftRunning,
     Absent,
@@ -1665,14 +2021,24 @@ enum CleanupOutcome {
 }
 
 impl CleanupOutcome {
+    fn code(self) -> &'static str {
+        match self {
+            Self::RemovedFromQueue => "removedFromQueue",
+            Self::Interrupted => "interrupted",
+            Self::NotSubmitted => "notSubmitted",
+            Self::AlreadyFinished => "alreadyFinished",
+            Self::LeftRunning => "engineStillRunning",
+            Self::Absent | Self::Failed | Self::Unknown => "unknown",
+        }
+    }
     fn as_str(self) -> &'static str {
         match self {
+            Self::NotSubmitted => "current request not submitted",
+            Self::AlreadyFinished => "engine history confirmed completion",
             Self::RemovedFromQueue => "removed from queue",
             Self::Interrupted => "interrupted (targeted cancel accepted by the engine)",
-            Self::LeftRunning => {
-                "engine still running (this engine has no per-job cancel route; global interrupt was NOT used so other jobs were not touched)"
-            }
-            Self::Absent => "not in queue (already finished or unknown)",
+            Self::LeftRunning => "engine still running; global interrupt was NOT used",
+            Self::Absent => "not in queue; cleanup state unknown",
             Self::Failed => "cleanup request failed",
             Self::Unknown => "cleanup state unknown (queue query failed)",
         }
@@ -1768,8 +2134,8 @@ async fn cleanup_comfyui_task(
         }
     };
 
-    if let Some(entry) = pending.iter().find(|entry| is_mine(*entry)) {
-        let Some(actual_id) = queue_prompt_id(*entry) else {
+    if let Some(entry) = pending.iter().find(|entry| is_mine(entry)) {
+        let Some(actual_id) = queue_prompt_id(entry) else {
             return CleanupOutcome::Failed;
         };
         if client.queue_delete(&[actual_id.to_string()]).await.is_err() {
@@ -1778,6 +2144,12 @@ async fn cleanup_comfyui_task(
         // 删除后复查：如果它已经开始运行，删除请求成功也不算真的删掉。
         return match client.queue().await {
             Ok(after) => {
+                if !["queue_pending", "queue_running"]
+                    .iter()
+                    .all(|key| after.get(*key).is_some_and(Value::is_array))
+                {
+                    return CleanupOutcome::Unknown;
+                }
                 let still_pending = after
                     .get("queue_pending")
                     .and_then(Value::as_array)
@@ -1808,17 +2180,17 @@ async fn cleanup_comfyui_task(
         };
     }
 
-    if let Some(entry) = running.iter().find(|entry| is_mine(*entry)) {
+    if let Some(entry) = running.iter().find(|entry| is_mine(entry)) {
         // 定向取消：只解决「这条任务」，不会动引擎里其它人的工作。
-        let Some(actual_id) = queue_prompt_id(*entry).or(prompt_id) else {
+        let Some(actual_id) = queue_prompt_id(entry).or(prompt_id) else {
             return CleanupOutcome::LeftRunning;
         };
         return match client.cancel_job(actual_id).await {
-            Ok(crate::comfyui::client::CancelJobOutcome::Cancelled) => {
-                CleanupOutcome::Interrupted
+            Ok(crate::comfyui::client::CancelJobOutcome::Cancelled) => CleanupOutcome::Interrupted,
+            // no-op 不能单独证明完成；必须有该 prompt 的终态 history。
+            Ok(crate::comfyui::client::CancelJobOutcome::NoOp) => {
+                check_finished(client, actual_id).await
             }
-            // id 已知但已是终态：前一刻刚跑完，等价于「不在队列里」。
-            Ok(crate::comfyui::client::CancelJobOutcome::NoOp) => CleanupOutcome::Absent,
             // 老引擎没有单任务取消路由：如实报告仍在运行，不升级成全局中断。
             Ok(crate::comfyui::client::CancelJobOutcome::Unsupported) => {
                 CleanupOutcome::LeftRunning
@@ -1826,7 +2198,47 @@ async fn cleanup_comfyui_task(
             Err(_) => CleanupOutcome::Failed,
         };
     }
-    CleanupOutcome::Absent
+    match prompt_id {
+        Some(id) => check_finished(client, id).await,
+        None => CleanupOutcome::Absent,
+    }
+}
+
+// 旧引擎可能只有 outputs；空 entry、空 outputs、未完成状态都不是完成证据。
+fn history_finished(entry: &Value) -> bool {
+    if let Some(status) = entry.get("status") {
+        return match status.get("completed").and_then(Value::as_bool) {
+            Some(done) => done && workflow::entry_error(entry).is_none(),
+            None => status.get("status_str").and_then(Value::as_str) == Some("success"),
+        };
+    }
+    entry
+        .get("outputs")
+        .and_then(Value::as_object)
+        .is_some_and(|nodes| {
+            nodes.values().any(|node| {
+                ["images", "gifs"].iter().any(|key| {
+                    node.get(*key)
+                        .and_then(Value::as_array)
+                        .is_some_and(|files| {
+                            files.iter().any(|file| {
+                                file.get("filename")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|name| !name.trim().is_empty())
+                            })
+                        })
+                })
+            })
+        })
+}
+
+async fn check_finished(client: &ComfyUiClient, prompt_id: &str) -> CleanupOutcome {
+    match client.history(prompt_id).await {
+        Ok(history) if history.get(prompt_id).is_some_and(history_finished) => {
+            CleanupOutcome::AlreadyFinished
+        }
+        _ => CleanupOutcome::Absent,
+    }
 }
 
 /// `/queue` 条目是 `[number, prompt_id, prompt, extra_data, outputs_to_execute]`。
@@ -1868,6 +2280,7 @@ async fn wait_comfyui_history(
     timeout_secs: Option<u64>,
     cancel_token: Option<&CancellationToken>,
     runtime_token: Option<&CancellationToken>,
+    node_ids: &[String],
 ) -> napi::Result<workflow::OutputMedia> {
     let total = Duration::from_secs(
         timeout_secs
@@ -1912,11 +2325,14 @@ async fn wait_comfyui_history(
         // 完成后的 entry 形如 {outputs: {...}, status: {status_str: "success", completed: true}}；
         // 未完成时 /history 里根本看不到该 prompt_id。
         if let Some(entry) = body.get(prompt_id) {
-            if entry.get("outputs").is_some() || entry.get("status").is_some() {
+            if history_finished(entry) || workflow::entry_error(entry).is_some() {
                 if let Some(error) = workflow::entry_error(entry) {
                     return Err(generic_error(format!("ComfyUI workflow failed: {error}")));
                 }
-                return Ok(workflow::collect_output_media(entry.get("outputs")));
+                return Ok(workflow::collect_selected_media(
+                    entry.get("outputs"),
+                    node_ids,
+                ));
             }
         }
 
@@ -1949,6 +2365,10 @@ async fn wait_comfyui_history(
         tokio::time::sleep(POLL_INTERVAL).await;
     }
 }
+
+#[cfg(test)]
+#[path = "comfy_http_cases.rs"]
+mod http_cases;
 
 #[cfg(test)]
 mod tests {
@@ -1984,8 +2404,59 @@ mod tests {
         );
     }
 
-    /// 任务既不在 history 又不在队列时，等待阶段要能立刻判定「丢了」，
-    /// 而不是干等到超时。这里覆盖队列侧判据（running / pending / client_id）。
+    /// 取消不能把缺少 history 或队列记录解释为已完成。
+    #[test]
+    fn cleanup_codes_require_finish_evidence() {
+        for outcome in [
+            CleanupOutcome::Unknown,
+            CleanupOutcome::Absent,
+            CleanupOutcome::Failed,
+        ] {
+            assert_eq!(outcome.code(), "unknown");
+        }
+        assert_eq!(RunReceipt::default().cleanup.code(), "notSubmitted");
+        assert_eq!(CleanupOutcome::LeftRunning.code(), "engineStillRunning");
+        assert_eq!(CleanupOutcome::Interrupted.code(), "interrupted");
+        assert_eq!(CleanupOutcome::RemovedFromQueue.code(), "removedFromQueue");
+        assert_eq!(CleanupOutcome::AlreadyFinished.code(), "alreadyFinished");
+        for entry in [
+            json!({}),
+            json!({"outputs":{}}),
+            json!({"status":{"completed":false}}),
+            json!({"status":{"status_str":"error"}}),
+        ] {
+            assert!(!history_finished(&entry));
+        }
+        assert!(history_finished(
+            &json!({"status":{"completed":true,"status_str":"success"}})
+        ));
+    }
+
+    #[test]
+    fn artifacts_only_project_output_identity_and_mime() {
+        let mut receipt = RunReceipt::default();
+        let output = |node, preview| {
+            workflow::OutputImage::decode(b"\x89PNG\r\n\x1a\n", node, preview)
+                .unwrap()
+                .0
+        };
+        receipt.prompt_ids.push("p1".into());
+        receipt.record_outputs(0, &[output("8", true), output("9", false)]);
+        receipt.prompt_ids.push("p3".into());
+        receipt.record_outputs(2, &[output("private/name", false)]);
+        assert_eq!(receipt.artifacts[0]["role"], "preview");
+        assert_eq!(
+            receipt.artifacts[1],
+            json!({"promptId":"p1","nodeId":"9","requestIndex":0,
+            "outputIndex":1,"contentIndex":1,"mimeType":"image/png","kind":"image","role":"final"})
+        );
+        assert_eq!(receipt.artifacts[2]["promptId"], "p3");
+        assert_eq!(receipt.artifacts[2]["contentIndex"], 2);
+        assert_eq!(receipt.artifacts[2]["requestIndex"], 2);
+        assert_eq!(receipt.artifacts[2]["outputIndex"], 0);
+        assert!(!json!(receipt.artifacts).to_string().contains("private"));
+    }
+
     #[test]
     fn queue_tracking_detects_running_and_pending_by_prompt_or_client() {
         let queue = json!({
@@ -2043,8 +2514,7 @@ mod tests {
                 "items": [{ "box": [100, 100, 700, 900], "caption": "a boat", "label": "object" }]
             }
         });
-        let (applied, diff) =
-            applied_workflow_params(&graph, &map, extra.as_object(), &[], &[]);
+        let (applied, diff) = applied_workflow_params(&graph, &map, extra.as_object(), &[], &[]);
 
         assert!(
             diff.is_empty(),
@@ -2083,8 +2553,7 @@ mod tests {
                 .into_iter()
                 .collect();
         let extra = json!({ "layout": { "height": 1024, "width": 1024 } });
-        let (applied, diff) =
-            applied_workflow_params(&graph, &map, extra.as_object(), &[], &[]);
+        let (applied, diff) = applied_workflow_params(&graph, &map, extra.as_object(), &[], &[]);
 
         assert!(diff.is_empty());
         assert_eq!(applied.len(), 1);
@@ -2299,7 +2768,7 @@ mod tests {
         map
     }
 
-    fn policy(value: Value) -> ControlPolicy {
+    pub(super) fn policy(value: Value) -> ControlPolicy {
         ControlPolicy::from_json(Some(&value)).expect("valid policy")
     }
 
@@ -2392,7 +2861,7 @@ mod tests {
         assert!(error.contains("must be <= 10000"), "{error}");
         let error = write_error("5.width", json!(1023), &map, &default_policy);
         assert!(error.contains("align to step 8"), "{error}");
-        // 对齐的显式尺寸通过。
+        // 对齐的尺寸仍须走顶层 size，点号键不能绕过尺寸所有权。
         let derived = derived();
         let locked = locked_targets(&default_policy, &map, &derived);
         assert!(check_param_write(
@@ -2405,7 +2874,7 @@ mod tests {
             &template(),
             &default_policy,
         )
-        .is_ok());
+        .is_err());
     }
 
     /// 已映射语义与合法点号键正常放行（不能把拒绝做成无差别伤害）。
@@ -2422,8 +2891,9 @@ mod tests {
             ("prompt", json!("cat")),
             ("steps", json!(30)),
             ("3.steps", json!(30)),
+            ("sampler_name", json!("euler")),
             ("6.text", json!("dog")),
-            ("3.sampler_name", json!("euler")),
+            ("3.cfg", json!(6.0)),
         ] {
             assert!(
                 check_param_write(
@@ -2633,7 +3103,7 @@ mod tests {
     use std::sync::Arc;
 
     /// 隔离夹具：标准 SD 节点，不碰真实 Anima 配置，`cfg` 由测试自己开放/锁定。
-    fn isolated_template() -> Value {
+    pub(super) fn isolated_template() -> Value {
         json!({
             "1": { "class_type": "CheckpointLoaderSimple", "inputs": { "ckpt_name": "mock-model.safetensors" } },
             "2": { "class_type": "CLIPTextEncode", "inputs": { "text": "template positive", "clip": ["1", 1] } },
@@ -2649,7 +3119,7 @@ mod tests {
         })
     }
 
-    fn isolated_param_map() -> HashMap<String, Vec<String>> {
+    pub(super) fn isolated_param_map() -> HashMap<String, Vec<String>> {
         [
             ("prompt", "2.text"),
             ("negative", "3.text"),
@@ -2665,7 +3135,7 @@ mod tests {
     }
 
     /// 假 ComfyUI 的节点声明：够 `validate_graph` 通过，并给 cfg 声明技术边界。
-    fn isolated_object_info() -> Value {
+    pub(super) fn isolated_object_info() -> Value {
         json!({
             "CheckpointLoaderSimple": {
                 "input": { "required": { "ckpt_name": [["mock-model.safetensors"]] } },
@@ -2756,8 +3226,8 @@ mod tests {
     }
 
     /// 极简假 ComfyUI：记录每一次 `POST /prompt` 的请求体，足够跑完整提交链路。
-    struct MockComfy {
-        base_url: String,
+    pub(super) struct MockComfy {
+        pub(super) base_url: String,
         addr: String,
         posts: Arc<Mutex<Vec<String>>>,
         stop: Arc<AtomicBool>,
@@ -2765,13 +3235,20 @@ mod tests {
     }
 
     impl MockComfy {
-        fn start() -> Self {
+        pub(super) fn start() -> Self {
             Self::start_with_object_info(isolated_object_info())
         }
 
         /// 用指定的节点声明起服务：不同工作流需要各自可用的 `object_info`
         /// （预检按 class_type 校验，缺一个就判不可提交）。
         fn start_with_object_info(object_info: Value) -> Self {
+            Self::with_outputs(
+                object_info,
+                json!({"7":{"images":[{"filename":"mock.png","subfolder":"","type":"output"}]}}),
+            )
+        }
+
+        pub(super) fn with_outputs(object_info: Value, outputs: Value) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock comfy");
             let addr = listener.local_addr().expect("mock addr").to_string();
             let base_url = format!("http://{addr}");
@@ -2788,7 +3265,13 @@ mod tests {
                     let (method, path, body) = read_http_request(&mut stream);
                     // 二进制端点单独处理，避免按 JSON 回。
                     if path.starts_with("/view") {
-                        let bytes: &[u8] = b"\x89PNG\r\n\x1a\n";
+                        let bytes: &[u8] = if path.contains("spoof.png") {
+                            b"....ftypmp42"
+                        } else if path.contains("animated.png") {
+                            b"RIFF\x16\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                        } else {
+                            b"\x89PNG\r\n\x1a\n"
+                        };
                         let head = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             bytes.len()
@@ -2804,7 +3287,7 @@ mod tests {
                         posts_for_thread.lock().unwrap().push(body);
                         r#"{"prompt_id":"mock-prompt-1","number":1}"#.to_string()
                     } else if path.starts_with("/history/mock-prompt-1") {
-                        r#"{"mock-prompt-1":{"outputs":{"7":{"images":[{"filename":"mock.png","subfolder":"","type":"output"}]}},"status":{"status_str":"success","completed":true}}}"#.to_string()
+                        json!({"mock-prompt-1":{"outputs":outputs,"status":{"status_str":"success","completed":true}}}).to_string()
                     } else {
                         "{}".to_string()
                     };
@@ -2826,12 +3309,12 @@ mod tests {
             }
         }
 
-        fn prompt_count(&self) -> usize {
+        pub(super) fn prompt_count(&self) -> usize {
             self.posts.lock().unwrap().len()
         }
 
         /// 最近一次 `POST /prompt` 的请求体，形如 `{ "prompt": <graph>, "client_id": ... }`。
-        fn last_prompt_body(&self) -> Value {
+        pub(super) fn last_prompt_body(&self) -> Value {
             self.posts
                 .lock()
                 .unwrap()
@@ -2852,7 +3335,7 @@ mod tests {
         }
     }
 
-    fn test_runtime() -> tokio::runtime::Runtime {
+    pub(super) fn test_runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -2860,7 +3343,7 @@ mod tests {
     }
 
     /// 走真实提交函数（含校验、预检、`POST /prompt`），只把 HTTP 目标换成假服务。
-    async fn run_isolated_request(
+    pub(super) async fn run_isolated_request(
         base_url: &str,
         policy: &ControlPolicy,
         extra: Option<&serde_json::Map<String, Value>>,
@@ -2892,8 +3375,8 @@ mod tests {
             false,
             policy,
             false,
-            false,
             None,
+            &mut RunReceipt::default(),
             false,
             &locked,
             None,
@@ -2902,6 +3385,73 @@ mod tests {
             &requested,
         )
         .await
+    }
+
+    #[test]
+    fn explicit_outputs_prune_unselected_branch_before_http_submit() {
+        let mock = MockComfy::start();
+        let mut template = isolated_template();
+        template["8"] = json!({"class_type":"SaveImage","inputs":{"images":["6",0],"filename_prefix":"unselected"}});
+        let hash = crate::comfyui::profile::workflow_hash(&template);
+        let item: ImageGenModelItem = serde_json::from_value(json!({
+            "model":"demo", "id":"stable-id", "taskContract":{
+                "operation":"t2i", "outputs":{"nodeIds":["7"]},
+                "profile":{"revision":1,"label":"Demo","workflowHash":hash,"ui":{}}
+            }
+        }))
+        .unwrap();
+        let args = json!({"workflowHash":hash,"profileRevision":1,"workflowProfileId":"stable-id"});
+        let exec =
+            profile_runtime::Execution::resolve(&args, Some(&item), &template, [0].into_iter())
+                .unwrap();
+        let map = isolated_param_map();
+        let policy = ControlPolicy::default();
+        let locked = locked_targets(
+            &policy,
+            &map,
+            &crate::comfyui::convert::semantic_param_map(&template),
+        );
+        let mut receipt = RunReceipt::default();
+        test_runtime().block_on(async {
+            let client = ComfyUiClient::new(&mock.base_url, Some(10)).await.unwrap();
+            run_comfyui_request(
+                &client,
+                "mock-profile",
+                &template,
+                &map,
+                "new prompt",
+                None,
+                512,
+                512,
+                None,
+                &[],
+                None,
+                Some(10),
+                None,
+                None,
+                true,
+                false,
+                &policy,
+                false,
+                Some(&exec),
+                &mut receipt,
+                false,
+                &locked,
+                None,
+                false,
+                &map,
+                &args,
+            )
+            .await
+            .unwrap();
+        });
+        assert_eq!(mock.prompt_count(), 1);
+        let body = mock.last_prompt_body();
+        let graph = &body["prompt"];
+        assert!(graph.get("8").is_none());
+        assert_eq!(graph["7"]["inputs"]["images"], json!(["6", 0]));
+        assert_eq!(graph["5"]["inputs"]["seed"], 1);
+        assert_eq!(receipt.prompt_ids, ["mock-prompt-1"]);
     }
 
     /// 省略 `size` 的完整闭环：模型默认尺寸 → 解析 → 提交图两个尺寸落点。
@@ -2917,18 +3467,9 @@ mod tests {
         let template = moss_merge_isolated_template();
         let map = moss_merge_isolated_param_map();
 
-        // --- 1) 与 generate_comfyui 相同的默认尺寸解析 ---
-        // generate_comfyui 把 `sanitize_size(显式请求)` 作为 `resolved` 传给
-        // `resolve_comfy_size`；省略 size 时 resolved 为 None，于是回退到
-        // `configured_default`（模型项 > 渠道）。这正是摘要承诺的取值路径。
-        let model_default: Option<&str> = Some("1536x1024");
-        let channel_default: Option<&str> = None;
-        let configured_default = model_default.or(channel_default);
-        let resolved = crate::servers::imagegen::sanitize_size(None, "", "");
-        assert!(
-            resolved.is_none(),
-            "omitting size must not produce a cleaned explicit value"
-        );
+        // 与 options::resolve_options 一致：清洗模型默认值，而非清洗空请求。
+        let configured_default = Some("1536x1024");
+        let resolved = crate::servers::imagegen::sanitize_size(configured_default, "", "");
         let (width, height, sync_size, _warnings) = crate::comfyui::workflow::resolve_comfy_size(
             None,
             configured_default,
@@ -2942,14 +3483,7 @@ mod tests {
             (1536, 1024),
             "omitting size must resolve to the model default, not the template"
         );
-        // 注意：`sync_size` 在这里是 **false**——`resolve_comfy_size` 只对
-        // 「清洗后的显式/默认值命中」返回 true，纯 configured_default 走的是
-        // template 分支。`sync_size` 只影响布局文档**文本内部**的宽高同步，
-        // 节点输入的注入不受它控制（下面断言的就是这一点）。
-        assert!(
-            !sync_size,
-            "the default-only path keeps sync_size=false; node inputs are still injected"
-        );
+        assert!(sync_size);
 
         // --- 2) 走真实提交路径 ---
         test_runtime()
@@ -3058,9 +3592,9 @@ mod tests {
 
         // --- 1) 生产函数决定尺寸：请求无 size，只给模型项 defaultSize ---
         let (width, height, sync_size, _warnings) = resolve_request_size(
-            None,             // explicit_size：请求里没有 size
-            None,             // ratio_request
-            None,             // sanitized_size
+            None,              // explicit_size：请求里没有 size
+            None,              // ratio_request
+            Some("1536x1024"), // sanitized_size
             Some("1536x1024"), // configured_default：模型项 defaultSize
             "none declared",
             "",
@@ -3072,12 +3606,7 @@ mod tests {
             (1536, 1024),
             "omitting size must resolve to the model default, not the template (1024x1024)"
         );
-        // 纯 configured_default 走模板分支：sync_size=false 只影响布局文档文本内部的
-        // 宽高同步，节点输入的注入不受它控制（下面断言的就是这一点）。
-        assert!(
-            !sync_size,
-            "the default-only path keeps sync_size=false; node inputs are still injected"
-        );
+        assert!(sync_size);
 
         // --- 2) 真实提交路径 ---
         test_runtime()
@@ -3119,10 +3648,10 @@ mod tests {
         let policy = ControlPolicy::default();
 
         let (width, height, sync_size, _warnings) = resolve_request_size(
-            Some("1024x1536"),  // explicit_size
+            Some("1024x1536"), // explicit_size
             None,
-            Some("1024x1536"),  // sanitized_size（未被能力白名单过滤）
-            Some("1536x1024"),  // configured_default
+            Some("1024x1536"), // sanitized_size（未被能力白名单过滤）
+            Some("1536x1024"), // configured_default
             "none declared",
             "",
             template_size(&template, &map),
@@ -3295,8 +3824,8 @@ mod tests {
             false,
             policy,
             false,
-            false,
             None,
+            &mut RunReceipt::default(),
             false,
             &locked,
             None,
@@ -3444,7 +3973,7 @@ mod tests {
     }
 
     /// 一个渠道、两个模型项：默认项锁定 cfg，非默认项开放 cfg 且工作流不同。
-    fn comfy_channel_json(base_url: &str) -> Value {
+    pub(super) fn comfy_channel_json(base_url: &str) -> Value {
         json!({
             "id": "mock-comfy",
             "name": "Mock Comfy",
@@ -3509,8 +4038,8 @@ mod tests {
             false,
             &policy,
             false,
-            false,
             None,
+            &mut RunReceipt::default(),
             false,
             &locked,
             None,

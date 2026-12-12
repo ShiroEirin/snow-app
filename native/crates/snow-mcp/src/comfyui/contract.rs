@@ -14,8 +14,9 @@ use std::collections::HashMap;
 use serde_json::{json, Map, Value};
 
 use super::convert;
-use super::policy::{default_exposure, ControlPolicy, Exposure};
-use super::workflow::RESERVED_EXTRA_KEYS;
+use super::effective::Binding;
+use super::policy::{ControlPolicy, Exposure};
+use super::workflow::{read_path as value_at, RESERVED_EXTRA_KEYS};
 
 /// 一个可被 Agent 传入的语义输入。
 #[derive(Debug, Clone, serde::Serialize)]
@@ -33,6 +34,15 @@ pub struct ContractInput {
     pub node_required: bool,
     /// Agent 是否**必须**提供覆盖值：节点必填且模板里没有可读值。
     pub agent_required: bool,
+    #[serde(skip)]
+    pub(crate) redact_values: bool,
+    pub agent_writable: bool,
+    pub workbench_editable: bool,
+    pub role: Option<String>,
+    pub template_value: Option<Value>,
+    pub preset_value: Option<Value>,
+    pub effective_default: Option<Value>,
+    pub default_source: &'static str,
     /// `basic` / `advanced` / `locked`：该语义是否允许 Agent 修改。
     pub exposure: String,
     /// 落点来源：`builtin`（图推导）或 `paramMap`（显式配置）。
@@ -64,6 +74,8 @@ pub struct ContractInput {
 pub struct WorkflowContract {
     /// 目前固定 `derived`：由工作流与节点定义自动分析得出。
     pub provenance: String,
+    /// 原始 API 图的内容指纹，不含输出选择、参数覆盖和策略。
+    pub workflow_hash: String,
     pub inputs: Vec<ContractInput>,
     pub warnings: Vec<String>,
 }
@@ -90,32 +102,52 @@ pub fn derive_contract_with_policy(
     overrides: Option<&HashMap<String, Vec<String>>>,
     policy: Option<&ControlPolicy>,
 ) -> WorkflowContract {
+    let scope = super::profile::WorkflowScope::new(graph, object_info, None);
+    derive_scoped_contract(graph, &scope, object_info, overrides, policy)
+}
+
+/// 与设置页、工具共享已选输出的语义范围。显式覆盖和内容指纹仍基于原图。
+pub fn derive_scoped_contract(
+    graph: &Value,
+    scope: &super::profile::WorkflowScope<'_>,
+    object_info: Option<&Value>,
+    overrides: Option<&HashMap<String, Vec<String>>>,
+    policy: Option<&ControlPolicy>,
+) -> WorkflowContract {
+    let empty = HashMap::new();
+    let overrides = overrides.unwrap_or(&empty);
+    let default_policy = ControlPolicy::default();
+    let policy = policy.unwrap_or(&default_policy);
+    let binding = Binding::new(scope, object_info, overrides, policy);
+    derive_bound(graph, scope, object_info, overrides, policy, &binding)
+}
+
+pub(super) fn derive_bound(
+    graph: &Value,
+    scope: &super::profile::WorkflowScope<'_>,
+    object_info: Option<&Value>,
+    overrides: &HashMap<String, Vec<String>>,
+    policy: &ControlPolicy,
+    binding: &Binding,
+) -> WorkflowContract {
     let mut warnings = Vec::new();
+    if scope
+        .graph
+        .as_object()
+        .is_some_and(|nodes| convert::sampler_nodes(nodes).len() > 1)
+    {
+        warnings.push(convert::AMBIGUOUS_SAMPLERS.to_owned());
+    }
     if object_info.is_none() {
         warnings.push(
-            "object_info unavailable: required-ness and node documentation are unknown"
-                .to_string(),
+            "object_info unavailable: required-ness and node documentation are unknown".to_string(),
         );
     }
 
-    let mut semantic: HashMap<String, Vec<String>> = convert::semantic_param_map(graph)
-        .into_iter()
-        .collect();
-    if let Some(overrides) = overrides {
-        // 逐项覆盖：空数组表示显式关闭该语义（与执行路径一致）。
-        for (name, paths) in overrides {
-            semantic.insert(name.clone(), paths.clone());
-        }
-    }
     let mut inputs: Vec<ContractInput> = Vec::new();
-    for (name, paths) in semantic {
-        let exposure = policy
-            .map(|policy| policy.exposure_for(&name))
-            .unwrap_or_else(|| default_exposure(&name));
-        let resolved_from = if overrides
-            .map(|map| map.contains_key(&name))
-            .unwrap_or(false)
-        {
+    for (name, paths) in &binding.paths {
+        let exposure = binding.exposure(name, policy);
+        let resolved_from = if overrides.contains_key(name) {
             "paramMap"
         } else {
             "builtin"
@@ -124,7 +156,15 @@ pub fn derive_contract_with_policy(
         // 否则 Agent 会以为它不存在，或者以为可以绕过。
         if paths.is_empty() {
             inputs.push(ContractInput {
-                name,
+                name: name.clone(),
+                template_value: None,
+                preset_value: None,
+                effective_default: None,
+                default_source: "template",
+                redact_values: true,
+                role: None,
+                agent_writable: false,
+                workbench_editable: false,
                 maps_to: Vec::new(),
                 value_type: "disabled".to_string(),
                 required: false,
@@ -146,15 +186,23 @@ pub fn derive_contract_with_policy(
         let Some(path) = paths.first() else {
             continue;
         };
-        let current = value_at(graph, path);
-        let (value_type, schema) = classify(graph, object_info, path, current, &name);
-        // 节点定义里的范围/枚举必须进契约：Agent 只看到 `integer` 只能猜，
-        // 看到 `integer (min=1, max=10000)` 才能一次写对。
-        let schema = with_node_bounds(schema, object_info, graph, path, &value_type);
-        let control = policy.and_then(|policy| policy.control(&name));
-        // 执行侧按「节点边界 ∩ agentControls」校验：契约只报节点边界的话，
-        // 调用方看到 16-16384，提交 8000 才被策略的 4096 拒绝（说明与执行漂移）。
-        let schema = with_policy_bounds(schema, control);
+        let current = value_at(&scope.graph, path);
+        let (value_type, mut schema) = classify(graph, object_info, path, current, name);
+        let control = policy.control(name);
+        // 与写入侧一致：所有落点、同一落点的所有语义都参与边界收窄。
+        for target in paths {
+            schema = with_node_bounds(schema, object_info, graph, target, &value_type);
+        }
+        if value_type != "image" {
+            for alias in binding.aliases(paths) {
+                if let Some(control) = policy.control(alias) {
+                    if control.min.is_some() || control.max.is_some() || control.options.is_some() {
+                        schema.get_or_insert_with(|| json!({"type":value_type}));
+                        schema = with_policy_bounds(schema, Some(control));
+                    }
+                }
+            }
+        }
         if matches!(value_type.as_str(), "object" | "array")
             && schema
                 .as_ref()
@@ -170,9 +218,14 @@ pub fn derive_contract_with_policy(
                 "`{name}` maps to `{path}` but the current value could not be read"
             ));
         }
-        let node_required = required_in_object_info(object_info, graph, path);
-        // Agent 必须覆盖 ≠ 节点必填：模板已有可读值时不需要 Agent 再填。
-        let agent_required = node_required && current.is_none();
+        let mut required_targets = paths
+            .iter()
+            .filter(|p| required_in_object_info(object_info, graph, p))
+            .peekable();
+        let node_required = required_targets.peek().is_some();
+        // 任一必填落点未赋值才需要覆盖，不能只看多落点中的第一项。
+        let agent_required =
+            required_targets.any(|p| value_at(&scope.graph, p).is_none_or(Value::is_null));
         // confidence 只反映推导来源，不从 required 派生。
         let confidence = if has_node_definition(object_info, graph, path) {
             "high"
@@ -183,28 +236,40 @@ pub fn derive_contract_with_policy(
         };
         let description = control
             .and_then(|control| control.description.clone())
-            .unwrap_or_else(|| describe_input(object_info, graph, path, &name, &value_type));
+            .unwrap_or_else(|| describe_input(object_info, graph, path, name, &value_type));
         // 示例是「模板当前长什么样」的提示，不是可回传的默认值；裁剪必须显式标注。
-        let (example, example_truncated) = match current {
-            Some(value) => {
-                let (example, truncated) = example_for(value, 120);
-                (Some(example), truncated)
-            }
-            None => (None, false),
-        };
+        let (example, example_truncated) =
+            match current.filter(|_| value_type != "image" && exposure != Exposure::Locked) {
+                Some(value) => {
+                    let (example, truncated) = example_for(value, 120);
+                    (Some(example), truncated)
+                }
+                None => (None, false),
+            };
         // `exposed` 必须与 `exposure` 一致：locked 的语义不能同时被标记为可写。
         // 之前这里硬编码 true，导致 agentControls 里显式标 locked 的语义
         // （例如 `character_boxes`）在 describe 输出里暴露成 `exposed: true`，
         // Agent 会以为它可以覆盖，直到提交时才被 policy 拒绝。
         let exposed = exposure != Exposure::Locked;
+        let template_value = current
+            .filter(|_| value_type != "image" && binding.safe(name))
+            .cloned();
         inputs.push(ContractInput {
             description,
-            name,
-            maps_to: paths,
+            name: name.clone(),
+            maps_to: paths.clone(),
+            effective_default: template_value.clone(),
+            template_value,
+            preset_value: None,
+            default_source: "template",
+            redact_values: !binding.safe(name),
+            role: None,
+            agent_writable: exposed,
+            workbench_editable: exposed && binding.safe(name),
             value_type,
             required: node_required,
             node_required,
-            agent_required,
+            agent_required: exposed && agent_required,
             exposure: exposure.as_str().to_string(),
             resolved_from: resolved_from.to_string(),
             exposed,
@@ -230,6 +295,7 @@ pub fn derive_contract_with_policy(
 
     WorkflowContract {
         provenance: "derived".to_string(),
+        workflow_hash: super::profile::workflow_hash(graph),
         inputs,
         warnings,
     }
@@ -263,34 +329,6 @@ fn contract_rank(name: &str) -> usize {
         _ if name.starts_with("image") => 5,
         _ => 6,
     }
-}
-
-/// 读取点号键指向的当前值；兼容 `node.input` 与 `node.inputs.input` 两种写法。
-fn value_at<'a>(graph: &'a Value, path: &str) -> Option<&'a Value> {
-    let parts: Vec<&str> = path
-        .split('.')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .collect();
-    let node = graph.get(parts.first()?)?;
-    let inputs = node.get("inputs")?;
-    let is_inputs_segment = parts
-        .get(1)
-        .map(|part| part.eq_ignore_ascii_case("inputs"))
-        .unwrap_or(false);
-    let rest = if is_inputs_segment { &parts[2..] } else { &parts[1..] };
-    if rest.is_empty() {
-        return None;
-    }
-    // Autogrow 的真实输入名本身含点号：先按扁平键命中，再逐段下钻。
-    if let Some(value) = inputs.get(rest.join(".")) {
-        return Some(value);
-    }
-    let mut current = inputs;
-    for part in rest {
-        current = current.get(*part)?;
-    }
-    Some(current)
 }
 
 /// MOSSLayoutBoard 的稳定语义结构。
@@ -355,14 +393,14 @@ fn is_moss_layout_node(graph: &Value, path: &str) -> bool {
 }
 
 /// 类型判定：JSON 字符串会被解析为结构化类型，并生成子 schema。
-fn classify(
+pub(super) fn classify(
     graph: &Value,
     object_info: Option<&Value>,
     path: &str,
     current: Option<&Value>,
     name: &str,
 ) -> (String, Option<Value>) {
-    if name.starts_with("image") {
+    if super::policy::is_image_semantic(name) {
         return ("image".to_string(), None);
     }
     // 已识别的布局节点使用稳定结构契约，不因模板为空串而退化成 string。
@@ -372,18 +410,21 @@ fn classify(
     // 节点声明优先于模板值：模板里 `cfg: 1` 恰好是整数，不代表这个输入是整数
     // （KSampler 的 cfg 声明为 FLOAT）。按值定类型会把合法的 `cfg: 1.5` 判成
     // 「must be integer」，而 4.5 这类模板值又会显示成 number，同一语义两种口径。
-    if matches!(current, None | Some(Value::Number(_))) {
-        if let Some(declared) = object_info
-            .and_then(|info| object_info_declaration(info, graph, path))
-            .and_then(|declaration| declaration.get(0))
-            .and_then(Value::as_str)
+    let declared = object_info
+        .and_then(|info| object_info_declaration(info, graph, path))
+        .and_then(|declaration| declaration.get(0))
+        .and_then(Value::as_str);
+    match (declared, current) {
+        (Some("INT"), None | Some(Value::Number(_))) => return ("integer".to_string(), None),
+        (Some("FLOAT"), None | Some(Value::Number(_))) => return ("number".to_string(), None),
+        (Some("BOOLEAN"), None) => return ("boolean".to_string(), None),
+        // 只有节点明确声明 BOOLEAN，才解释字符串值；普通文本里的 true/false 仍是字符串。
+        (Some("BOOLEAN"), Some(Value::String(s)))
+            if s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("false") =>
         {
-            match declared {
-                "INT" => return ("integer".to_string(), None),
-                "FLOAT" => return ("number".to_string(), None),
-                _ => {}
-            }
+            return ("boolean".to_string(), None);
         }
+        _ => {}
     }
     let Some(value) = current else {
         return ("string".to_string(), None);
@@ -399,7 +440,11 @@ fn classify(
         Value::String(text) => {
             if let Ok(parsed) = serde_json::from_str::<Value>(text) {
                 if parsed.is_object() || parsed.is_array() {
-                    let kind = if parsed.is_object() { "object" } else { "array" };
+                    let kind = if parsed.is_object() {
+                        "object"
+                    } else {
+                        "array"
+                    };
                     return (kind.to_string(), Some(infer_schema(&parsed)));
                 }
             }
@@ -467,24 +512,49 @@ fn with_node_bounds(
         return schema;
     }
     // COMBO：`[["euler", "dpmpp_2m"]]`
-    if let Some(options) = declaration.get(0).and_then(Value::as_array) {
-        let mut merged = schema.unwrap_or_else(|| json!({ "type": "string" }));
-        if let Some(map) = merged.as_object_mut() {
-            map.insert("enum".to_string(), Value::Array(options.clone()));
-        }
-        return Some(merged);
-    }
+    let options = declaration.get(0).and_then(Value::as_array).or_else(|| {
+        let config = declaration.get(1)?;
+        config
+            .as_array()
+            .or_else(|| config.get("options")?.as_array())
+    });
+    let options = options.filter(|items| {
+        !items.is_empty()
+            && items
+                .iter()
+                .all(|v| v.is_string() || v.is_boolean() || v.is_number())
+    });
     // INT / FLOAT：`["INT", { "min": .., "max": .., "step": .. }]`
-    let Some(bounds) = declaration.get(1) else {
+    let bounds = declaration.get(1);
+    if options.is_none() && bounds.is_none() {
         return schema;
-    };
+    }
     let mut merged = schema.unwrap_or_else(|| json!({ "type": value_type }));
     let Some(map) = merged.as_object_mut() else {
         return Some(merged);
     };
-    for (from, to) in [("min", "minimum"), ("max", "maximum"), ("step", "multipleOf")] {
-        if let Some(value) = bounds.get(from) {
-            if !value.is_null() {
+    if let Some(options) = options {
+        if let Some(existing) = map.get_mut("enum").and_then(Value::as_array_mut) {
+            existing.retain(|option| options.contains(option));
+        } else {
+            map.insert("enum".to_string(), Value::Array(options.clone()));
+        }
+    }
+    let Some(bounds) = bounds else {
+        return Some(merged);
+    };
+    for (from, to) in [
+        ("min", "minimum"),
+        ("max", "maximum"),
+        ("step", "multipleOf"),
+    ] {
+        if let Some(value) = bounds.get(from).filter(|v| v.is_number()) {
+            let tighter = match (map.get(to).and_then(Value::as_f64), value.as_f64()) {
+                (Some(old), Some(new)) if from == "max" => new < old,
+                (Some(old), Some(new)) => new > old,
+                _ => true,
+            };
+            if tighter {
                 map.insert(to.to_string(), value.clone());
             }
         }
@@ -544,7 +614,11 @@ fn with_policy_bounds(
         let allowed: Vec<Value> = match map.get("enum").and_then(Value::as_array) {
             Some(node_options) => options
                 .iter()
-                .filter(|option| node_options.iter().any(|node| node.as_str() == Some(option)))
+                .filter(|option| {
+                    node_options
+                        .iter()
+                        .any(|node| node.as_str() == Some(option))
+                })
                 .map(|option| json!(option))
                 .collect(),
             None => options.iter().map(|option| json!(option)).collect(),
@@ -555,11 +629,7 @@ fn with_policy_bounds(
 }
 
 /// 节点定义里是否把该输入声明为 required；Autogrow 允许 0 个，按非必填处理。
-fn required_in_object_info(
-    object_info: Option<&Value>,
-    graph: &Value,
-    path: &str,
-) -> bool {
+fn required_in_object_info(object_info: Option<&Value>, graph: &Value, path: &str) -> bool {
     let Some(info) = object_info else {
         return false;
     };
@@ -636,9 +706,7 @@ fn describe_input(
         }
     }
     match name {
-        "image" | "image2" | "image3" => {
-            "参考图上传后写入的工作流输入文件名".to_string()
-        }
+        "image" | "image2" | "image3" => "参考图上传后写入的工作流输入文件名".to_string(),
         "layout" => "JSON 文本；内部结构见 schema（从当前值推断，需确认）".to_string(),
         "character_boxes" => "JSON 文本；角色框列表（结构见 schema）".to_string(),
         "prompt" => "正向提示词".to_string(),
@@ -853,10 +921,7 @@ pub fn summarize_json_text(text: &str) -> Option<String> {
 
 /// Schema 的紧凑类型描述（限制深度与字段数，避免工具描述爆炸）。
 pub fn summarize_schema(schema: &Value, depth: usize) -> String {
-    let kind = schema
-        .get("type")
-        .and_then(Value::as_str)
-        .unwrap_or("any");
+    let kind = schema.get("type").and_then(Value::as_str).unwrap_or("any");
     match kind {
         "object" => {
             if depth == 0 {
@@ -906,11 +971,7 @@ pub fn summarize_schema(schema: &Value, depth: usize) -> String {
                 "string".to_string()
             };
             if let Some(options) = schema.get("enum").and_then(Value::as_array) {
-                let rendered: Vec<String> = options
-                    .iter()
-                    .take(8)
-                    .map(Value::to_string)
-                    .collect();
+                let rendered: Vec<String> = options.iter().take(8).map(Value::to_string).collect();
                 text.push_str(&format!(
                     " one of [{}]{}",
                     rendered.join(", "),
@@ -958,10 +1019,7 @@ pub fn validate_params(
             ));
             continue;
         }
-        if mapped_paths
-            .map(|paths| paths.is_empty())
-            .unwrap_or(false)
-        {
+        if mapped_paths.map(|paths| paths.is_empty()).unwrap_or(false) {
             // 显式关闭的语义：不注入，也不校验。
             continue;
         }
@@ -1022,10 +1080,7 @@ pub fn validate_params(
 /// 只检查结构化输入（object / array，例如 `layout` / `character_boxes`）：
 /// 标量枚举属于「资源是否安装」，由 `workflow::missing_model_files` 单独负责，
 /// 混在一起会让「模型缺失」和「schema 不兼容」难以区分。
-pub fn current_structural_problems(
-    graph: &Value,
-    contract: &WorkflowContract,
-) -> Vec<String> {
+pub fn current_structural_problems(graph: &Value, contract: &WorkflowContract) -> Vec<String> {
     let mut problems = Vec::new();
     for input in &contract.inputs {
         let Some(schema) = input.schema.as_ref() else {
@@ -1103,16 +1158,13 @@ fn validate_value(schema: &Value, value: &Value, path: &str, problems: &mut Vec<
     ) {
         for key in required.iter().filter_map(Value::as_str) {
             if !map.contains_key(key) {
-                problems.push(format!(
-                    "params `{path}` is missing required field `{key}`"
-                ));
+                problems.push(format!("params `{path}` is missing required field `{key}`"));
             }
         }
     }
-    if let (Some(options), Some(text)) = (
-        schema.get("enum").and_then(Value::as_array),
-        value.as_str(),
-    ) {
+    if let (Some(options), Some(text)) =
+        (schema.get("enum").and_then(Value::as_array), value.as_str())
+    {
         if !options.iter().any(|option| option.as_str() == Some(text)) {
             problems.push(format!(
                 "params `{path}` must be one of [{}], got `{text}`",
@@ -1202,41 +1254,16 @@ fn validate_value(schema: &Value, value: &Value, path: &str, problems: &mut Vec<
             }
         }
     }
-    if let (Some(items_schema), Some(items)) =
-        (schema.get("items"), value.as_array())
-    {
+    if let (Some(items_schema), Some(items)) = (schema.get("items"), value.as_array()) {
         for (index, item) in items.iter().enumerate() {
-            validate_value(
-                items_schema,
-                item,
-                &format!("{path}[{index}]"),
-                problems,
-            );
+            validate_value(items_schema, item, &format!("{path}[{index}]"), problems);
         }
     }
 }
 
 /// 与写入器一致的路径归一化：`20.layout` 与 `20.inputs.layout` 视为同一目标。
 fn canonical_path(path: &str) -> String {
-    let parts: Vec<&str> = path
-        .split('.')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .collect();
-    let Some(node) = parts.first() else {
-        return String::new();
-    };
-    let mut out: Vec<&str> = vec![node, "inputs"];
-    if parts
-        .get(1)
-        .map(|part| part.eq_ignore_ascii_case("inputs"))
-        .unwrap_or(false)
-    {
-        out.extend(parts[2..].iter());
-    } else {
-        out.extend(parts[1..].iter());
-    }
-    out.join(".")
+    super::workflow::normalize_path(path)
 }
 
 fn value_type_name(value: &Value) -> &'static str {
@@ -1303,6 +1330,51 @@ mod tests {
         assert_eq!(steps.value_type, "integer");
     }
 
+    #[test]
+    fn scoped_contract_keeps_flat_bounds_types_policy_and_original_hash() {
+        let graph = json!({
+            "1": {"class_type":"Custom", "inputs": {"tune.strength":1, "flag":"false", "text":"true", "config":"{\"x\":1}", "mode":"a"}},
+            "2": {"class_type":"SaveImage", "inputs":{"images":["1",0]}},
+            "3": {"class_type":"KSampler", "inputs":{"seed":42}},
+            "4": {"class_type":"SaveImage", "inputs":{"images":["3",0]}}
+        });
+        let info = json!({"Custom":{"input":{"required":{
+            "tune.strength":["FLOAT",{"min":0,"max":2,"step":0.5}], "flag":["BOOLEAN",{}],
+            "text":["STRING",{}], "config":["STRING",{}], "mode":["COMBO",{"options":["a","b"]}]
+        }}}});
+        let task = json!({"outputs":{"nodeIds":["2"]}});
+        let scope = super::super::profile::WorkflowScope::new(&graph, Some(&info), Some(&task));
+        let overrides = ["tune.strength", "flag", "text", "config", "mode"]
+            .into_iter()
+            .map(|name| (name.to_owned(), vec![format!("1.inputs.{name}")]))
+            .collect();
+        let contract = derive_scoped_contract(&graph, &scope, Some(&info), Some(&overrides), None);
+        let input = |name: &str| {
+            contract
+                .inputs
+                .iter()
+                .find(|item| item.name == name)
+                .unwrap()
+        };
+        assert_eq!(contract.inputs.len(), 5);
+        assert_eq!(
+            input("tune.strength").schema,
+            Some(json!({"type":"number","minimum":0,"maximum":2,"multipleOf":0.5}))
+        );
+        assert!(!input("tune.strength").exposed);
+        assert_eq!(input("flag").value_type, "boolean");
+        assert_eq!(input("text").value_type, "string");
+        assert_eq!(input("config").value_type, "object");
+        assert_eq!(
+            input("mode").schema.as_ref().unwrap()["enum"],
+            json!(["a", "b"])
+        );
+        assert_eq!(
+            json!(contract)["workflowHash"],
+            super::super::profile::workflow_hash(&graph)
+        );
+    }
+
     /// `image` 输入的 COMBO 是 ComfyUI input 目录里的文件名清单，不能进契约：
     /// 既泄露本机文件列表，也没有可操作价值（参考图走 `images` 注入）。
     #[test]
@@ -1353,15 +1425,16 @@ mod tests {
         assert_eq!(items["items"]["type"], json!("object"));
         let item_properties = items["items"]["properties"].as_object().unwrap();
         for key in ["label", "caption", "box"] {
-            assert!(item_properties.contains_key(key), "missing {key}: {item_properties:?}");
+            assert!(
+                item_properties.contains_key(key),
+                "missing {key}: {item_properties:?}"
+            );
         }
         assert_eq!(item_properties["box"]["type"], json!("array"));
         // 示例必须是结构化的，而不是一整段字符串；坐标元组不能被截断。
         let example = layout.example.as_ref().expect("layout example");
         assert!(example.is_object());
-        let box_values = example["items"][0]["box"]
-            .as_array()
-            .expect("box example");
+        let box_values = example["items"][0]["box"].as_array().expect("box example");
         assert_eq!(
             box_values.len(),
             4,
@@ -1391,7 +1464,9 @@ mod tests {
         extra.insert("mystery".to_string(), json!(1));
         let problems = validate_params(&param_map, None, Some(&extra));
         assert!(problems.iter().any(|problem| problem.contains("mystery")));
-        assert!(problems.iter().any(|problem| problem.contains("valid JSON")));
+        assert!(problems
+            .iter()
+            .any(|problem| problem.contains("valid JSON")));
 
         let mut good = Map::new();
         good.insert("layout".to_string(), json!({ "items": [] }));
@@ -1414,12 +1489,7 @@ mod tests {
             "{schema}"
         );
         let mut problems = Vec::new();
-        validate_value(
-            &schema,
-            &json!([{ "weight": 1.5 }]),
-            "items",
-            &mut problems,
-        );
+        validate_value(&schema, &json!([{ "weight": 1.5 }]), "items", &mut problems);
         assert!(problems.is_empty(), "{problems:?}");
     }
 
@@ -1457,7 +1527,9 @@ mod tests {
         wrong_type.insert("layout".to_string(), json!(42));
         let problems = validate_params(&param_map, Some(&contract), Some(&wrong_type));
         assert!(
-            problems.iter().any(|problem| problem.contains("must be object")),
+            problems
+                .iter()
+                .any(|problem| problem.contains("must be object")),
             "{problems:?}"
         );
 
@@ -1465,7 +1537,9 @@ mod tests {
         wrong_items.insert("layout".to_string(), json!({ "items": "not an array" }));
         let problems = validate_params(&param_map, Some(&contract), Some(&wrong_items));
         assert!(
-            problems.iter().any(|problem| problem.contains("layout.items")),
+            problems
+                .iter()
+                .any(|problem| problem.contains("layout.items")),
             "{problems:?}"
         );
 
@@ -1474,7 +1548,9 @@ mod tests {
         dotted.insert("20.layout".to_string(), json!("{not json"));
         let problems = validate_params(&param_map, Some(&contract), Some(&dotted));
         assert!(
-            problems.iter().any(|problem| problem.contains("valid JSON")),
+            problems
+                .iter()
+                .any(|problem| problem.contains("valid JSON")),
             "{problems:?}"
         );
 
@@ -1483,7 +1559,9 @@ mod tests {
         canonical_dotted.insert("20.inputs.layout".to_string(), json!("{not json"));
         let problems = validate_params(&param_map, Some(&contract), Some(&canonical_dotted));
         assert!(
-            problems.iter().any(|problem| problem.contains("valid JSON")),
+            problems
+                .iter()
+                .any(|problem| problem.contains("valid JSON")),
             "{problems:?}"
         );
     }
@@ -1566,8 +1644,7 @@ mod tests {
         })))
         .expect("valid policy");
 
-        let contract =
-            derive_contract_with_policy(&graph, None, Some(&overrides), Some(&policy));
+        let contract = derive_contract_with_policy(&graph, None, Some(&overrides), Some(&policy));
 
         let boxes = contract
             .inputs
@@ -1756,7 +1833,10 @@ mod tests {
     fn rejects_structurally_invalid_layout_values() {
         let cases = [
             (json!({"items": [{"caption": "x"}]}), "required field `box`"),
-            (json!({"items": [{"caption": "x", "box": [0, 0, 1]}]}), "exactly 4"),
+            (
+                json!({"items": [{"caption": "x", "box": [0, 0, 1]}]}),
+                "exactly 4",
+            ),
             (
                 json!({"items": [{"label": "text", "box": [0, 0, 1, 1]}]}),
                 "must not be empty when `label` is `text`",
@@ -1850,8 +1930,17 @@ mod tests {
         param_map.insert("layout".to_string(), vec!["20.layout".to_string()]);
         let contract = WorkflowContract {
             provenance: "derived".to_string(),
+            workflow_hash: String::new(),
             inputs: vec![ContractInput {
                 name: "layout".to_string(),
+                template_value: None,
+                preset_value: None,
+                effective_default: None,
+                default_source: "template",
+                redact_values: true,
+                role: None,
+                agent_writable: true,
+                workbench_editable: true,
                 maps_to: vec!["20.layout".to_string()],
                 value_type: "object".to_string(),
                 required: true,

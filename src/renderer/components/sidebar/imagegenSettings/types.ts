@@ -31,7 +31,8 @@ export type ImageGenAgentControls = Record<string, ImageGenAgentControl>;
 export type ImageGenTaskFamily = "image";
 
 /** 任务操作类型。 */
-export type ImageGenTaskOperation = "t2i" | "i2i" | "upscale" | "edit";
+export type ImageGenTaskOperation =
+  "t2i" | "i2i" | "upscale" | "edit" | "process";
 
 /**
  * 模型的任务契约（ComfyUI 原生方案）。
@@ -42,7 +43,26 @@ export type ImageGenTaskContract = {
   taskFamily?: ImageGenTaskFamily;
   operation?: ImageGenTaskOperation;
   inputs?: Record<string, { role: string; nodePath?: string }>;
-  outputs?: { adapter: "image" };
+  outputs?: { adapter: "image"; nodeIds?: string[] };
+  /** 工作台编辑与 AI 写入是两个独立权限；hidden 仅控制展示。 */
+  profile?: {
+    label: string;
+    revision: number;
+    workflowHash: string;
+    imageSyntax?: "none" | "angle" | "bracket";
+    ui: Record<
+      string,
+      {
+        editable?: boolean;
+        label?: string;
+        group?: string;
+        widget?: string;
+        hidden?: boolean;
+        step?: number;
+      }
+    >;
+    defaults?: Record<string, unknown>;
+  };
 };
 
 /** 渠道内单个绘图模型的独立参数配置 */

@@ -13,6 +13,8 @@ export type ImageLibraryRecord = {
   createdAt: string;
   /** 所属相册 id；null = 未分类 */
   albumId: string | null;
+  profileLabel?: string | null;
+  profileRevision?: number | null;
 };
 
 /** 图库相册记录 */

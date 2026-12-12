@@ -36,11 +36,19 @@ import { getErrorMessage } from "../utils/conversationHelpers";
 import { imageGenerationStatusKey } from "../utils/imageGenerationState";
 import { ImageGenPromptParams } from "./ImageGenPromptParams";
 import { ImageGenToolbar } from "./ImageGenToolbar";
-import { runImageGenCall } from "./imagegenRun";
+import {
+  runImageGenCall,
+  type ImageGenOutput,
+  type ImageGenVersionMode,
+} from "./imagegenRun";
+import { ImageGenHistoryPanel } from "./ImageGenHistoryPanel";
 import { useImageGenActions } from "./useImageGenActions";
 import {
   columnsForCount,
+  galleryArgsText,
+  galleryCommonDiff,
   galleryCommonParams,
+  galleryCommonSeed,
   gallerySlotParams,
   galleryVaryingParams,
   generatedImageSrc,
@@ -64,10 +72,11 @@ type ImageGenGalleryProps = {
 };
 
 /** 单格本地重跑状态：只影响这一格，不写回会话。 */
-type SlotRun =
+type SlotRun = { output?: ImageGenOutput } & (
   | { status: "running"; streaming: { mimeType: string; data: string } | null }
-  | { status: "done"; result: string }
-  | { status: "failed"; error: string };
+  | { status: "done" }
+  | { status: "failed"; error: string; argsJson: string }
+);
 
 /** 画廊格子：一个图片贡献一格（成功图 / 生成中占位 / 错误 / 空结果）。 */
 type GallerySlot =
@@ -111,13 +120,14 @@ type GalleryCall = {
   key: string;
   index: number;
   toolCall: ToolCallInfo;
+  argsJson: string;
   args: ParsedImageGenArgs | null;
   run?: SlotRun;
   parsed: ParsedImageGenResult;
 };
 
 const callKeyOf = (toolCall: ToolCallInfo, index: number): string =>
-  toolCall.interactionId || `imagegen-call-${index}`;
+  toolCall.interactionId || toolCall.callId || `imagegen-call-${index}`;
 
 const effectiveOf = (call: GalleryCall): EffectiveImageParams | undefined =>
   call.parsed.type === "success" ? call.parsed.effectiveParams : undefined;
@@ -132,7 +142,6 @@ export const ImageGenGallery = ({
 
   /** 逐调用重跑状态（局部覆盖，不写回会话） */
   const [runs, setRuns] = useState<Record<string, SlotRun>>({});
-  const [variantRunning, setVariantRunning] = useState(false);
 
   // 图片真实宽高比探测：slotKey → ratio，加载完成后驱动卡片比例
   const [ratios, setRatios] = useState<Record<string, number>>({});
@@ -156,19 +165,15 @@ export const ImageGenGallery = ({
       toolCalls.map((toolCall, index) => {
         const key = callKeyOf(toolCall, index);
         const run = runs[key];
-        const resultText =
-          run?.status === "done"
-            ? run.result
-            : run?.status === "failed"
-              ? undefined
-              : toolCall.result;
+        const argsJson = run?.output?.argsJson ?? toolCall.arguments;
         return {
           key,
           index,
           toolCall,
-          args: parseImageGenArgs(toolCall.arguments),
+          argsJson,
+          args: parseImageGenArgs(argsJson),
           run,
-          parsed: parseImageGenResult(resultText),
+          parsed: run?.output?.parsed ?? parseImageGenResult(toolCall.result),
         };
       }),
     [toolCalls, runs],
@@ -195,16 +200,6 @@ export const ImageGenGallery = ({
         });
         continue;
       }
-      if (call.run?.status === "failed") {
-        result.push({
-          ...base,
-          kind: "error",
-          key: `${call.key}-rerun-error`,
-          message: call.run.error,
-        });
-        continue;
-      }
-
       const parsedResult = call.parsed;
       if (parsedResult.type === "success") {
         const entries: Array<{
@@ -276,31 +271,28 @@ export const ImageGenGallery = ({
 
   // 生效参数区只展示所有调用一致的项：差异项已经在各自图注里
   const commonEffective = useMemo<EffectiveImageParams | undefined>(() => {
-    const defined = calls
-      .map((call) => effectiveOf(call))
+    const entries = calls.map((call) => ({
+      args: call.args,
+      effective: effectiveOf(call),
+    }));
+    const seed = galleryCommonSeed(entries);
+    const defined = entries
+      .map(({ effective }) => effective)
       .filter((value): value is EffectiveImageParams => value !== undefined);
-    if (defined.length === 0) {
-      return undefined;
-    }
+    if (defined.length === 0) return seed;
     const first = defined[0];
     const common = galleryCommonParams(
-      calls.map((call) => gallerySlotParams(call.args, effectiveOf(call))),
+      entries.map(({ args, effective }) => gallerySlotParams(args, effective)),
     );
     const pick = (name: string): string | undefined =>
       common.find((item) => item.name === name)?.value;
 
-    const result: EffectiveImageParams = {};
+    const result: EffectiveImageParams = { ...seed };
     if (
       defined.every((item) => item.workflow === first.workflow) &&
       first.workflow
     ) {
       result.workflow = first.workflow;
-    }
-    if (pick("seed") !== undefined && first.seed !== undefined) {
-      result.seed = first.seed;
-      if (first.seedSource) {
-        result.seedSource = first.seedSource;
-      }
     }
     if (pick("steps") !== undefined && first.steps !== undefined) {
       result.steps = first.steps;
@@ -316,9 +308,8 @@ export const ImageGenGallery = ({
         result.height = height;
       }
     }
-    if (first.diff && first.diff.length > 0) {
-      result.diff = first.diff;
-    }
+    const diff = galleryCommonDiff(entries);
+    if (diff) result.diff = diff;
     return Object.keys(result).length > 0 ? result : undefined;
   }, [calls]);
 
@@ -346,16 +337,7 @@ export const ImageGenGallery = ({
   // ------------------------------------------------------------------
   // 操作：复制参数（整批）/ 复制图片（首张）/ 全部保存 / 逐格复制
   // ------------------------------------------------------------------
-  const argsText = useMemo(() => {
-    const list = toolCalls.map((toolCall) => {
-      try {
-        return JSON.parse(toolCall.arguments) as unknown;
-      } catch {
-        return toolCall.arguments;
-      }
-    });
-    return JSON.stringify(list, null, 2);
-  }, [toolCalls]);
+  const argsText = useMemo(() => galleryArgsText(calls), [calls]);
 
   const actionSources = useMemo(
     () =>
@@ -394,53 +376,58 @@ export const ImageGenGallery = ({
     handleCopySource,
   } = useImageGenActions({ argsText, sources: actionSources });
 
-  /** 生成变体：每个调用各自注入新的随机 seed，并行重跑 */
-  const handleVariantAll = useCallback((): void => {
-    if (variantRunning) {
-      return;
-    }
-    setVariantRunning(true);
-    const tasks = toolCalls.map((toolCall, index) => {
-      const key = callKeyOf(toolCall, index);
-      const target = {
-        name: toolCall.name,
-        interactionId: toolCall.interactionId,
-      };
+  // 等原调用全部收尾再允许整批变体，否则尚未返回的指纹会被跳过。
+  const variantRunning = slots.some((slot) => slot.kind === "loading");
+  const runCall = async (
+    call: GalleryCall,
+    mode: ImageGenVersionMode | "variant",
+  ): Promise<void> => {
+    if (variantRunning) return;
+    const { key, run, parsed, toolCall } = call;
+    const output = run?.output;
+    let argsJson = call.argsJson;
+    try {
+      if (mode === "variant")
+        argsJson = withVariantSeed(argsJson, randomVariantSeed());
+      else if (run?.status === "failed") argsJson = run.argsJson;
       setRuns((prev) => ({
         ...prev,
-        [key]: { status: "running", streaming: null },
+        [key]: { status: "running", streaming: null, output },
       }));
-      return (async (): Promise<void> => {
-        try {
-          const seed = randomVariantSeed();
-          const argsJson = withVariantSeed(toolCall.arguments, seed);
-          const result = await runImageGenCall(target, argsJson, (images) => {
-            const latest = images.length > 0 ? images[images.length - 1] : null;
-            setRuns((prev) =>
-              prev[key]?.status === "running"
-                ? {
-                    ...prev,
-                    [key]: {
-                      status: "running",
-                      streaming: latest
-                        ? { mimeType: latest.mimeType, data: latest.data }
-                        : null,
-                    },
-                  }
-                : prev,
-            );
-          });
-          setRuns((prev) => ({ ...prev, [key]: { status: "done", result } }));
-        } catch (error) {
-          setRuns((prev) => ({
-            ...prev,
-            [key]: { status: "failed", error: getErrorMessage(error) },
-          }));
-        }
-      })();
-    });
-    void Promise.all(tasks).finally(() => setVariantRunning(false));
-  }, [toolCalls, variantRunning]);
+      const next = await runImageGenCall(
+        toolCall,
+        argsJson,
+        parsed.history,
+        mode === "latest" ? "latest" : "checked",
+        (images) => {
+          const latest = images.at(-1) ?? null;
+          setRuns((prev) =>
+            prev[key]?.status === "running"
+              ? {
+                  ...prev,
+                  [key]: { status: "running", streaming: latest, output },
+                }
+              : prev,
+          );
+        },
+      );
+      setRuns((prev) => ({ ...prev, [key]: { status: "done", output: next } }));
+    } catch (error) {
+      setRuns((prev) => ({
+        ...prev,
+        [key]: {
+          status: "failed",
+          output,
+          argsJson,
+          error: getErrorMessage(error),
+        },
+      }));
+    }
+  };
+
+  const handleVariantAll = (): void => {
+    for (const call of calls) void runCall(call, "variant");
+  };
 
   // 远程图加载失败的记录：按 slot key 降级为占位展示
   const [failedRemotes, setFailedRemotes] = useState<Set<string>>(new Set());
@@ -899,6 +886,28 @@ export const ImageGenGallery = ({
         showRequestTags
       />
 
+      {calls.map((call) => {
+        const numbers = slots.flatMap((slot, index) =>
+          slot.callIndex === call.index ? ["#" + (index + 1)] : [],
+        );
+        if (
+          call.run?.status === "running" ||
+          call.parsed.type === "pending" ||
+          call.parsed.type === "empty"
+        )
+          return null;
+        return (
+          <ImageGenHistoryPanel
+            key={call.key}
+            result={call.parsed}
+            workflowRequest={!!call.args?.hasVersionConstraint}
+            slotLabel={numbers.join(", ")}
+            disabled={variantRunning}
+            failed={call.run?.status === "failed" ? call.run.error : undefined}
+            onRun={(version) => void runCall(call, version)}
+          />
+        );
+      })}
       {lightboxElement}
     </div>
   );

@@ -17,10 +17,14 @@ use super::system_settings;
 use base64::Engine;
 
 mod crud;
+mod execution;
 mod migration;
+mod snapshot;
 
 pub use self::crud::*;
+pub use self::execution::save_execution_summary;
 pub use self::migration::*;
+pub use self::snapshot::{read_workflow_snapshot, save_workflow_snapshot};
 
 /// image_library 记录（服务层结构体，napi 结构体在 storage/mod.rs 门面层）
 #[derive(Debug, Clone)]
@@ -38,6 +42,9 @@ pub struct ImageLibraryRecord {
     pub created_at: String,
     /// 所属相册 id；None = 未归类
     pub album_id: Option<String>,
+    /// 生成时的预设快照；旧图、导入图及未选预设的图片为空。
+    pub profile_label: Option<String>,
+    pub profile_revision: Option<i64>,
 }
 
 /// 相册记录（服务层结构体）。
@@ -82,12 +89,23 @@ pub fn ensure_image_library_table(connection: &rusqlite::Connection) -> rusqlite
          );",
     )?;
 
-    // 幂等补列：image_library.album_id（旧库升级路径）
-    let has_album_id: bool = connection
-        .prepare("SELECT COUNT(*) FROM pragma_table_info('image_library') WHERE name = 'album_id'")?
-        .query_row([], |row| row.get(0))?;
-    if !has_album_id {
-        connection.execute_batch("ALTER TABLE image_library ADD COLUMN album_id TEXT;")?;
+    // 旧图默认为 NULL。摘要与索引同行，单删、会话级联删除都不留独立记录。
+    for (column, kind) in [
+        ("album_id", "TEXT"),
+        ("profile_label", "TEXT"),
+        ("profile_revision", "INTEGER"),
+        ("workflow_hash", "TEXT"),
+    ] {
+        let exists: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('image_library') WHERE name = ?1)",
+            [column],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            connection.execute_batch(&format!(
+                "ALTER TABLE image_library ADD COLUMN {column} {kind};"
+            ))?;
+        }
     }
     connection.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_image_library_album ON image_library(album_id);",
@@ -111,7 +129,7 @@ pub fn ensure_image_library_table(connection: &rusqlite::Connection) -> rusqlite
         )?;
     }
 
-    Ok(())
+    snapshot::ensure_schema(connection)
 }
 
 /// 图片根目录：优先读取用户自定义路径（system_settings `image_library_dir`），
@@ -208,6 +226,12 @@ pub fn persist_generated_images(
     provider: &str,
     blocks: &mut [Value],
 ) -> Result<Vec<String>> {
+    // 即使目录初始化失败或块已有路径，也不信任输入携带的入库标记。
+    if provider == "comfyui" {
+        for object in blocks.iter_mut().filter_map(Value::as_object_mut) {
+            object.remove(execution::INSERTED_ID);
+        }
+    }
     let root = image_library_root()?;
     let date_dir = chrono::Local::now().format("%Y-%m-%d").to_string();
     let target_dir = root.join(&date_dir);
@@ -265,6 +289,7 @@ pub fn persist_generated_images(
         let relative_path = format!("image/{date_dir}/{file_name}");
         let (width, height) = probe_dimensions(&bytes, &mime_type);
 
+        let image_id = database::create_snowflake_id();
         let insert_result = database::open_connection(database_path).and_then(|connection| {
             connection.execute(
                 "INSERT INTO image_library (
@@ -272,7 +297,7 @@ pub fn persist_generated_images(
                    prompt, model, provider
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
-                    database::create_snowflake_id(),
+                    image_id,
                     relative_path,
                     file_name,
                     mime_type,
@@ -285,13 +310,19 @@ pub fn persist_generated_images(
                 ],
             )
         });
-        if let Err(error) = insert_result {
-            // 索引失败不影响展示（消息里 path 仍可读），仅记录
-            eprintln!("[image-library] failed to index image '{relative_path}': {error}");
-        }
-
         // 改写块：去掉 base64，保留图库相对路径，并附带磁盘绝对路径
         let mut rewritten = serde_json::Map::new();
+        match insert_result {
+            Ok(1) if provider == "comfyui" => {
+                // 只有本次新建成功的记录才可关联。由 save_execution_summary 消费。
+                rewritten.insert(execution::INSERTED_ID.to_string(), Value::String(image_id));
+            }
+            Err(error) => {
+                // 索引失败不影响展示（消息里 path 仍可读），仅记录
+                eprintln!("[image-library] failed to index image '{relative_path}': {error}");
+            }
+            _ => {}
+        }
         rewritten.insert("type".to_string(), Value::String("image".to_string()));
         rewritten.insert("path".to_string(), Value::String(relative_path.clone()));
         rewritten.insert(
