@@ -51,6 +51,24 @@ const check = (label, fn) => {
   console.log(`  ok  ${label}`);
 };
 
+import {
+  dispatchDrawingReference,
+  subscribeDrawingReference,
+} from "../src/renderer/utils/drawingReferenceBus.ts";
+
+check("懒加载期间同一参考图可占两个角色，按选择顺序且只投递一次", () => {
+  const selected = ["image/a.png", "image/b.png", "image/a.png"];
+  for (const path of selected) dispatchDrawingReference({ path });
+  const received = [];
+  const listen = () =>
+    subscribeDrawingReference((ref) => received.push(ref.path));
+  const unsubscribe = listen();
+  unsubscribe();
+  const again = listen();
+  again();
+  assert.deepEqual(received, selected);
+});
+
 /** 契约输入的最小构造器（只写工作台会读的字段）。 */
 const input = (name, overrides = {}) => ({
   name,

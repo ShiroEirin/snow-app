@@ -151,6 +151,51 @@ mod tests {
     }
 
     #[test]
+    fn media_and_profile_columns_survive_either_upgrade_order() -> rusqlite::Result<()> {
+        for profiles_first in [true, false] {
+            let db = Connection::open_in_memory()?;
+            if profiles_first {
+                // 模拟已带预设字段的旧图库，物理列顺序不同于全新媒体库。
+                db.execute_batch(
+                    "CREATE TABLE image_library (
+                        id TEXT PRIMARY KEY, relative_path TEXT UNIQUE, file_name TEXT DEFAULT '',
+                        mime_type TEXT DEFAULT 'image/png', size_bytes INTEGER DEFAULT 0, width INTEGER,
+                        height INTEGER, prompt TEXT DEFAULT '', model TEXT DEFAULT '', provider TEXT,
+                        created_at TEXT DEFAULT '', album_id TEXT, profile_label TEXT,
+                        profile_revision INTEGER, workflow_hash TEXT
+                     );
+                     INSERT INTO image_library (id, relative_path, provider, profile_label, profile_revision)
+                        VALUES ('a', 'image/a.png', 'comfyui', '晨光', 7);",
+                )?;
+            } else {
+                snow_storage::media_library::ensure_media_library_schema(&db)?;
+                db.execute_batch(
+                    "INSERT INTO image_library (id, relative_path, media_kind, source_kind,
+                        duration_ms, poster_path, conversation_id)
+                     VALUES ('v', 'upload/v.mp4', 'video', 'chat_upload', 1250, 'image/p.png', 'chat');",
+                )?;
+            }
+            ensure_image_library_table(&db)?;
+            ensure_image_library_table(&db)?;
+            if profiles_first {
+                let image = find_image(&db, "a")?.unwrap();
+                assert_eq!(image.media_kind, "image");
+                assert_eq!(image.profile_label.as_deref(), Some("晨光"));
+                assert_eq!(image.profile_revision, Some(7));
+            } else {
+                let video = find_image(&db, "v")?.unwrap();
+                assert_eq!(video.media_kind, "video");
+                assert_eq!(video.source_kind, "chat_upload");
+                assert_eq!(video.duration_ms, Some(1250));
+                assert_eq!(video.poster_path.as_deref(), Some("image/p.png"));
+                assert_eq!(video.conversation_id.as_deref(), Some("chat"));
+                assert!(video.profile_label.is_none() && video.profile_revision.is_none());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn late_or_replayed_summary_cannot_follow_reused_path() -> rusqlite::Result<()> {
         let mut db = Connection::open_in_memory()?;
         ensure_image_library_table(&db)?;

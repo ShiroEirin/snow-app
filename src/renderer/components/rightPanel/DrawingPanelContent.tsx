@@ -41,6 +41,10 @@ import {
   XCircle,
 } from "lucide-react";
 import { useI18n } from "../../i18n";
+import {
+  IMAGE_LIBRARY_CHANGED_EVENT,
+  subscribeDrawingReference,
+} from "../../utils/drawingReferenceBus";
 import { CustomSelect } from "../common/CustomSelect";
 import { ModelBrandIcon } from "../common/ModelBrandIcon";
 import {
@@ -870,28 +874,6 @@ export function DrawingPanelContent({
     },
     [draftKey, setRefImages, isComfyEntry, draftKeyRef],
   );
-
-  // 图库面板「设为参考图」事件（跨组件联动；组件常驻渲染，挂载即监听）。
-  useEffect(() => {
-    const handleSetReference = (event: Event): void => {
-      const detail = (
-        event as CustomEvent<{ path?: unknown; mimeType?: unknown }>
-      ).detail;
-      if (typeof detail?.path !== "string" || !detail.path) {
-        return;
-      }
-      appendRefImages([
-        {
-          path: detail.path,
-          mimeType:
-            typeof detail.mimeType === "string" ? detail.mimeType : "image/png",
-        },
-      ]);
-    };
-    window.addEventListener("drawing:set-reference", handleSetReference);
-    return () =>
-      window.removeEventListener("drawing:set-reference", handleSetReference);
-  }, [appendRefImages]);
 
   const [gen, setGen] = useState<GenerationState>({ status: "idle" });
   const activeRun = useRef<ReturnType<typeof createDrawingRun> | null>(null);
@@ -2118,20 +2100,22 @@ export function DrawingPanelContent({
     try {
       const records = await window.snow.listImageLibrary();
       setLibrary(
-        records.map((record) => ({
-          id: record.id,
-          relativePath: record.relativePath,
-          mimeType: record.mimeType,
-          prompt: record.prompt,
-          createdAt: record.createdAt,
-          provider: record.provider,
-          snapshotId:
-            "snapshotId" in record && typeof record.snapshotId === "string"
-              ? record.snapshotId
-              : null,
-          profileLabel: record.profileLabel ?? null,
-          profileRevision: record.profileRevision ?? null,
-        })),
+        records
+          .filter((record) => (record.mediaKind ?? "image") === "image")
+          .map((record) => ({
+            id: record.id,
+            relativePath: record.relativePath,
+            mimeType: record.mimeType,
+            prompt: record.prompt,
+            createdAt: record.createdAt,
+            provider: record.provider,
+            snapshotId:
+              "snapshotId" in record && typeof record.snapshotId === "string"
+                ? record.snapshotId
+                : null,
+            profileLabel: record.profileLabel ?? null,
+            profileRevision: record.profileRevision ?? null,
+          })),
       );
     } catch (error) {
       console.warn("[ai-drawing] list image library failed", error);
@@ -2140,6 +2124,18 @@ export function DrawingPanelContent({
 
   useEffect(() => {
     void loadLibrary();
+  }, [loadLibrary]);
+
+  useEffect(() => {
+    const handleLibraryChanged = (): void => {
+      void loadLibrary();
+    };
+    window.addEventListener(IMAGE_LIBRARY_CHANGED_EVENT, handleLibraryChanged);
+    return () =>
+      window.removeEventListener(
+        IMAGE_LIBRARY_CHANGED_EVENT,
+        handleLibraryChanged,
+      );
   }, [loadLibrary]);
 
   // tab 重新激活（false → true）时刷新配置/模型/图库，跟随设置页变更。
@@ -2247,6 +2243,18 @@ export function DrawingPanelContent({
     },
     [appendRefImages, locale, t, promptWritable, promptOptional, setPrompt],
   );
+
+  // 订阅会立即消费懒挂载前的队列，等目标草稿和工作流槽位解析完再接收。
+  useEffect(() => {
+    if (!draftKey || workflow.comfyContractLoading) return;
+    return subscribeDrawingReference((ref) => {
+      handleUseAsReference({
+        relativePath: ref.path,
+        mimeType: ref.mimeType,
+        prompt: "",
+      });
+    });
+  }, [draftKey, workflow.comfyContractLoading, handleUseAsReference]);
 
   /** 复制图库历史图片到系统剪贴板（可直接粘贴到 QQ / 微信分享）。 */
   const handleCopyHistoryImage = useCallback(

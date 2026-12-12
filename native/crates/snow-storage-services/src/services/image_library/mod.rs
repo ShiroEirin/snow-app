@@ -42,6 +42,16 @@ pub struct ImageLibraryRecord {
     pub created_at: String,
     /// 所属相册 id；None = 未归类
     pub album_id: Option<String>,
+    /// 媒体类型：image | video | audio
+    pub media_kind: String,
+    /// 来源类型：mcp_imagegen | native_imagegen | code_interpreter | imported | chat_upload
+    pub source_kind: String,
+    /// 音视频时长（毫秒）
+    pub duration_ms: Option<i64>,
+    /// 视频封面图相对路径
+    pub poster_path: Option<String>,
+    /// 关联会话 id
+    pub conversation_id: Option<String>,
     /// 生成时的预设快照；旧图、导入图及未选预设的图片为空。
     pub profile_label: Option<String>,
     pub profile_revision: Option<i64>,
@@ -66,32 +76,10 @@ pub struct ImageAlbumRecord {
 /// - `image_library.album_id` 列通过 pragma_table_info 检测后补列（幂等），
 ///   旧数据 album_id 为 NULL = 未归类，删除相册时图片置 NULL 不删图。
 pub fn ensure_image_library_table(connection: &rusqlite::Connection) -> rusqlite::Result<()> {
-    connection.execute_batch(
-        "CREATE TABLE IF NOT EXISTS image_library (
-           id TEXT PRIMARY KEY NOT NULL,
-           relative_path TEXT NOT NULL UNIQUE,
-           file_name TEXT NOT NULL DEFAULT '',
-           mime_type TEXT NOT NULL DEFAULT 'image/png',
-           size_bytes INTEGER NOT NULL DEFAULT 0,
-           width INTEGER,
-           height INTEGER,
-           prompt TEXT NOT NULL DEFAULT '',
-           model TEXT NOT NULL DEFAULT '',
-           provider TEXT NOT NULL DEFAULT '',
-           created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
-         );
-         CREATE INDEX IF NOT EXISTS idx_image_library_created
-           ON image_library(created_at DESC, id DESC);
-         CREATE TABLE IF NOT EXISTS image_albums (
-           id TEXT PRIMARY KEY NOT NULL,
-           name TEXT NOT NULL,
-           created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
-         );",
-    )?;
+    snow_storage::media_library::ensure_media_library_schema(connection)?;
 
     // 旧图默认为 NULL。摘要与索引同行，单删、会话级联删除都不留独立记录。
     for (column, kind) in [
-        ("album_id", "TEXT"),
         ("profile_label", "TEXT"),
         ("profile_revision", "INTEGER"),
         ("workflow_hash", "TEXT"),
@@ -107,9 +95,6 @@ pub fn ensure_image_library_table(connection: &rusqlite::Connection) -> rusqlite
             ))?;
         }
     }
-    connection.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_image_library_album ON image_library(album_id);",
-    )?;
 
     // 幂等补列：image_albums.cover_image_id（手动封面）与 sort_order（拖拽排序）
     let has_cover_col: bool = connection
@@ -294,8 +279,8 @@ pub fn persist_generated_images(
             connection.execute(
                 "INSERT INTO image_library (
                    id, relative_path, file_name, mime_type, size_bytes, width, height,
-                   prompt, model, provider
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                   prompt, model, provider, media_kind, source_kind
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'image', 'mcp_imagegen')",
                 params![
                     image_id,
                     relative_path,

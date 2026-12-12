@@ -451,6 +451,15 @@ async function roundtrip(native) {
       (i) => i.relativePath === out.content[0].path,
     );
     assert.ok(image, "indexed image");
+    assert.equal(image.mediaKind, "image");
+    assert.equal(image.sourceKind, "mcp_imagegen");
+    assert.equal(image.profileLabel, "Tint");
+    assert.equal(image.profileRevision, 1);
+    assert.equal(image.workflowHash, undefined);
+    assert.equal(out.content[0]._snowInsertedImageId, undefined);
+    console.log(
+      "PASS media metadata and ComfyUI preset share one indexed record",
+    );
     const snapshot = JSON.parse(await native.readComfySnapshot(image.id));
     assert.equal(snapshot.graph, undefined);
     assert.equal(snapshot.executionHash, out.executionHash);
@@ -464,6 +473,30 @@ async function roundtrip(native) {
     await native.exportComfySnapshot(image.id, file);
     assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), graph);
     await assert.rejects(native.exportComfySnapshot(image.id, file));
+    // 仅在已验证隔离根的测试子进程里操作临时媒体库。
+    const { writeFileSync } = await import("node:fs");
+    const videoPath = join(process.cwd(), "fixture.mp4");
+    writeFileSync(videoPath, "fixture-mp4");
+    const [video] = await native.importImageFiles([videoPath]);
+    assert.equal(video.mediaKind, "video");
+    assert.equal(video.sourceKind, "imported");
+    assert.equal(video.profileLabel ?? null, null);
+    await native.deleteImageLibraryImage(video.id);
+    assert.equal(readFileSync(videoPath, "utf8"), "fixture-mp4");
+    assert.equal(
+      JSON.parse(await native.readComfySnapshot(image.id)).snapshotId,
+      snapshot.snapshotId,
+    );
+    await native.deleteImageLibraryImage(image.id);
+    await assert.rejects(native.readComfySnapshot(image.id));
+    assert.ok(
+      !(await native.listImageLibrary()).some((row) =>
+        [image.id, video.id].includes(row.id),
+      ),
+    );
+    console.log(
+      "PASS mixed media: delete imported video, keep image snapshot, unlink on image deletion",
+    );
     console.log(
       "PASS DB -> snapshot -> reference bytes -> original graph export (no overwrite)",
     );
