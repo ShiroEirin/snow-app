@@ -2113,17 +2113,129 @@ struct LayoutCheck {
     expected: Vec<(String, usize)>,
 }
 
+/// 只识别节点会当成第二份稿件的输入，不把普通括号、JSON 示例等一概当成布局。
+fn has_inline_moss_layout(prompt: &str) -> bool {
+    let text = prompt.trim();
+    if text.contains("<<layout>>") {
+        return true;
+    }
+    let Some(start) = text.find('{') else {
+        return false;
+    };
+    static FENCE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?s)```(?:json|moss-layout|moss_layout)?\s*\n(.*?)```").unwrap()
+    });
+    let candidate = if start == 0 {
+        text
+    } else {
+        FENCE
+            .captures(text)
+            .and_then(|c| c.get(1))
+            .map_or(&text[start..], |m| m.as_str().trim())
+    };
+    serde_json::from_str::<Value>(candidate).is_ok_and(|v| {
+        v["items"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty() && items.iter().all(Value::is_object))
+    })
+}
+
+pub(crate) fn moss_character_tokens(spec: &str) -> impl Iterator<Item = &str> {
+    spec.split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+}
+
+/// 仅投影已校验的像素稿到执行图，避免旧节点把停用框也编进提示词。保留原稿顺序，
+/// character_boxes 按删框前的 1-based 序号解析；不能把被删框的编号移交给下一框。
+fn project_moss_items(
+    layout: &mut Value,
+    inputs: &mut Value,
+    id: &str,
+    locked_paths: &std::collections::HashSet<String>,
+) -> std::result::Result<(), &'static str> {
+    let items = layout["items"]
+        .as_array_mut()
+        .expect("validated layout items");
+    let mut positions = Vec::with_capacity(items.len());
+    let mut changed = false;
+    let mut kept = 0;
+    items.retain_mut(|item| {
+        if item["enabled"] == false {
+            positions.push(None);
+            return false;
+        }
+        kept += 1;
+        positions.push(Some(kept));
+        if let Some(fields) = item.as_object_mut() {
+            let before = fields.len();
+            fields.retain(|key, _| {
+                !matches!(key.as_str(), "id" | "enabled") && !key.starts_with("lock")
+            });
+            changed |= fields.len() != before;
+        }
+        true
+    });
+    if items.is_empty() {
+        return Err("must contain at least one enabled box");
+    }
+    let filtered = items.len() != positions.len();
+    if !filtered && !changed {
+        return Ok(());
+    }
+    let locked =
+        |field| locked_paths.contains(&format!("{id}.inputs.{field}").to_ascii_lowercase());
+    if locked("layout") {
+        return Err("is locked; cannot project editor fields into the execution graph");
+    }
+    if filtered && !inputs["character_boxes"].is_null() {
+        let spec = inputs["character_boxes"]
+            .as_str()
+            .ok_or("cannot remap dynamic character_boxes with disabled boxes")?;
+        let mut remap = false;
+        let tokens: Vec<_> = moss_character_tokens(spec)
+            .filter_map(|token| {
+                let index = token.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+                match index.and_then(|i| positions.get(i).map(|n| (i, *n))) {
+                    Some((i, pos)) if pos != Some(i + 1) => {
+                        remap = true;
+                        pos.map(|n| n.to_string())
+                    }
+                    _ => Some(token.to_owned()), // 保留无效序号，让节点照常告警。
+                }
+            })
+            .collect();
+        if remap {
+            if locked("character_boxes") {
+                return Err("cannot remap locked character_boxes with disabled boxes");
+            }
+            inputs["character_boxes"] = Value::String(tokens.join(","));
+        }
+    }
+    inputs["layout"] = if inputs["layout"].is_string() {
+        Value::String(layout.to_string())
+    } else {
+        layout.clone()
+    };
+    Ok(())
+}
+
 /// 检查执行图而非首个可写映射：锁定模板、固定预设、别名和后续阶段也会实际执行。
-fn check_moss_layouts(graph: &Value, fallback: (u64, u64)) -> LayoutCheck {
+fn check_moss_layouts(
+    graph: &mut Value,
+    fallback: (u64, u64),
+    locked_paths: &std::collections::HashSet<String>,
+) -> LayoutCheck {
     let mut check = LayoutCheck::default();
-    let Some(nodes) = graph.as_object() else {
+    let Some(nodes) = graph.as_object_mut() else {
         return check;
     };
     for (id, node) in nodes {
         if !super::contract::is_moss_board(node) {
             continue;
         }
-        let inputs = &node["inputs"];
+        let Some(inputs) = node.get_mut("inputs") else {
+            continue;
+        };
         let Some(raw) = inputs.get("layout") else {
             continue;
         };
@@ -2134,13 +2246,18 @@ fn check_moss_layouts(graph: &Value, fallback: (u64, u64)) -> LayoutCheck {
             continue;
         }
         let path = format!("{id}.layout");
-        let parsed;
-        let layout = if let Some(text) = raw.as_str() {
+        if inputs["prompt"]
+            .as_str()
+            .is_some_and(has_inline_moss_layout)
+        {
+            check.errors.push(format!(
+                "`{path}` conflicts with an inline layout in `prompt`; use one layout source only"
+            ));
+            continue;
+        }
+        let mut layout = if let Some(text) = raw.as_str() {
             match serde_json::from_str::<Value>(text) {
-                Ok(value) => {
-                    parsed = value;
-                    &parsed
-                }
+                Ok(value) => value,
                 // 非 JSON 原生稿由插件解析，不将它重写成 Snow 的像素稿。
                 Err(_) if !text.trim_start().starts_with(['{', '[']) => continue,
                 Err(_) => {
@@ -2149,11 +2266,15 @@ fn check_moss_layouts(graph: &Value, fallback: (u64, u64)) -> LayoutCheck {
                 }
             }
         } else {
-            raw
+            raw.clone()
         };
-        let problems = super::contract::moss_layout_problems(layout, &path);
+        let problems = super::contract::moss_layout_problems(&layout, &path);
         if !problems.is_empty() {
             check.errors.extend(problems.into_iter().take(4));
+            continue;
+        }
+        if let Err(reason) = project_moss_items(&mut layout, inputs, id, locked_paths) {
+            check.errors.push(format!("`{path}` {reason}"));
             continue;
         }
         // 文档尺寸影响插件的中心坐标。无统一 size 时不可将其他阶段的尺寸写进此节点。
@@ -2452,7 +2573,7 @@ pub(crate) fn prepare_graph_with_size_mode(
             _ => (width, height),
         }
     };
-    let check = check_moss_layouts(&graph, check_size);
+    let check = check_moss_layouts(&mut graph, check_size, locked_paths);
     let layout_error = (!check.errors.is_empty()).then(|| check.errors.join(" | "));
     let layout_overflow = (!check.overflow.is_empty()).then(|| check.overflow.join(" | "));
     warnings.extend(check.overflow);
@@ -3370,12 +3491,13 @@ mod tests {
     fn inverted_corners_are_structural_and_cannot_be_accepted_as_cropping() {
         let check = |x2| {
             check_moss_layouts(
-                &json!({
+                &mut json!({
                     "20": {"class_type":"MOSSLayoutBoard", "inputs":{"layout":{
                         "items":[{"label":"text","caption":"title","text":"雪","box":[980,100,x2,800]}]
                     }}}
                 }),
                 (1536, 1024),
+                &Default::default(),
             )
         };
         assert!(check(500).errors.join(" ").contains("[x1, y1, x2, y2]"));
@@ -3934,6 +4056,102 @@ mod tests {
     }
 
     #[test]
+    fn moss_rejects_two_sources_only_on_the_same_explicit_board() {
+        let inline =
+            r#"{"items":[{"label":"text","caption":"title","text":"RED","box":[8,16,72,80]}]}"#;
+        let extra = json!({"layout":{"items":[{"caption":"private draft","box":[0,0,100,100]}]}});
+        let map = parse_param_map(r#"{"prompt":"20.prompt","layout":"20.layout"}"#).unwrap();
+        let prepare = |prompt: &str, extra: Option<&Value>| {
+            prepare_graph_unlocked(
+                &graph(),
+                &map,
+                prompt,
+                None,
+                512,
+                512,
+                7,
+                extra.and_then(Value::as_object),
+                false,
+            )
+        };
+        for prompt in [
+            format!("STYLE\n<<layout>>\n{inline}"),
+            "<<layout>>".to_string(),
+            inline.to_string(),
+            format!("plain prefix {inline}"),
+            format!("```json\n{inline}\n```"),
+            format!("STYLE\n```moss-layout\r\n{inline}\r\n```\nend"),
+            format!("```moss_layout\n{inline}\n```"),
+            format!("```\n{inline}\n```"),
+        ] {
+            let rejected = prepare(&prompt, Some(&extra));
+            let message = rejected.layout_error.expect("two layout sources");
+            assert!(message.contains("inline layout") && rejected.layout_overflow.is_none());
+            assert!(!message.contains("RED") && !message.contains("private draft"));
+            let legacy = prepare(&prompt, None);
+            assert!(legacy.layout_error.is_none() && legacy.layout_counts.is_empty());
+            assert_eq!(legacy.graph["20"]["inputs"]["prompt"], prompt);
+        }
+        for prompt in [
+            "blue sky, {clouds|rain}",
+            "items and a box",
+            r#"{"color":"red"}"#,
+            r#"prefix {"items":[]}"#,
+            r#"{"items":[1,"cup"]}"#,
+            "```json\n{bad}\n```",
+        ] {
+            let allowed = prepare(prompt, Some(&extra));
+            assert!(allowed.layout_error.is_none());
+            assert_eq!(allowed.layout_counts, [("20".into(), 1)]);
+        }
+        let mut other = json!({
+            "1":{"class_type":"OtherBoard", "inputs":{"layout":inline, "prompt":inline}},
+            "2":{"class_type":"MOSSLayoutBoard", "inputs":{"layout":["1",0], "prompt":inline}},
+            "3":{"class_type":"MOSSLayoutBoard", "inputs":{"layout":"  ", "prompt":inline}},
+            "4":{"class_type":"MOSSLayoutBoard", "inputs":{"layout":inline, "prompt":"prose"}}
+        });
+        let before = other.clone();
+        let check = check_moss_layouts(&mut other, (512, 512), &Default::default());
+        assert!(check.errors.is_empty());
+        assert_eq!(check.expected, [("4".into(), 1)]);
+        assert_eq!(other, before);
+    }
+
+    #[test]
+    fn moss_filters_editor_state_without_redirecting_character_boxes_or_bypassing_locks() {
+        let layout = json!({"items":[
+            {"caption":"off", "box":[0,0,800,900], "enabled":false},
+            {"caption":"object", "box":[0,0,64,64], "enabled":true, "id":"private", "locked":true},
+            {"caption":"person", "box":[80,80,160,160], "locks":{"box":true}, "depth":0.7}
+        ]});
+        let mut original = graph();
+        original["20"]["inputs"]["layout"] = layout;
+        original["20"]["inputs"]["character_boxes"] = json!("1; +3");
+        let mut submitted = original.clone();
+        let check = check_moss_layouts(&mut submitted, (512, 512), &Default::default());
+        assert!(check.errors.is_empty() && check.overflow.is_empty());
+        assert_eq!(check.expected, [("20".into(), 2)]);
+        assert_eq!(submitted["20"]["inputs"]["character_boxes"], "2");
+        assert_eq!(
+            submitted["20"]["inputs"]["layout"]["items"],
+            json!([
+                {"caption":"object", "box":[0,0,64,64]},
+                {"caption":"person", "box":[80,80,160,160], "depth":0.7}
+            ])
+        );
+        for field in ["layout", "character_boxes"] {
+            let mut unchanged = original.clone();
+            let locked = [format!("20.inputs.{field}")].into_iter().collect();
+            let check = check_moss_layouts(&mut unchanged, (512, 512), &locked);
+            assert!(check.errors[0].contains("locked"));
+            assert_eq!(unchanged, original);
+        }
+        original["20"]["inputs"]["layout"]["items"][0]["enabled"] = json!("false");
+        let check = check_moss_layouts(&mut original, (512, 512), &Default::default());
+        assert!(check.errors[0].contains("enabled") && check.errors[0].contains("boolean"));
+    }
+
+    #[test]
     fn validates_moss_layouts_even_when_locked_and_ignores_other_boards() {
         let layout = json!({"items": [
             {"label": "object", "caption": "a cup", "box": [0, 0, 100, 100]},
@@ -3945,7 +4163,9 @@ mod tests {
             "3":{"class_type":"OtherLayoutBoard","inputs":{"layout":"{bad"}},
             "4":{"class_type":"MOSSLayoutBoard","inputs":{"layout":["1",1]}}
         });
-        let check = check_moss_layouts(&graph, (512, 512));
+        let original = graph.clone();
+        let check = check_moss_layouts(&mut graph, (512, 512), &Default::default());
+        assert_eq!(graph, original);
         assert!(check.errors.is_empty() && check.overflow.is_empty());
         assert_eq!(check.expected, vec![("1".to_string(), 2)]);
         let mut bad = layout;

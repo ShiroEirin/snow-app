@@ -1703,7 +1703,7 @@ async fn run_comfyui_request(
     };
     cleanup_guard.disarm();
     // 正常完成与取消竞态中收回的输出，走相同检查；不因布局告警丢弃图片或再次排队。
-    let layout_warnings = layout_notes(&prepared.layout_counts, &history_outputs);
+    let layout_warnings = layout_notes(&prepared.layout_counts, &graph, &history_outputs);
     receipt.layout_warning |= !layout_warnings.is_empty();
     warnings.extend(layout_warnings);
     let media = workflow::collect_selected_media(Some(&history_outputs), node_ids);
@@ -2325,35 +2325,147 @@ fn queue_tracks_prompt(queue: &Value, prompt_id: &str, client_id: &str) -> bool 
     false
 }
 
+/// 仅核对 Snow 像素稿的模型字段。执行图已剔除停用框并同步角色序号，不再保存第二份文案。
+/// None 表示缺少可比证据（例如动态连线），不能把它当作匹配。
+fn moss_prompt_matches(inputs: &Value, compiled: &Value) -> Option<bool> {
+    const SPAN: &str = "One continuous foreground subject spanning multiple panels; ";
+    let parsed;
+    let layout = match &inputs["layout"] {
+        Value::String(raw) => {
+            parsed = serde_json::from_str::<Value>(raw).ok()?;
+            &parsed
+        }
+        value => value,
+    };
+    // 文档只有同时提供宽高时才接管画布；不能拿首个 latent 的尺寸代替本节点。
+    let size = |v: &Value| v["width"].as_i64().zip(v["height"].as_i64());
+    let (w, h) = size(layout).or_else(|| size(inputs))?;
+    let prompt = inputs.get("prompt").map_or(Some(""), Value::as_str)?;
+    let caption = [
+        Some(prompt),
+        layout["caption"].as_str(),
+        layout["summary"]["caption"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|s| !s.is_empty())
+    .unwrap_or("");
+    if compiled["bbox_coord_space"].as_str()? != "abs_centralized"
+        || compiled["bbox_format"].as_str()? != "yxyx"
+        || compiled["summary"]["caption"].as_str()? != caption
+    {
+        return Some(false);
+    }
+    let spec = inputs
+        .get("character_boxes")
+        .map_or(Some(""), Value::as_str)?;
+    let characters: Vec<_> = workflow::moss_character_tokens(spec)
+        .filter_map(|s| s.parse::<usize>().ok())
+        .collect();
+    let items = layout["items"].as_array()?;
+    let actual = compiled["items"].as_array()?;
+    if actual.len() != items.len() {
+        return Some(false);
+    }
+    for (i, (item, got)) in items.iter().zip(actual).enumerate() {
+        let label = match item["label"].as_str().unwrap_or("object") {
+            "object" if characters.contains(&(i + 1)) => "character",
+            other => other,
+        };
+        let caption = item["caption"].as_str()?.trim();
+        let mut actual_caption = got["caption"].as_str()?;
+        if item["span"] == true && !caption.to_ascii_lowercase().contains("spanning") {
+            let Some(tail) = actual_caption.strip_prefix(SPAN) else {
+                return Some(false);
+            };
+            actual_caption = tail;
+        }
+        // 文字原文保留空格和换行。坐标从左上 xyxy 换成居中 yxyx，不替节点猜测裁切结果。
+        let b = &item["box"];
+        let bbox = [
+            b[1].as_i64()?.checked_sub(h / 2)?,
+            b[0].as_i64()?.checked_sub(w / 2)?,
+            b[3].as_i64()?.checked_sub(h / 2)?,
+            b[2].as_i64()?.checked_sub(w / 2)?,
+        ];
+        if got["label"].as_str()? != label
+            || actual_caption != caption
+            || (label == "text" && got["text"].as_str()? != item["text"].as_str()?)
+            || (label != "text" && got.get("text").is_some())
+            || got.get("bbox")? != &json!(bbox)
+        {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+/// ComfyUI 会合并多次执行的列表；不能用第一条正确的结果为其余结果背书。
+fn single_moss_value(values: &Value) -> Option<&Value> {
+    match values.as_array()?.as_slice() {
+        [one] => Some(one),
+        _ => None,
+    }
+}
+
 /// 只消费已请求布局的节点回执，不回显插件的任意文本、路径或原始提示词。
-fn layout_notes(expected: &[(String, usize)], outputs: &Value) -> Vec<String> {
+fn layout_notes(expected: &[(String, usize)], graph: &Value, outputs: &Value) -> Vec<String> {
+    use sha2::{Digest, Sha256};
     let mut notes = Vec::new();
     for (id, requested) in expected {
         let board = &outputs[id];
-        let ok = board["moss_ok"][0].as_bool();
+        let ok = single_moss_value(&board["moss_ok"]).and_then(Value::as_bool);
         let warnings = board["moss_warnings"].as_array().map_or(0, Vec::len);
-        let compiled = board["moss_prompt"][0]
-            .as_str()
-            .and_then(|text| serde_json::from_str::<Value>(text).ok());
-        let actual = compiled
-            .as_ref()
-            .and_then(|v| v["items"].as_array())
-            .map(Vec::len);
-        let prefix = format!("MOSS layout node {id}");
+        let raw = single_moss_value(&board["moss_prompt"]).and_then(Value::as_str);
+        let compiled = raw.and_then(|text| serde_json::from_str::<Value>(text).ok());
+        let prefix = if id.bytes().all(|b| b.is_ascii_digit()) {
+            format!("MOSS layout node {id}")
+        } else {
+            "MOSS layout node".to_string()
+        };
         if ok == Some(false) {
             notes.push(format!("{prefix}: layout was not applied (moss_ok=false)"));
-        } else if let Some(count) = actual {
+        } else if let Some(value) = compiled.as_ref().filter(|v| v["items"].is_array()) {
+            let count = value["items"].as_array().unwrap().len();
             if count != *requested {
                 notes.push(format!(
                     "{prefix}: compiled {count} of {requested} requested boxes"
                 ));
             } else if ok.is_none() {
                 notes.push(format!("{prefix}: layout status is unconfirmed"));
+            } else {
+                match moss_prompt_matches(&graph[id]["inputs"], value) {
+                    Some(true) => {}
+                    Some(false) => notes.push(format!(
+                        "{prefix}: compiled layout differs from the submitted layout"
+                    )),
+                    None => notes.push(format!(
+                        "{prefix}: could not verify compiled layout content"
+                    )),
+                }
             }
         } else {
             notes.push(format!(
                 "{prefix}: could not verify {requested} requested boxes"
             ));
+        }
+        // 旧插件没有这两项。新回执只增加一致性检查，绝不能替代上面对实际内容的核对。
+        if let Some(source) = board.get("moss_source") {
+            if single_moss_value(source).and_then(Value::as_str) != Some("layout") {
+                notes.push(format!(
+                    "{prefix}: layout source is unexpected or unconfirmed"
+                ));
+            }
+        }
+        if let (Some(digest), Some(text)) = (board.get("moss_digest"), raw) {
+            let actual = format!("{:x}", Sha256::digest(text.as_bytes()));
+            if !single_moss_value(digest)
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case(&actual))
+            {
+                notes.push(format!("{prefix}: could not verify compiled layout digest"));
+            }
         }
         if warnings > 0 {
             notes.push(format!(
@@ -3997,20 +4109,291 @@ mod tests {
         assert!(!notes.contains("private note"));
     }
 
+    // 两个历史双框样本的几何数据。使用独立的编译常量，不靠被测代码反推回执。
+    fn moss_pair(mirrored: bool) -> (Value, Value) {
+        let (object, text, a, b) = if mirrored {
+            (
+                [736, 176, 1472, 848],
+                [64, 320, 672, 704],
+                [-336, -32, 336, 704],
+                [-192, -704, 192, -96],
+            )
+        } else {
+            (
+                [64, 176, 800, 848],
+                [864, 320, 1472, 704],
+                [-336, -704, 336, 32],
+                [-192, 96, 192, 704],
+            )
+        };
+        let layout = json!({"width":1536, "height":1024, "caption":"document", "items":[
+            {"caption":"  cup  ","box":object},
+            {"label":"text","caption":"title","text":" 夜航\n西飞 ","box":text}
+        ]});
+        let compiled = json!({
+            "summary":{"meta":["image"],"canvas":"single","caption":"STYLE"},
+            "items":[
+                {"label":"object","caption":"cup","bbox":a},
+                {"label":"text","caption":"title","text":" 夜航\n西飞 ","bbox":b}
+            ],
+            "bbox_coord_space":"abs_centralized", "bbox_format":"yxyx"
+        });
+        (layout, compiled)
+    }
+
+    fn moss_history(compiled: &Value) -> Value {
+        json!({"20":{"moss_ok":[true], "moss_prompt":[compiled.to_string()], "moss_warnings":[]}})
+    }
+
     #[test]
     fn moss_checks_only_requested_layouts_and_distinguishes_unknown_status() {
         let counts = [("20".to_string(), 1)];
-        let mut outputs = json!({"20":{
-            "moss_ok":[true], "moss_prompt":[r#"{"items":[{}]}"#], "moss_warnings":[]
-        }});
-        assert!(layout_notes(&counts, &outputs).is_empty());
+        let (mut layout, mut compiled) = moss_pair(false);
+        layout["items"].as_array_mut().unwrap().pop();
+        compiled["items"].as_array_mut().unwrap().pop();
+        let graph = json!({"20":{"inputs":{"layout":layout, "prompt":"  STYLE "}}});
+        let mut outputs = moss_history(&compiled);
+        outputs["21"] = json!({"moss_ok":[false]});
+        assert!(layout_notes(&counts, &graph, &outputs).is_empty());
         outputs["20"]["moss_ok"][0] = json!(false);
-        assert!(layout_notes(&counts, &outputs)[0].contains("not applied"));
-        assert!(layout_notes(&[], &outputs).is_empty());
-        outputs["20"]["moss_ok"][0] = json!(true);
-        outputs["20"]["moss_prompt"][0] = json!("plain prompt");
-        assert!(layout_notes(&counts, &outputs)[0].contains("could not verify"));
-        assert!(layout_notes(&counts, &json!({}))[0].contains("could not verify"));
+        assert!(layout_notes(&counts, &graph, &outputs)[0].contains("not applied"));
+        assert!(layout_notes(&[], &graph, &outputs).is_empty());
+        outputs["20"]["moss_ok"] = json!([]);
+        assert!(layout_notes(&counts, &graph, &outputs)[0].contains("unconfirmed"));
+        outputs["20"]["moss_ok"] = json!([true]);
+        for raw in ["plain prompt", r#"{"items":[{}]}"#] {
+            outputs["20"]["moss_prompt"][0] = json!(raw);
+            assert!(layout_notes(&counts, &graph, &outputs)[0].contains("could not verify"));
+        }
+        assert!(layout_notes(&counts, &graph, &json!({}))[0].contains("could not verify"));
+    }
+
+    #[test]
+    fn moss_refuses_ambiguous_or_disabled_drafts_and_keeps_same_count_substitutions() {
+        let (mut layout, mut compiled) = moss_pair(false);
+        compiled["items"][1]["text"] = json!("RED");
+        let mut outputs = moss_history(&compiled);
+        outputs["9"] = json!({"images":[{"filename":"mock.png","subfolder":"","type":"output"}]});
+        let mock = MockComfy::with_outputs(moss_merge_object_info(), outputs);
+        let rt = test_runtime();
+        let client = rt
+            .block_on(ComfyUiClient::new(&mock.base_url, Some(10)))
+            .unwrap();
+        let template = moss_merge_isolated_template();
+        let map = moss_merge_isolated_param_map();
+        let policy = ControlPolicy::default();
+        let derived = crate::comfyui::convert::semantic_param_map(&template);
+        let locked = locked_targets(&policy, &map, &derived);
+        let run = |prompt: &str, draft: &Value, receipt: &mut RunReceipt| {
+            let extra = json!({"layout":draft});
+            rt.block_on(run_comfyui_request(
+                &client,
+                "mock-client",
+                &template,
+                &map,
+                prompt,
+                None,
+                1536,
+                1024,
+                Some(7),
+                &[],
+                extra.as_object(),
+                Some(10),
+                None,
+                None,
+                true,
+                false,
+                &policy,
+                true,
+                None,
+                receipt,
+                false,
+                &locked,
+                None,
+                false,
+                &map,
+                &json!({}),
+            ))
+        };
+        let mut receipt = RunReceipt::default();
+        let inline = format!("STYLE\n<<layout>>\n{compiled}");
+        let error = run(&inline, &layout, &mut receipt).err().expect("conflict");
+        assert_eq!(error.status, napi::Status::InvalidArg);
+        assert!(error.reason.contains("inline layout") && !error.reason.contains("RED"));
+        let mut off = layout.clone();
+        for item in off["items"].as_array_mut().unwrap() {
+            item["enabled"] = json!(false);
+        }
+        let error = run("STYLE", &off, &mut receipt)
+            .err()
+            .expect("all disabled");
+        assert!(error.reason.contains("enabled"));
+        assert_eq!(
+            mock.prompt_count(),
+            0,
+            "overflow opt-in cannot waive either error"
+        );
+        layout["items"][0]["id"] = json!("private-id");
+        layout["items"][0]["locked"] = json!(true);
+        layout["items"]
+            .as_array_mut()
+            .unwrap()
+            .push(off["items"][0].clone());
+        let (blocks, notes, _) = run("STYLE", &layout, &mut receipt).expect("keep image");
+        assert_eq!(mock.prompt_count(), 1);
+        let body = mock.last_prompt_body();
+        let submitted: Value =
+            serde_json::from_str(body["prompt"]["20"]["inputs"]["layout"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(submitted, moss_pair(false).0);
+        assert_eq!(blocks.len(), 1);
+        let warning = notes.join(" ");
+        assert!(
+            warning.contains("differs") && !warning.contains("RED") && !warning.contains("夜航")
+        );
+        let mut result = json!({});
+        receipt.finish(&mut result, blocks.len(), false);
+        assert_eq!(result["layoutWarning"], true);
+        assert_eq!(result["partial"], false);
+        assert_eq!(result["missingOutputCount"], 0);
+    }
+
+    #[test]
+    fn moss_compares_ordered_content_even_with_a_consistent_plugin_digest() {
+        use sha2::{Digest, Sha256};
+        let counts = [("20".to_string(), 2)];
+        let (layout, compiled) = moss_pair(false);
+        let graph = json!({"20":{"inputs":{"layout":layout.to_string(), "prompt":" STYLE\n"}}});
+        let notes = |outputs: &Value| layout_notes(&counts, &graph, outputs).join(" ");
+        let with_digest = |value: &Value| {
+            let mut history = moss_history(value);
+            history["20"]["moss_source"] = json!(["layout"]);
+            history["20"]["moss_digest"] = json!([format!(
+                "{:x}",
+                Sha256::digest(value.to_string().as_bytes())
+            )]);
+            history
+        };
+        assert!(notes(&moss_history(&compiled)).is_empty());
+        assert!(notes(&with_digest(&compiled)).is_empty());
+        for (path, value) in [
+            ("/items/1/text", json!("RED")),
+            ("/items/1/text", json!("夜航\n西飞")),
+            ("/items/0/bbox/1", json!(-703)),
+            ("/items/0/label", json!("character")),
+            ("/items/1/caption", json!("private style")),
+            ("/summary/caption", json!("document")),
+            ("/bbox_format", json!("xyxy")),
+            ("/bbox_coord_space", json!("abs")),
+        ] {
+            let mut changed = compiled.clone();
+            *changed.pointer_mut(path).unwrap() = value;
+            for report in [moss_history(&changed), with_digest(&changed)] {
+                let warning = notes(&report);
+                assert!(warning.contains("differs"), "{path}");
+                for secret in ["RED", "夜航", "private style", "document", "STYLE"] {
+                    assert!(!warning.contains(secret));
+                }
+            }
+        }
+        let mut swapped = compiled.clone();
+        swapped["items"].as_array_mut().unwrap().reverse();
+        assert!(notes(&moss_history(&swapped)).contains("differs"));
+        let (mirror, other) = moss_pair(true);
+        assert!(notes(&moss_history(&other)).contains("differs"));
+        let other_graph = json!({"20":{"inputs":{"layout":mirror,"prompt":"STYLE"}}});
+        assert!(layout_notes(&counts, &other_graph, &moss_history(&other)).is_empty());
+        for source in ["inline", "fallback", "prompt", "private source"] {
+            let mut history = with_digest(&compiled);
+            history["20"]["moss_source"] = json!([source]);
+            let warning = notes(&history);
+            assert!(warning.contains("source") && !warning.contains("private source"));
+        }
+        let mut history = with_digest(&compiled);
+        history["20"]["moss_digest"] = json!(["0".repeat(64)]);
+        assert!(notes(&history).contains("digest"));
+        for key in ["moss_prompt", "moss_ok"] {
+            let mut history = with_digest(&compiled);
+            history["20"].as_object_mut().unwrap().remove(key);
+            assert!(!notes(&history).is_empty());
+        }
+        for path in [
+            "/summary/caption",
+            "/items/1/text",
+            "/items/0/caption",
+            "/items/0/label",
+            "/items/1/bbox",
+        ] {
+            let mut incomplete = compiled.clone();
+            let (parent, key) = path.rsplit_once('/').unwrap();
+            incomplete
+                .pointer_mut(parent)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove(key);
+            assert!(
+                notes(&with_digest(&incomplete)).contains("could not verify"),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn moss_uses_stage_dimensions_caption_fallback_span_and_original_character_indexes() {
+        let (mut layout, mut compiled) = moss_pair(true);
+        layout.as_object_mut().unwrap().remove("width");
+        layout.as_object_mut().unwrap().remove("height");
+        layout["summary"] = json!({"caption":"  summary  "});
+        layout["items"][0]["span"] = json!(true);
+        layout["items"][1]["span"] = json!(true);
+        layout["items"][1]["caption"] = json!("SPANNING title");
+        layout["items"].as_array_mut().unwrap().insert(
+            0,
+            json!({
+                "enabled":false, "caption":"unused", "box":[0,0,900,2000]
+            }),
+        );
+        compiled["summary"]["caption"] = json!("document");
+        compiled["items"][0]["label"] = json!("character");
+        compiled["items"][0]["caption"] =
+            json!("One continuous foreground subject spanning multiple panels; cup");
+        compiled["items"][1]["caption"] = json!("SPANNING title");
+        let mut template = moss_merge_isolated_template();
+        template["20"]["inputs"]["width"] = json!(1536);
+        template["20"]["inputs"]["prompt"] = json!("  ");
+        template["20"]["inputs"]["character_boxes"] = json!("+2; 3");
+        for caption in ["document", "summary"] {
+            if caption == "summary" {
+                layout["caption"] = json!("  ");
+                compiled["summary"]["caption"] = json!("summary");
+            }
+            template["20"]["inputs"]["layout"] = json!(layout.to_string());
+            let prepared = workflow::prepare_graph(
+                &template,
+                &HashMap::new(),
+                "",
+                None,
+                512,
+                512,
+                None,
+                None,
+                false,
+                &Default::default(),
+            );
+            assert!(prepared.layout_error.is_none() && prepared.layout_overflow.is_none());
+            assert_eq!(prepared.layout_counts, [("20".into(), 2)]);
+            let history = moss_history(&compiled);
+            assert!(layout_notes(&prepared.layout_counts, &prepared.graph, &history).is_empty());
+            let mut wrong = compiled.clone();
+            wrong["items"][0]["label"] = json!("object");
+            assert!(!layout_notes(
+                &prepared.layout_counts,
+                &prepared.graph,
+                &moss_history(&wrong)
+            )
+            .is_empty());
+        }
     }
 
     /// describe 宣布可写 → 提交图里必须看到覆盖值。

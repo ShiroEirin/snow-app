@@ -6270,6 +6270,11 @@ export const zhTW = {
   "rightPanel.aiDrawing.layout.err.mixedLayout":
     "請從佈局頂層移除 bbox、bbox_coord_space 和 bbox_format，只用條目中的像素 box",
   "rightPanel.aiDrawing.layout.err.empty": "items 至少需要 1 個條目",
+  "rightPanel.aiDrawing.layout.participation": "生成狀態",
+  "rightPanel.aiDrawing.layout.included": "參與生成",
+  "rightPanel.aiDrawing.layout.excluded": "已停用",
+  "rightPanel.aiDrawing.layout.err.noEnabled": "至少需要一個參與生成的項目",
+  "rightPanel.aiDrawing.layout.err.badEnabled": "第 {{index}} 個項目的 enabled 必須是布林值",
   "rightPanel.aiDrawing.layout.err.tooMany":
     "items 最多允許 16 個條目，請移除多餘條目",
   "rightPanel.aiDrawing.layout.err.badItem": "第 {{index}} 個條目必須是物件",

@@ -6483,6 +6483,11 @@ export const zhCN = {
   "rightPanel.aiDrawing.layout.err.mixedLayout":
     "请从布局顶层移除 bbox、bbox_coord_space 和 bbox_format，只用条目中的像素 box",
   "rightPanel.aiDrawing.layout.err.empty": "items 至少需要 1 个条目",
+  "rightPanel.aiDrawing.layout.participation": "生成状态",
+  "rightPanel.aiDrawing.layout.included": "参与生成",
+  "rightPanel.aiDrawing.layout.excluded": "已停用",
+  "rightPanel.aiDrawing.layout.err.noEnabled": "至少需要一个参与生成的条目",
+  "rightPanel.aiDrawing.layout.err.badEnabled": "第 {{index}} 个条目的 enabled 必须是布尔值",
   "rightPanel.aiDrawing.layout.err.tooMany":
     "items 最多允许 16 个条目，请移除多余条目",
   "rightPanel.aiDrawing.layout.err.badItem": "第 {{index}} 个条目必须是对象",

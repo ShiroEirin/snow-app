@@ -235,6 +235,23 @@ function rejectLayout(layout, expected) {
   assert.equal(drawingJson(layout), raw);
 }
 
+test("MOSS 停用层保留在可编辑稿；全部停用或错误类型不可提交", () => {
+  const disabled = { ...item, id: "bg", enabled: false, locks: ["position"] };
+  rejectLayout({ items: [disabled] }, { code: "noEnabled" });
+  rejectLayout(
+    { items: [item, { ...disabled, enabled: "false" }] },
+    { code: "badEnabled", index: 1 },
+  );
+  const mixed = { ...canvas, items: [disabled, item] };
+  for (const json of [null, drawingJson(mixed)]) {
+    const result = resolveLayoutDraft(mixed, json, size);
+    assert.deepEqual(result.layout?.items, mixed.items);
+  }
+  for (const lang of [zhCN, zhTW, en])
+    for (const key of ["participation", "included", "excluded"])
+      assert.ok(lang[`rightPanel.aiDrawing.layout.${key}`]?.trim());
+});
+
 test("MOSS 每项都要描述，文字框还要原文；类型错误定位到具体条目", () => {
   const title = { label: "text", text: "新\n年", box: [92, 72, 100, 80] };
   for (const [block, code] of [

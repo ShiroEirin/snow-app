@@ -6924,6 +6924,11 @@ export const en = {
     "Remove bbox, bbox_coord_space and bbox_format from the layout root. Use pixel box coordinates in each block.",
   "rightPanel.aiDrawing.layout.err.empty":
     "The items array needs at least 1 block.",
+  "rightPanel.aiDrawing.layout.participation": "Generation",
+  "rightPanel.aiDrawing.layout.included": "Included",
+  "rightPanel.aiDrawing.layout.excluded": "Disabled",
+  "rightPanel.aiDrawing.layout.err.noEnabled": "Enable at least one block for generation.",
+  "rightPanel.aiDrawing.layout.err.badEnabled": "Block {{index}}: enabled must be a boolean.",
   "rightPanel.aiDrawing.layout.err.tooMany":
     "The items array can contain at most 16 blocks. Remove the extra blocks.",
   "rightPanel.aiDrawing.layout.err.badItem":

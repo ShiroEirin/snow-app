@@ -358,6 +358,7 @@ fn moss_layout_schema() -> Value {
                             "type": "string",
                             "enum": ["object", "text", "character"]
                         },
+                        "enabled": {"type": "boolean", "description": "False excludes this box from generation. At least one box must remain enabled."},
                         "caption": {"type": "string", "x-nonBlank": true},
                         "text": {"type": "string"},
                         "box": {

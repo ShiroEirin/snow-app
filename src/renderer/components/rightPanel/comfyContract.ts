@@ -96,6 +96,7 @@ export type ComfyWorkbenchControls = {
 
 /** 布局条目：`box` 是 `[x1, y1, x2, y2]`（左上、右下），不是 `[x, y, w, h]`。 */
 export type ComfyLayoutItem = {
+  enabled?: boolean;
   label: "object" | "text" | "character";
   caption?: string;
   text?: string;
@@ -128,11 +129,13 @@ export type ComfyLayoutError =
         | "badLayoutCaption"
         | "mixedLayout"
         | "empty"
+        | "noEnabled"
         | "tooMany";
     }
   | {
       code:
         | "badItem"
+        | "badEnabled"
         | "badLabel"
         | "mixedItem"
         | "badBox"
@@ -572,6 +575,8 @@ function checkMossLayout(
     if (!isRecord(item)) return { code: "badItem", index };
     if (hasBbox(item) && (strict || !Array.isArray(item.box)))
       return { code: "mixedItem", index };
+    if (item.enabled !== undefined && typeof item.enabled !== "boolean")
+      return { code: "badEnabled", index };
     const { label = "object", caption, text } = item;
     if (label !== "object" && label !== "text" && label !== "character")
       return { code: "badLabel", index };
@@ -591,6 +596,8 @@ function checkMossLayout(
     if (text !== undefined && typeof text !== "string")
       return { code: label === "text" ? "textRequired" : "badText", index };
   }
+  if (strict && layout.items.every((item) => item.enabled === false))
+    return { code: "noEnabled" };
   return null;
 }
 

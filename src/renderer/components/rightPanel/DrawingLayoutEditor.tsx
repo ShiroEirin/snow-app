@@ -550,7 +550,8 @@ export const DrawingLayoutEditor = ({
                 onPointerCancel={handlePointerUp}
               >
                 {draft.items.map((item, index) => {
-                  if (!item.box.every(Number.isFinite)) return null;
+                  if (item.enabled === false || !item.box.every(Number.isFinite))
+                    return null;
                   const [x1, y1, x2, y2] = item.box;
                   const left = (x1 / canvasSize.width) * 100;
                   const top = (y1 / canvasSize.height) * 100;
@@ -641,6 +642,9 @@ export const DrawingLayoutEditor = ({
                     })}
                   </span>
                   <span className="ai-drawing-layout-list-caption">
+                    {item.enabled === false
+                      ? `${t("rightPanel.aiDrawing.layout.excluded")} · `
+                      : null}
                     {item.caption?.trim() ||
                       item.text?.trim().replace(/\n/g, " ") ||
                       "—"}
@@ -682,6 +686,24 @@ export const DrawingLayoutEditor = ({
 
             {selectedItem ? (
               <div className="ai-drawing-layout-fields">
+                <label>
+                  <span>{t("rightPanel.aiDrawing.layout.participation")}</span>
+                  <select
+                    value={selectedItem.enabled === false ? "off" : "on"}
+                    onChange={(event) =>
+                      updateItem(selected, {
+                        enabled: event.target.value === "on",
+                      })
+                    }
+                  >
+                    <option value="on">
+                      {t("rightPanel.aiDrawing.layout.included")}
+                    </option>
+                    <option value="off">
+                      {t("rightPanel.aiDrawing.layout.excluded")}
+                    </option>
+                  </select>
+                </label>
                 <label>
                   <span>
                     {t("rightPanel.aiDrawing.layout.fieldLabel", {
