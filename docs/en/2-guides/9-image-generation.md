@@ -203,6 +203,12 @@ In the right-hand drawing workbench, select a **Drawing app** by operation, name
 
 In chat, ask the AI to list local processing apps and check which images your chosen app needs. The read-only `comfyui-profiles` tool lists enabled, bound local apps with `{}`. Supply `server` (channel ID) and `model` (route) to read the input contract. For `imagegen-generate`, use `server` as `provider`, keep `model` and submit only inputs allowed by `agentWritable`. Discovery respects generation permissions and explicit disables. It does not require enabling the full ComfyUI operations toolset.
 
+**`MOSSLayoutBoard` layouts:** Pass `params.layout` only if the preset allows writes to `layout`. To avoid losing boxes when the node reads the layout:
+
+- Provide `1..16` boxes in `items`. Every item needs a non-empty `caption` describing its contents. A text box (`label=text`) also needs non-empty `text` containing the exact wording to display. It cannot replace `caption`. Whitespace alone counts as empty.
+- Use `items[].box=[x1,y1,x2,y2]` for the top-left and bottom-right corners in integer pixels within the canvas: `0 <= x1 < x2 <= width` and `0 <= y1 < y2 <= height`. After scaling, both width and height must be at least 8 pixels. Do not mix in `bbox`, `bbox_coord_space` or `bbox_format`.
+- If shrinking the canvas leaves boxes out of bounds, adjust the boxes or canvas size first. Explicitly set the top-level `allowLayoutOverflow: true` only if you accept possible cropping or recomposition. It permits overflow only and does not relax the layout structure requirements.
+
 #### Update presets and rerun
 
 Reopen the preset after changing bindings or advanced settings. If the workflow hash changes, click **Reload**, check inputs, image roles and final outputs, fix stale mappings and select **I reviewed the mappings and accept this version**. Apply again, save the channel and refresh the workbench. Refreshing alone does not approve a new version.

@@ -6462,9 +6462,10 @@ export const zhCN = {
   "rightPanel.aiDrawing.layout.addItem": "添加条目",
   "rightPanel.aiDrawing.layout.removeItem": "删除条目",
   "rightPanel.aiDrawing.layout.fieldLabel": "类型",
-  "rightPanel.aiDrawing.layout.fieldCaption": "描述",
-  "rightPanel.aiDrawing.layout.fieldText": "文字内容",
-  "rightPanel.aiDrawing.layout.fieldBox": "坐标 [x1, y1, x2, y2]",
+  "rightPanel.aiDrawing.layout.fieldCaption": "描述 caption（必填）",
+  "rightPanel.aiDrawing.layout.fieldText": "文字内容 text（必填）",
+  "rightPanel.aiDrawing.layout.fieldBox": "像素角点 [x1, y1, x2, y2]",
+  "rightPanel.aiDrawing.layout.itemLimit": "最多 16 个条目，请先删除一个再添加",
   "rightPanel.aiDrawing.layout.vertical": "竖排",
   "rightPanel.aiDrawing.layout.valid": "布局有效",
   "rightPanel.aiDrawing.layout.cancel": "取消",
@@ -6474,17 +6475,35 @@ export const zhCN = {
   "rightPanel.aiDrawing.layout.label.object": "物件",
   "rightPanel.aiDrawing.layout.label.text": "文字",
   "rightPanel.aiDrawing.layout.label.character": "角色",
-  "rightPanel.aiDrawing.layout.err.empty": "至少需要一个条目",
+  "rightPanel.aiDrawing.layout.err.badLayout": "布局必须是含 items 数组的对象",
+  "rightPanel.aiDrawing.layout.err.badSize":
+    "画布 width 和 height 必须为正整数",
+  "rightPanel.aiDrawing.layout.err.badLayoutCaption":
+    "布局顶层的 caption 必须是字符串",
+  "rightPanel.aiDrawing.layout.err.mixedLayout":
+    "请从布局顶层移除 bbox、bbox_coord_space 和 bbox_format，只用条目中的像素 box",
+  "rightPanel.aiDrawing.layout.err.empty": "items 至少需要 1 个条目",
+  "rightPanel.aiDrawing.layout.err.tooMany":
+    "items 最多允许 16 个条目，请移除多余条目",
+  "rightPanel.aiDrawing.layout.err.badItem": "第 {{index}} 个条目必须是对象",
+  "rightPanel.aiDrawing.layout.err.badLabel":
+    "第 {{index}} 个条目：label 只能是 object、text 或 character",
+  "rightPanel.aiDrawing.layout.err.mixedItem":
+    "第 {{index}} 个条目：请移除 bbox、bbox_coord_space 和 bbox_format，只用像素 box",
   "rightPanel.aiDrawing.layout.err.badBox":
-    "第 {{index}} 个条目的坐标必须是 4 个整数",
+    "第 {{index}} 个条目：box 必须是 4 个整数像素角点值 [x1, y1, x2, y2]",
   "rightPanel.aiDrawing.layout.err.boxOrder":
-    "第 {{index}} 个条目：左上角必须小于右下角",
+    "第 {{index}} 个条目：box 必须满足 0 ≤ x1 < x2 且 0 ≤ y1 < y2",
   "rightPanel.aiDrawing.layout.err.boxBounds":
-    "第 {{index}} 个条目的框超出画布",
+    "第 {{index}} 个条目：box 超出画布，请检查画布尺寸和右下角坐标",
+  "rightPanel.aiDrawing.layout.err.boxTooSmall":
+    "第 {{index}} 个条目：box 的宽和高都不能小于 8 px",
+  "rightPanel.aiDrawing.layout.err.captionRequired":
+    "第 {{index}} 个条目：描述 caption 必须是非空字符串，文字框也要填写",
+  "rightPanel.aiDrawing.layout.err.badText":
+    "第 {{index}} 个条目：text 必须是字符串",
   "rightPanel.aiDrawing.layout.err.textRequired":
-    "第 {{index}} 个条目是文字类型，必须填写内容",
-  "rightPanel.aiDrawing.layout.err.captionOrText":
-    "第 {{index}} 个条目需要描述或文字内容",
+    "第 {{index}} 个条目：文字框还需填写文字内容 text（非空字符串）",
   "rightPanel.aiDrawing.layout.err.unknown": "布局无效",
   "rightPanel.aiDrawing.streamOffCount": "数量大于 1 时不支持流式预览",
   "rightPanel.aiDrawing.streamOffRef": "图生图不支持流式预览",

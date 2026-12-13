@@ -339,6 +339,8 @@ fn moss_layout_schema() -> Value {
     json!({
         "type": "object",
         "required": ["items"],
+        "description": "Pixel layout only. Do not mix box with bbox, bbox_coord_space or bbox_format. Each item needs a non-blank caption; text items also need the exact text.",
+        "x-forbiddenKeys": ["bbox", "bbox_coord_space", "bbox_format"],
         "properties": {
             "width": {"type": "integer"},
             "height": {"type": "integer"},
@@ -346,31 +348,30 @@ fn moss_layout_schema() -> Value {
             "items": {
                 "type": "array",
                 "minItems": 1,
+                "maxItems": 16,
                 "items": {
                     "type": "object",
-                    // `label` 可省略（默认 object），`box` 必填；`caption` 对
-                    // object/character 必填，`label=text` 可用非空 `text` 代替。
-                    "required": ["box"],
+                    "required": ["box", "caption"],
+                    "x-forbiddenKeys": ["bbox", "bbox_coord_space", "bbox_format"],
                     "properties": {
                         "label": {
                             "type": "string",
                             "enum": ["object", "text", "character"]
                         },
-                        "caption": {"type": "string"},
+                        "caption": {"type": "string", "x-nonBlank": true},
                         "text": {"type": "string"},
                         "box": {
                             "type": "array",
                             "items": {"type": "integer"},
                             "x-exactLength": 4,
+                            "x-minPixelEdge": 8,
                             // 坐标语义必须写进 schema：这是 agent 唯一能发现它的地方。
                             // 曾有调用按 [x, y, w, h] 填写，x2 < x1 被判越界。
-                            "description": "Pixel corners [x1, y1, x2, y2] (top-left, bottom-right), NOT [x, y, width, height]; requires 0 <= x1 < x2 <= canvas width and 0 <= y1 < y2 <= canvas height."
+                            "description": "Pixel corners [x1, y1, x2, y2] (top-left, bottom-right), NOT [x, y, width, height]; requires 0 <= x1 < x2 <= canvas width and 0 <= y1 < y2 <= canvas height. Each side must be at least 8 pixels."
                         }
                     },
                     // label=text 的项必须带 text；object 项不要求。
-                    "x-labelTextRequired": true,
-                    // 除 text 项外，每个框都必须有非空 caption。
-                    "x-captionOrTextRequired": true
+                    "x-labelTextRequired": true
                 }
             }
         },
@@ -378,18 +379,23 @@ fn moss_layout_schema() -> Value {
     })
 }
 
-/// 已识别的 MOSS 布局节点？只看 class_type，不靠样本内容猜。
-fn is_moss_layout_node(graph: &Value, path: &str) -> bool {
-    let Some(node_id) = path.split('.').next() else {
-        return false;
-    };
-    let class = graph
-        .get(node_id)
-        .and_then(|node| node.get("class_type"))
+/// 只认已知节点的 layout 输入；不能把其它插件的同名字段当作 MOSS 像素稿。
+pub(super) fn is_moss_board(node: &Value) -> bool {
+    node.get("class_type")
         .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    class.contains("layoutboard") || class.contains("mosslayout")
+        .is_some_and(|name| name.eq_ignore_ascii_case("MOSSLayoutBoard"))
+}
+
+fn is_moss_layout_node(graph: &Value, path: &str) -> bool {
+    super::workflow::split_node_input(path)
+        .is_some_and(|(id, field)| field == "layout" && is_moss_board(&graph[&id]))
+}
+
+/// 参数、就绪检查、最终执行图共用契约。后者还覆盖锁定模板、预设值及多目标写入。
+pub(super) fn moss_layout_problems(value: &Value, path: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    validate_value(&moss_layout_schema(), value, path, &mut problems);
+    problems
 }
 
 /// 类型判定：JSON 字符串会被解析为结构化类型，并生成子 schema。
@@ -404,7 +410,7 @@ pub(super) fn classify(
         return ("image".to_string(), None);
     }
     // 已识别的布局节点使用稳定结构契约，不因模板为空串而退化成 string。
-    if name == "layout" && is_moss_layout_node(graph, path) {
+    if is_moss_layout_node(graph, path) {
         return ("object".to_string(), Some(moss_layout_schema()));
     }
     // 节点声明优先于模板值：模板里 `cfg: 1` 恰好是整数，不代表这个输入是整数
@@ -1194,31 +1200,34 @@ fn validate_value(schema: &Value, value: &Value, path: &str, problems: &mut Vec<
             }
         }
     }
-    // 非 text 项必须有非空 caption（MOSS 编译只看 caption，缺失等于空元素）。
-    if schema
-        .get("x-captionOrTextRequired")
-        .and_then(Value::as_bool)
-        == Some(true)
-    {
-        if let Some(map) = value.as_object() {
-            let label = map.get("label").and_then(Value::as_str).unwrap_or("object");
-            let has_caption = map
-                .get("caption")
-                .and_then(Value::as_str)
-                .map(|caption| !caption.trim().is_empty())
-                .unwrap_or(false);
-            let has_text = map
-                .get("text")
-                .and_then(Value::as_str)
-                .map(|text| !text.trim().is_empty())
-                .unwrap_or(false);
-            if !has_caption && !has_text {
+    if schema["x-nonBlank"] == true && value.as_str().is_some_and(|s| s.trim().is_empty()) {
+        problems.push(format!("params `{path}` must not be blank"));
+    }
+    if let (Some(keys), Some(map)) = (schema["x-forbiddenKeys"].as_array(), value.as_object()) {
+        for key in keys.iter().filter_map(Value::as_str) {
+            if map.contains_key(key) {
                 problems.push(format!(
-                    "params `{path}.caption` is required and must not be empty (a non-empty `text` is only accepted for `label=text` items)"
+                    "params `{path}.{key}` cannot be used with pixel `box` coordinates"
                 ));
-            } else if label != "text" && !has_caption {
+            }
+        }
+    }
+    if let (Some(max), Some(items)) = (schema["maxItems"].as_u64(), value.as_array()) {
+        if items.len() as u64 > max {
+            problems.push(format!("params `{path}` must contain at most {max} items"));
+            return;
+        }
+    }
+    if let Some(edge) = schema["x-minPixelEdge"].as_i64() {
+        if let Some([x1, y1, x2, y2]) = value.as_array().map(Vec::as_slice) {
+            let valid = |a: &Value, b: &Value| {
+                a.as_i64()
+                    .zip(b.as_i64())
+                    .is_some_and(|(lo, hi)| hi.saturating_sub(lo) >= edge)
+            };
+            if !valid(x1, x2) || !valid(y1, y2) {
                 problems.push(format!(
-                    "params `{path}.caption` is required and must not be empty when `label` is `{label}`"
+                    "params `{path}` must be ordered pixel corners [x1, y1, x2, y2] with both sides at least {edge}px"
                 ));
             }
         }
@@ -1782,7 +1791,7 @@ mod tests {
         assert_eq!(schema["x-layoutStructure"], json!("moss"));
         assert_eq!(
             schema["properties"]["items"]["items"]["required"],
-            json!(["box"])
+            json!(["box", "caption"])
         );
         assert_eq!(
             schema["properties"]["items"]["items"]["properties"]["box"]["x-exactLength"],
@@ -1833,12 +1842,52 @@ mod tests {
         }
     }
 
-    /// 合法的布局值（object 项有 caption，text 项有 text）必须通过。
+    #[test]
+    fn moss_pixel_schema_is_scoped_and_rejects_lossy_inputs() {
+        let item = json!({"caption":"title", "box":[0,0,8,8],"text":"A","label":"text"});
+        let valid = json!({"items":vec![item.clone(); 16]});
+        assert!(validate_layout_value(valid).is_empty());
+        for (value, field) in [
+            (
+                json!({"items":[{"label":"text","text":"A","box":[0,0,8,8]}]}),
+                "caption",
+            ),
+            (json!({"items":[{"text":"A","box":[0,0,8,8]}]}), "caption"),
+            (
+                json!({"items":[{"caption":"  ","box":[0,0,8,8]}]}),
+                "caption",
+            ),
+            (json!({"items":[{"caption":"cup","box":[0,0,7,8]}]}), "8px"),
+            (
+                json!({"items":[{"caption":"cup","box":[0,8,8,0]}]}),
+                "[x1, y1, x2, y2]",
+            ),
+            (json!({"items":vec![item.clone(); 17]}), "16"),
+        ] {
+            let errors = validate_layout_value(value);
+            assert!(errors.iter().any(|e| e.contains(field)), "{errors:?}");
+        }
+        for key in ["bbox", "bbox_coord_space", "bbox_format"] {
+            let mut value = json!({"items":[item.clone()]});
+            value[key] = json!("foreign");
+            assert!(validate_layout_value(value.clone())
+                .iter()
+                .any(|e| e.contains(key)));
+            value.as_object_mut().unwrap().remove(key);
+            value["items"][0][key] = json!("foreign");
+            assert!(validate_layout_value(value).iter().any(|e| e.contains(key)));
+        }
+        let other = json!({"20":{"class_type":"OtherLayoutBoard","inputs":{"layout":""}}});
+        assert!(!is_moss_layout_node(&other, "20.layout"));
+        assert!(is_moss_layout_node(&layout_graph(), "20.inputs.layout"));
+    }
+
+    /// 文字框的 caption 描述样式，text 保留原文，二者不可互相替代。
     #[test]
     fn accepts_structurally_valid_layout_value() {
         let problems = validate_layout_value(json!({"items": [
             {"label": "object", "caption": "a cup", "box": [0, 0, 10, 10]},
-            {"label": "text", "text": "标题", "box": [0, 10, 20, 20]}
+            {"label": "text", "caption": "title", "text": "标题", "box": [0, 10, 20, 20]}
         ]}));
         assert!(problems.is_empty(), "{problems:?}");
     }

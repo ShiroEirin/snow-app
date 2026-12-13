@@ -194,7 +194,7 @@ fn moss_writes_structured_layout_and_syncs_size_everywhere() {
         "width": 1024,
         "height": 1536,
         "items": [
-            { "label": "subject", "caption": "a girl in a snowy field", "box": [96, 128, 832, 1280] }
+            { "label": "object", "caption": "a girl in a snowy field", "box": [96, 128, 832, 1280] }
         ]
     });
     let mut extra = serde_json::Map::new();
@@ -218,7 +218,7 @@ fn moss_writes_structured_layout_and_syncs_size_everywhere() {
         .and_then(Value::as_str)
         .expect("layout must be written as JSON text");
     let parsed: Value = serde_json::from_str(written).expect("layout text must stay valid JSON");
-    assert_eq!(parsed["items"][0]["label"], json!("subject"));
+    assert_eq!(parsed["items"][0]["label"], json!("object"));
     assert_eq!(parsed["width"], json!(1024));
     assert_eq!(parsed["height"], json!(1536));
     // 三处尺寸：latent、布局节点、布局文档。
@@ -231,6 +231,7 @@ fn moss_writes_structured_layout_and_syncs_size_everywhere() {
         Some((1024, 1536)),
         "effective size must follow the injected graph"
     );
+    assert_eq!(prepared.layout_error, None, "pixel layout must be valid");
     assert_eq!(
         prepared.layout_overflow, None,
         "in-bounds layout must not be flagged"

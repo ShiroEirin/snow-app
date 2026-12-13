@@ -2105,114 +2105,96 @@ pub fn read_path<'a>(graph: &'a Value, path: &str) -> Option<&'a Value> {
     Some(current)
 }
 
-/// 布局文档的结构 + 越界检查。JSON 合法 ≠ MOSS 布局合法：
-/// 缺 `items` / `box`、`label=text` 没有 `text`、坐标不是 4 个整数都必须拒绝。
-///
-/// 字段口径按 MOSS 布局规范：`box` 必填（4 个整数）；`label` 可省略（默认
-/// `object`）；`caption` 必填，但 `label=text` 的项可以用非空 `text` 代替。
-fn layout_problems(layout: &Value, width: u64, height: u64) -> Vec<String> {
-    let mut problems: Vec<String> = Vec::new();
-    let Some(map) = layout.as_object() else {
-        return vec!["layout must be a JSON object".to_string()];
-    };
-    let Some(items) = map.get("items").and_then(Value::as_array) else {
-        return vec!["layout.items must be an array".to_string()];
-    };
-    if items.is_empty() {
-        return vec!["layout.items must contain at least one item".to_string()];
-    }
-    let max_width = i64::try_from(width).unwrap_or(i64::MAX);
-    let max_height = i64::try_from(height).unwrap_or(i64::MAX);
-    let mut out_of_bounds = 0usize;
-    for (index, item) in items.iter().enumerate() {
-        let Some(object) = item.as_object() else {
-            problems.push(format!("layout.items[{index}] must be an object"));
-            continue;
-        };
-        // label 可省略（默认 object）；未知类别不在这里拒绝——编译阶段把它当
-        // 普通元素处理，结构校验只保证 `box` / `caption` / `text` 的完整性。
-        if let Some(label) = object.get("label") {
-            if !label.is_string() {
-                problems.push(format!(
-                    "layout.items[{index}].label must be a string"
-                ));
-            }
-        }
-        let label = object.get("label").and_then(Value::as_str).unwrap_or("object");
-        let text = object
-            .get("text")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|text| !text.is_empty());
-        if label == "text" && text.is_none() {
-            problems.push(format!(
-                "layout.items[{index}] has label `text` but no non-empty `text`"
-            ));
-        }
-        let caption = object
-            .get("caption")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|caption| !caption.is_empty());
-        if caption.is_none() && text.is_none() {
-            problems.push(format!(
-                "layout.items[{index}] is missing a non-empty `caption` (required unless the item is a `text` item)"
-            ));
-        }
-        if let Some(caption) = object.get("caption") {
-            if !caption.is_string() {
-                problems.push(format!("layout.items[{index}].caption must be a string"));
-            }
-        }
-        let Some(values) = object.get("box").and_then(Value::as_array) else {
-            problems.push(format!("layout.items[{index}] is missing `box`"));
-            continue;
-        };
-        if values.len() != 4 {
-            problems.push(format!(
-                "layout.items[{index}].box must contain exactly 4 integers, got {}",
-                values.len()
-            ));
-            continue;
-        }
-        let Some(coords) = values.iter().map(Value::as_i64).collect::<Option<Vec<i64>>>() else {
-            problems.push(format!(
-                "layout.items[{index}].box must contain only integers"
-            ));
-            continue;
-        };
-        let (x1, y1, x2, y2) = (coords[0], coords[1], coords[2], coords[3]);
-        if x1 < 0 || y1 < 0 || x2 <= x1 || y2 <= y1 || x2 > max_width || y2 > max_height {
-            out_of_bounds += 1;
-        }
-    }
-    if out_of_bounds > 0 {
-        problems.push(format!(
-            "layout has {out_of_bounds} box(es) outside {width}x{height}; each box is [x1, y1, x2, y2] with 0 <= x1 < x2 <= {width} and 0 <= y1 < y2 <= {height}; adjust the boxes or size (boxes were not changed automatically)"
-        ));
-    }
-    problems
+/// 结构错误不可由 allowLayoutOverflow 放行；只有画布裁切是可选择接受的。
+#[derive(Default)]
+struct LayoutCheck {
+    errors: Vec<String>,
+    overflow: Vec<String>,
+    expected: Vec<(String, usize)>,
 }
 
-/// 把布局问题压成一条可操作消息（最多列 4 条）。
-fn layout_problem_message(layout: &Value, width: u64, height: u64) -> Option<String> {
-    let problems = layout_problems(layout, width, height);
-    if problems.is_empty() {
-        return None;
-    }
-    let shown = problems.iter().take(4).cloned().collect::<Vec<_>>().join("; ");
-    let more = if problems.len() > 4 {
-        format!(" (+{} more)", problems.len() - 4)
-    } else {
-        String::new()
+/// 检查执行图而非首个可写映射：锁定模板、固定预设、别名和后续阶段也会实际执行。
+fn check_moss_layouts(graph: &Value, fallback: (u64, u64)) -> LayoutCheck {
+    let mut check = LayoutCheck::default();
+    let Some(nodes) = graph.as_object() else {
+        return check;
     };
-    Some(format!("{shown}{more}"))
+    for (id, node) in nodes {
+        if !super::contract::is_moss_board(node) {
+            continue;
+        }
+        let inputs = &node["inputs"];
+        let Some(raw) = inputs.get("layout") else {
+            continue;
+        };
+        // 空白模板表示纯提示词。上游连线的运行时值由节点负责，不能当作文档。
+        if raw.as_str().is_some_and(|s| s.trim().is_empty())
+            || super::profile::link_source(raw).is_some()
+        {
+            continue;
+        }
+        let path = format!("{id}.layout");
+        let parsed;
+        let layout = if let Some(text) = raw.as_str() {
+            match serde_json::from_str::<Value>(text) {
+                Ok(value) => {
+                    parsed = value;
+                    &parsed
+                }
+                // 非 JSON 原生稿由插件解析，不将它重写成 Snow 的像素稿。
+                Err(_) if !text.trim_start().starts_with(['{', '[']) => continue,
+                Err(_) => {
+                    check.errors.push(format!("`{path}` must be valid JSON"));
+                    continue;
+                }
+            }
+        } else {
+            raw
+        };
+        let problems = super::contract::moss_layout_problems(layout, &path);
+        if !problems.is_empty() {
+            check.errors.extend(problems.into_iter().take(4));
+            continue;
+        }
+        // 文档尺寸影响插件的中心坐标。无统一 size 时不可将其他阶段的尺寸写进此节点。
+        let stage = inputs["width"].as_u64().zip(inputs["height"].as_u64());
+        let (width, height) = stage.unwrap_or(fallback);
+        let doc_width = layout["width"].as_u64().unwrap_or(width);
+        let doc_height = layout["height"].as_u64().unwrap_or(height);
+        if stage.is_some() && (doc_width, doc_height) != (width, height) {
+            check.errors.push(format!(
+                "`{path}` dimensions must match the board {width}x{height}"
+            ));
+        }
+        // 同时检查文档与执行画布：文档不能放大边界，缺少节点尺寸时也不能忽略较小的稿面。
+        let width = width.min(doc_width);
+        let height = height.min(doc_height);
+        let Some(items) = layout["items"].as_array() else {
+            continue;
+        };
+        check.expected.push((id.clone(), items.len()));
+        let outside = items
+            .iter()
+            .filter(|item| {
+                let b = &item["box"];
+                b[0].as_u64().is_none()
+                    || b[1].as_u64().is_none()
+                    || b[2].as_u64().is_none_or(|x| x > width)
+                    || b[3].as_u64().is_none_or(|y| y > height)
+            })
+            .count();
+        if outside > 0 {
+            check.overflow.push(format!(
+                "`{path}` has {outside} box(es) outside {width}x{height}; use pixel corners [x1, y1, x2, y2] within the canvas (boxes were not changed automatically)"
+            ));
+        }
+    }
+    check
 }
 
 /// 模板里已有布局 JSON、但本次请求没有覆盖 layout 时，直接同步它的宽高。
 ///
-/// 不自动改 `items[].box`：构图属于用户/工作流作者的决定。box 越界时返回
-/// 说明文本，由调用方决定是否拒绝提交（默认拒绝，显式允许才继续）。
+/// 这里只同步尺寸。所有目标都在最终构图后统一校验，不自动修改构图。
 fn sync_template_layout_size(
     graph: &mut Value,
     param_map: &HashMap<String, Vec<String>>,
@@ -2220,32 +2202,18 @@ fn sync_template_layout_size(
     width: u64,
     height: u64,
     warnings: &mut Vec<String>,
-) -> Option<String> {
-    let paths = param_map.get("layout").cloned().unwrap_or_default();
-    if paths.is_empty() {
-        return None;
-    }
-    if let Some(extra) = extra {
-        let has_layout = extra.keys().any(|key| {
-            key == "layout"
-                || paths.iter().any(|path| {
-                    canonical_segments(path).join(".") == canonical_segments(key).join(".")
-                })
-        });
-        if has_layout {
-            return None;
+) {
+    for path in param_map.get("layout").into_iter().flatten() {
+        if extra.is_some_and(|extra| {
+            extra
+                .keys()
+                .any(|key| key == "layout" || normalize_path(key) == normalize_path(path))
+        }) {
+            continue;
         }
-    }
-    let mut overflow: Option<String> = None;
-    for path in paths {
-        let Some(current) = read_path(graph, &path) else {
+        let Some(text) = read_path(graph, path).and_then(Value::as_str) else {
             continue;
         };
-        let Some(text) = current.as_str() else {
-            continue;
-        };
-        // 模板里留空的 layout 就是「没有布局文档」（纯文生图用法）：
-        // 没有东西可同步，不该报一条看不懂的「不是合法 JSON」。
         if text.trim().is_empty() {
             continue;
         }
@@ -2260,23 +2228,16 @@ fn sync_template_layout_size(
         }
         layout["width"] = json!(width);
         layout["height"] = json!(height);
-        if let Some(message) = layout_problem_message(&layout, width, height) {
-            warnings.push(message.clone());
-            if overflow.is_none() {
-                overflow = Some(message);
-            }
-        }
         let mut local_warnings = Vec::new();
         set_value(
             graph,
-            Some(&vec![path]),
+            Some(&vec![path.clone()]),
             Value::String(layout.to_string()),
             "layout",
             &mut local_warnings,
         );
         warnings.extend(local_warnings);
     }
-    overflow
 }
 
 /// 从有效 `paramMap` 中剔除被锁定的目标路径。
@@ -2310,6 +2271,10 @@ pub struct PreparedGraph {
     pub warnings: Vec<String>,
     /// 布局 box 越界说明；默认应拒绝提交，显式允许时才只保留告警。
     pub layout_overflow: Option<String>,
+    /// 不可由裁切选项绕过的结构错误。
+    pub layout_error: Option<String>,
+    /// 只保留节点与期望框数，用于回执核对，不回传原始布局。
+    pub(crate) layout_counts: Vec<(String, usize)>,
     /// 注入后图里的**最终**宽高（读不到时回退模板值）。调用方必须用它
     /// 复查像素预算，不能只信 resolve 阶段的默认尺寸。
     pub effective_size: Option<(u64, u64)>,
@@ -2446,14 +2411,13 @@ pub(crate) fn prepare_graph_with_size_mode(
 
     // 布局文档的 width/height 跟着 size 走（第三处同步，代码负责而不是调用方）。
     let mut extra_owned = extra.cloned();
-    let mut layout_overflow = None;
     if sync_size {
         if let Some(extra_map) = extra_owned.as_mut() {
             sync_layout_size(extra_map, param_map, width, height, &mut warnings);
         }
         // 本次没有覆盖 layout 时，模板里的布局 JSON 也要跟着 size 走，
         // 否则 latent / 布局节点 / 布局文档三处尺寸会不一致。
-        layout_overflow = sync_template_layout_size(
+        sync_template_layout_size(
             &mut graph,
             param_map,
             extra_owned.as_ref(),
@@ -2488,37 +2452,10 @@ pub(crate) fn prepare_graph_with_size_mode(
             _ => (width, height),
         }
     };
-    let mut layout_messages: Vec<String> = Vec::new();
-    for path in param_map.get("layout").map(Vec::as_slice).unwrap_or(&[]) {
-        let Some(text) = read_path(&graph, path).and_then(Value::as_str) else {
-            continue;
-        };
-        let Ok(final_layout) = serde_json::from_str::<Value>(text) else {
-            continue;
-        };
-        // 多阶段未统一尺寸时，以布局节点自身绑定的宽高为准。不能信任请求中
-        // layout 文档自报的尺寸；没有同节点尺寸对时沿用既有画布检查。
-        let dimension = |name: &str| {
-            let node = path.split_once('.')?.0;
-            let target = raw_param_map.get(name)?.iter().find(|p| {
-                p.split_once('.').is_some_and(|(id, _)| id == node)
-            })?;
-            read_path(&graph, target)?.as_u64()
-        };
-        let canvas = if sync_size {
-            check_size
-        } else {
-            dimension("width").zip(dimension("height")).unwrap_or(check_size)
-        };
-        if let Some(message) = layout_problem_message(&final_layout, canvas.0, canvas.1) {
-            if !layout_messages.iter().any(|existing| existing == &message) {
-                layout_messages.push(message);
-            }
-        }
-    }
-    if !layout_messages.is_empty() {
-        layout_overflow = Some(layout_messages.join(" | "));
-    }
+    let check = check_moss_layouts(&graph, check_size);
+    let layout_error = (!check.errors.is_empty()).then(|| check.errors.join(" | "));
+    let layout_overflow = (!check.overflow.is_empty()).then(|| check.overflow.join(" | "));
+    warnings.extend(check.overflow);
 
     // 已识别采样链的 negative 在 CFG=1 时没有实际作用；按本次覆盖后的有效值
     // 判断，避免 Agent 以为负向词已经生效。
@@ -2535,6 +2472,8 @@ pub(crate) fn prepare_graph_with_size_mode(
         injected,
         warnings,
         layout_overflow,
+        layout_error,
+        layout_counts: check.expected,
         effective_size: Some(check_size),
     }
 }
@@ -3427,27 +3366,21 @@ mod tests {
         assert!(overflow.contains("outside 1024x1024"), "{overflow}");
     }
 
-    /// 回归：按 [x, y, w, h] 误填的反转 box 必须判越界，且报错写明坐标约定。
-    ///
-    /// 真机（2026-11-30，moss-image-layout-merge）：`[980, 100, 500, 800]` 四个坐标
-    /// 都落在 1536x1024 内，只因 x2 < x1 被拒；原报错只说 outside，看不出原因。
     #[test]
-    fn explains_box_corner_order_when_a_box_is_inverted() {
-        let inverted = json!({
-            "width": 1536,
-            "height": 1024,
-            "items": [{ "label": "text", "text": "雪", "box": [980, 100, 500, 800] }]
-        });
-        let message = layout_problems(&inverted, 1536, 1024).join("\n");
-        assert!(message.contains("1 box(es) outside 1536x1024"), "{message}");
-        assert!(message.contains("[x1, y1, x2, y2]"), "{message}");
-
-        let corrected = json!({
-            "width": 1536,
-            "height": 1024,
-            "items": [{ "label": "text", "text": "雪", "box": [980, 100, 1480, 900] }]
-        });
-        assert!(layout_problems(&corrected, 1536, 1024).is_empty());
+    fn inverted_corners_are_structural_and_cannot_be_accepted_as_cropping() {
+        let check = |x2| {
+            check_moss_layouts(
+                &json!({
+                    "20": {"class_type":"MOSSLayoutBoard", "inputs":{"layout":{
+                        "items":[{"label":"text","caption":"title","text":"雪","box":[980,100,x2,800]}]
+                    }}}
+                }),
+                (1536, 1024),
+            )
+        };
+        assert!(check(500).errors.join(" ").contains("[x1, y1, x2, y2]"));
+        assert!(check(1480).errors.is_empty());
+        assert!(check(1600).overflow[0].contains("outside 1536x1024"));
     }
 
     /// box 全部在新画布内时不得误报越界。
@@ -3682,8 +3615,8 @@ mod tests {
         let mut map = HashMap::new();
         map.insert("layout".to_string(), vec!["20.layout".to_string()]);
         let prepared = prepare_graph_unlocked(&template, &map, "a", None, 1024, 1024, 7, None, true);
-        let overflow = prepared.layout_overflow.expect("overflow reported");
-        assert!(overflow.contains("2 box"), "{overflow}");
+        let error = prepared.layout_error.expect("inverted box is not a cropping option");
+        assert!(error.contains("items[1].box"), "{error}");
     }
 
     /// 只声明一个 role 或未知 role 不算解歧。
@@ -4000,42 +3933,44 @@ mod tests {
         assert!(error.contains("nodePath"), "{error}");
     }
 
-    /// MOSS 布局的结构缺口必须 fail-closed：缺 box / box 长度不对 /
-    /// label=text 无 text / 缺 caption / items 为空。
     #[test]
-    fn reports_structural_layout_problems() {
-        let cases = [
-            (json!({"items": [{"label": "text"}]}), "missing `box`"),
-            (
-                json!({"items": [{"caption": "x", "box": [0, 0, 10]}]}),
-                "exactly 4 integers",
-            ),
-            (
-                json!({"items": [{"label": "text", "box": [0, 0, 10, 10]}]}),
-                "no non-empty `text`",
-            ),
-            (
-                json!({"items": [{"box": [0, 0, 10, 10]}]}),
-                "missing a non-empty `caption`",
-            ),
-            (json!({}), "layout.items must be an array"),
-            (json!({"items": []}), "at least one item"),
-        ];
-        for (layout, needle) in cases {
-            let message = layout_problem_message(&layout, 512, 512)
-                .unwrap_or_else(|| panic!("expected a problem containing `{needle}`"));
-            assert!(message.contains(needle), "expected `{needle}` in `{message}`");
-        }
-    }
-
-    /// 合法布局（object 项有 caption，text 项带 text）不得误报。
-    #[test]
-    fn accepts_well_formed_layout_document() {
+    fn validates_moss_layouts_even_when_locked_and_ignores_other_boards() {
         let layout = json!({"items": [
             {"label": "object", "caption": "a cup", "box": [0, 0, 100, 100]},
-            {"label": "text", "text": "夜航西飞", "box": [0, 100, 200, 200]}
+            {"label": "text", "caption":"title", "text": "夜航西飞", "box": [0, 100, 200, 200]}
         ]});
-        assert!(layout_problem_message(&layout, 512, 512).is_none());
+        let mut graph = json!({
+            "1":{"class_type":"MOSSLayoutBoard","inputs":{"layout":layout.to_string()}},
+            "2":{"class_type":"MOSSLayoutBoard","inputs":{"layout":""}},
+            "3":{"class_type":"OtherLayoutBoard","inputs":{"layout":"{bad"}},
+            "4":{"class_type":"MOSSLayoutBoard","inputs":{"layout":["1",1]}}
+        });
+        let check = check_moss_layouts(&graph, (512, 512));
+        assert!(check.errors.is_empty() && check.overflow.is_empty());
+        assert_eq!(check.expected, vec![("1".to_string(), 2)]);
+        let mut bad = layout;
+        bad["items"][1].as_object_mut().unwrap().remove("caption");
+        graph["2"]["inputs"]["layout"] = json!(bad.to_string());
+        let map = parse_param_map(r#"{"layout":["1.layout","2.layout"]}"#).unwrap();
+        let locked = [normalize_path("2.layout")].into_iter().collect();
+        let prepared = prepare_graph_with_size_mode(
+            &graph,
+            &map,
+            "",
+            None,
+            512,
+            512,
+            None,
+            None,
+            SizeMode::Template,
+            &locked,
+        );
+        assert_eq!(prepared.graph, graph);
+        let error = prepared.layout_error.expect("invalid locked template");
+        assert!(
+            error.contains("2.layout.items[1]") && error.contains("caption"),
+            "{error}"
+        );
     }
 
     /// Readiness：模板引用但本机未装的模型文件必须报出来；示例参考图不参与。
@@ -4458,7 +4393,7 @@ mod tests {
             json!({
                 "width": 512,
                 "height": 512,
-                "items": [{ "box": box_coords }]
+                "items": [{ "caption": "panel", "box": box_coords }]
             })
             .to_string()
         };
@@ -4510,18 +4445,27 @@ mod tests {
     #[test]
     fn layout_uses_its_stage_dimensions_without_broadcasting_template_size() {
         let map = parse_param_map(r#"{"width":["1.width","4.width"],"height":["1.height","4.height"],"layout":"4.layout"}"#).unwrap();
-        for (edge, overflow) in [(950, false), (1050, true)] {
-            let layout = json!({"width":2048,"height":2048,
+        for (edge, w, overflow) in [(950, 1024, false), (1050, 1024, true), (950, 2048, false)] {
+            let layout = json!({"width":w,"height":960,
                 "items":[{"caption":"stage 4", "box":[800, 100, edge, 300]}]});
             let template = json!({
                 "1":{"inputs":{"width":768,"height":768}},
-                "4":{"inputs":{"width":1024,"height":960,"layout":layout.to_string()}}
+                "4":{"class_type":"MOSSLayoutBoard","inputs":{"width":1024,"height":960,"layout":layout.to_string()}}
             });
             let prepared = prepare_graph_with_size_mode(
-                &template, &map, "", None, 768, 768, None, None,
-                SizeMode::Template, &Default::default(),
+                &template,
+                &map,
+                "",
+                None,
+                768,
+                768,
+                None,
+                None,
+                SizeMode::Template,
+                &Default::default(),
             );
             assert_eq!(prepared.graph, template);
+            assert_eq!(prepared.layout_error.is_some(), w != 1024);
             assert_eq!(prepared.layout_overflow.is_some(), overflow);
         }
     }

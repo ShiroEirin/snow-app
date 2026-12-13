@@ -116,14 +116,34 @@ export type ComfyLayoutControl = {
   structure: string;
 };
 
-/** 布局校验失败的原因（由界面翻译，纯函数不碰 i18n）。 */
+export const MOSS_MAX_ITEMS = 16;
+export const MOSS_MIN_BOX = 8;
+
+/** 布局校验失败的原因（条目下标从零开始，由界面翻译）。 */
 export type ComfyLayoutError =
-  | { code: "empty" }
-  | { code: "badBox"; index: number }
-  | { code: "boxOrder"; index: number }
-  | { code: "boxBounds"; index: number }
-  | { code: "textRequired"; index: number }
-  | { code: "captionOrText"; index: number };
+  | {
+      code:
+        | "badLayout"
+        | "badSize"
+        | "badLayoutCaption"
+        | "mixedLayout"
+        | "empty"
+        | "tooMany";
+    }
+  | {
+      code:
+        | "badItem"
+        | "badLabel"
+        | "mixedItem"
+        | "badBox"
+        | "boxOrder"
+        | "boxBounds"
+        | "boxTooSmall"
+        | "captionRequired"
+        | "badText"
+        | "textRequired";
+      index: number;
+    };
 
 /** 由顶层参数或专用控件承载的语义：不进通用标量列表。 */
 const DEDICATED_SEMANTICS = new Set([
@@ -487,147 +507,169 @@ export const deriveComfyWorkbenchControls = (
   };
 };
 
-/**
- * 校验当前布局（与后端越界检查同一组规则，提交前先拦下）。
- *
- * `size` 是画布逻辑尺寸：给了就必须所有框都落在画布内；不给就只校验次序与
- * 必填项（后端仍会按真实画布复查）。
- */
-export const validateLayout = (
-  layout: ComfyLayout,
-  size?: { width: number; height: number } | null,
-): ComfyLayoutError | null => {
-  if (!Array.isArray(layout.items) || layout.items.length === 0) {
-    return { code: "empty" };
-  }
-  for (let index = 0; index < layout.items.length; index += 1) {
-    const item = layout.items[index];
-    const box = item?.box;
+type LayoutSize = { width: number; height: number };
+const hasBbox = (value: object) =>
+  has(value, "bbox") ||
+  has(value, "bbox_coord_space") ||
+  has(value, "bbox_format");
+const validDimension = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+
+function boxIssue(
+  box: unknown,
+  index: number,
+  size: LayoutSize,
+  checkMinimum: boolean,
+): ComfyLayoutError | null {
+  if (
+    !Array.isArray(box) ||
+    box.length !== 4 ||
+    !box.every(Number.isSafeInteger)
+  )
+    return { code: "badBox", index };
+  const [x1, y1, x2, y2] = box;
+  if (x1 < 0 || y1 < 0 || x1 >= x2 || y1 >= y2)
+    return { code: "boxOrder", index };
+  if (x2 > size.width || y2 > size.height) return { code: "boxBounds", index };
+  if (checkMinimum && (x2 - x1 < MOSS_MIN_BOX || y2 - y1 < MOSS_MIN_BOX))
+    return { code: "boxTooSmall", index };
+  return null;
+}
+
+/** 仅用于 MOSS。读取旧草稿只要求能安全编辑；应用和提交必须满足完整契约。 */
+function checkMossLayout(
+  layout: unknown,
+  mode: "read" | "submit",
+  size?: LayoutSize | null,
+): ComfyLayoutError | null {
+  const strict = mode === "submit";
+  if (!isRecord(layout)) return { code: "badLayout" };
+  if (hasBbox(layout) && (strict || !Array.isArray(layout.items)))
+    return { code: "mixedLayout" };
+  if (!Array.isArray(layout.items)) return { code: "badLayout" };
+  if (strict && !layout.items.length) return { code: "empty" };
+  if (strict && layout.items.length > MOSS_MAX_ITEMS)
+    return { code: "tooMany" };
+  if (layout.caption !== undefined && typeof layout.caption !== "string")
+    return { code: "badLayoutCaption" };
+  const { width, height } = layout;
+  if (
+    (width !== undefined && !validDimension(width)) ||
+    (height !== undefined && !validDimension(height)) ||
+    (size && (!validDimension(size.width) || !validDimension(size.height)))
+  )
+    return { code: "badSize" };
+  // 历史记录缺尺寸才借用画布；提交时原始坐标和当前画布都不能越界。
+  const limit = (declared: number | undefined, current?: number) =>
+    strict
+      ? Math.min(declared ?? Infinity, current ?? Infinity)
+      : (declared ?? current ?? Infinity);
+  const bounds = {
+    width: limit(width, size?.width),
+    height: limit(height, size?.height),
+  };
+  for (const [index, item] of layout.items.entries()) {
+    if (!isRecord(item)) return { code: "badItem", index };
+    if (hasBbox(item) && (strict || !Array.isArray(item.box)))
+      return { code: "mixedItem", index };
+    const { label = "object", caption, text } = item;
+    if (label !== "object" && label !== "text" && label !== "character")
+      return { code: "badLabel", index };
+    const issue = boxIssue(item.box, index, bounds, strict);
+    if (issue) return issue;
     if (
-      !Array.isArray(box) ||
-      box.length !== 4 ||
-      !box.every((value) => Number.isInteger(value))
-    ) {
-      return { code: "badBox", index };
-    }
-    const [x1, y1, x2, y2] = box;
-    if (x1 < 0 || y1 < 0 || x1 >= x2 || y1 >= y2) {
-      return { code: "boxOrder", index };
-    }
-    if (size && (x2 > size.width || y2 > size.height)) {
-      return { code: "boxBounds", index };
-    }
-    if (item.label === "text" && !(item.text ?? "").trim()) {
+      (strict || caption !== undefined) &&
+      (typeof caption !== "string" || (strict && !caption.trim()))
+    )
+      return { code: "captionRequired", index };
+    if (
+      strict &&
+      label === "text" &&
+      (typeof text !== "string" || !text.trim())
+    )
       return { code: "textRequired", index };
-    }
-    if (!(item.caption ?? "").trim() && !(item.text ?? "").trim()) {
-      return { code: "captionOrText", index };
-    }
+    if (text !== undefined && typeof text !== "string")
+      return { code: label === "text" ? "textRequired" : "badText", index };
   }
   return null;
-};
+}
 
-/**
- * 按画布尺寸变化**等比缩放**所有框。
- *
- * 后端 `sync_layout_size` 只把 `layout.width/height` 改成新尺寸，**不缩放 box**；
- * 不缩放的话改尺寸后越界检查会直接拒绝提交。这里负责这一步，保证界面所见即所求。
- */
+export const validateLayout = (layout: ComfyLayout, size?: LayoutSize | null) =>
+  checkMossLayout(layout, "submit", size);
+
+/** 后端只同步宽高。源框不合法时保留原稿供修正，不能靠放大、取整或裁切掩盖错误。 */
 export const scaleLayout = (
   layout: ComfyLayout,
-  from: { width: number; height: number },
-  to: { width: number; height: number },
+  from: LayoutSize,
+  to: LayoutSize,
 ): ComfyLayout => {
-  const safeFrom = {
-    width: from.width > 0 ? from.width : 1,
-    height: from.height > 0 ? from.height : 1,
-  };
-  const clamp = (value: number, max: number) =>
-    Math.max(0, Math.min(max, Math.round(value)));
+  if (
+    ![from.width, from.height, to.width, to.height].every(validDimension) ||
+    (layout.width !== undefined && layout.width !== from.width) ||
+    (layout.height !== undefined && layout.height !== from.height) ||
+    layout.items.some((item, index) => boxIssue(item?.box, index, from, true))
+  )
+    return layout;
   return {
     ...layout,
     width: to.width,
     height: to.height,
-    items: layout.items.map((item) => {
+    items: layout.items.map((item): ComfyLayoutItem => {
       const [x1, y1, x2, y2] = item.box;
-      const nx1 = clamp((x1 * to.width) / safeFrom.width, to.width - 1);
-      const ny1 = clamp((y1 * to.height) / safeFrom.height, to.height - 1);
-      const nx2 = clamp((x2 * to.width) / safeFrom.width, to.width);
-      const ny2 = clamp((y2 * to.height) / safeFrom.height, to.height);
       return {
         ...item,
-        box: [nx1, ny1, Math.max(nx1 + 1, nx2), Math.max(ny1 + 1, ny2)] as [
-          number,
-          number,
-          number,
-          number,
+        box: [
+          Math.round((x1 * to.width) / from.width),
+          Math.round((y1 * to.height) / from.height),
+          Math.round((x2 * to.width) / from.width),
+          Math.round((y2 * to.height) / from.height),
         ],
       };
     }),
   };
 };
 
-/** JSON 视图 → 布局对象（非法结构一律拒绝，不做猜测式修补）。 */
-export const parseLayoutJson = (
+/** 保留旧布局的扩展字段和原文；可读不等于可提交。 */
+export function parseLayoutJson(
   text: string,
-): { layout?: ComfyLayout; error?: string } => {
+  fallbackSize?: LayoutSize,
+):
+  | { layout: ComfyLayout; error?: never }
+  | {
+      layout?: never;
+      error: ComfyLayoutError | { code: "json"; detail: string };
+    } {
   let parsed: unknown;
   try {
     parsed = parseDrawingJson(text);
   } catch (error) {
-    return { error: error instanceof Error ? error.message : String(error) };
+    const detail = error instanceof Error ? error.message : String(error);
+    return { error: { code: "json", detail } };
   }
-  if (!isRecord(parsed) || !Array.isArray(parsed.items)) {
-    return { error: "layout must be an object with an items array" };
-  }
-  for (const dim of [parsed.width, parsed.height]) {
-    if (
-      dim !== undefined &&
-      (typeof dim !== "number" || !Number.isSafeInteger(dim) || dim <= 0)
-    )
-      return { error: "Invalid layout dimensions" };
-  }
-  const items: ComfyLayoutItem[] = [];
-  for (const raw of parsed.items) {
-    if (!isRecord(raw)) {
-      return { error: "each layout item must be an object" };
-    }
-    const box = raw.box;
-    if (
-      !Array.isArray(box) ||
-      box.length !== 4 ||
-      !box.every((value) => typeof value === "number")
-    ) {
-      return { error: "each layout item needs box: [x1, y1, x2, y2]" };
-    }
-    const label = raw.label;
-    if (label !== "object" && label !== "text" && label !== "character") {
-      return { error: "label must be object, text or character" };
-    }
-    if (
-      [raw.caption, raw.text].some(
-        (x) => x !== undefined && typeof x !== "string",
-      )
-    )
-      return { error: "Invalid layout text" };
-    items.push({ ...raw, label, box: box as ComfyLayoutItem["box"] });
-  }
-  const layout: ComfyLayout = { ...parsed, items };
-  return { layout };
-};
+  const error = checkMossLayout(parsed, "read", fallbackSize);
+  if (error) return { error };
+  const layout = parsed as ComfyLayout;
+  return {
+    layout: {
+      ...layout,
+      items: layout.items.map((item) => ({
+        ...item,
+        label: item.label ?? "object",
+      })),
+    },
+  };
+}
 
 /** 布局校验错误 → i18n key（界面自己补 defaultValue 与 index）。 */
 export const layoutErrorI18nKey = (error: ComfyLayoutError): string =>
   `rightPanel.aiDrawing.layout.err.${error.code}`;
 
-/** 提交前把布局规整成后端 schema 要求的外形（丢弃空的可选字段）。 */
+/** 校验后只省略未定义的可选字段，保留原文、空白和扩展字段。 */
 export const normalizeLayoutForSubmit = (layout: ComfyLayout): ComfyLayout => ({
   ...layout,
-  items: layout.items.map(({ caption, text, ...item }) => ({
-    ...item,
-    ...(caption?.trim() ? { caption } : {}),
-    ...(text?.trim() ? { text } : {}),
-  })),
+  items: layout.items.map(({ text, ...item }) =>
+    text === undefined ? item : { ...item, text },
+  ),
 });
 
 export type ComfyParamValue =
@@ -1072,8 +1114,8 @@ export const buildWorkflowParams = (
       params[control.name] = coerced.value;
     }
   }
-  if (controls.layout && options?.layout) {
-    const invalid = validateLayout(options.layout, options.layoutSize ?? null);
+  if (controls.layout?.structure === "moss" && options?.layout != null) {
+    const invalid = validateLayout(options.layout, options.layoutSize);
     if (invalid) {
       return { params: {}, layoutError: invalid };
     }

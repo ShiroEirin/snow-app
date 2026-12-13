@@ -12,7 +12,7 @@ type DraftResult =
   | { layout: ComfyLayout; error: null }
   | {
       layout: null;
-      error: ComfyLayoutError | { code: "json"; detail?: string };
+      error: ComfyLayoutError | { code: "json"; detail: string };
     };
 
 /** null 表示未编辑 JSON；空字符串是用户输入，绝不能回退到旧画布。 */
@@ -21,14 +21,17 @@ export function resolveLayoutDraft(
   jsonText: string | null,
   size: Size,
 ): DraftResult {
-  const parsed: ReturnType<typeof parseLayoutJson> =
-    jsonText === null ? { layout: draft } : parseLayoutJson(jsonText);
-  if (!parsed.layout) {
-    return { layout: null, error: { code: "json", detail: parsed.error } };
+  let layout = draft;
+  if (jsonText !== null) {
+    const parsed = parseLayoutJson(jsonText);
+    if (parsed.error) return { layout: null, error: parsed.error };
+    layout = parsed.layout;
   }
-  const layout = { ...parsed.layout, ...size };
+  // 先校验原始尺寸，不能用当前画布覆盖错误后再校验。
   const error = validateLayout(layout, size);
-  return error ? { layout: null, error } : { layout, error: null };
+  return error
+    ? { layout: null, error }
+    : { layout: { ...layout, ...size }, error: null };
 }
 
 type KeyInput = Pick<

@@ -68,6 +68,7 @@ pub(super) struct RunReceipt {
     pub(super) cleanup: CleanupOutcome,
     pub(super) request_index: usize,
     pub(super) missing_outputs: Vec<Value>,
+    pub(super) layout_warning: bool,
 }
 
 fn safe_id(id: &str) -> Option<&str> {
@@ -215,6 +216,10 @@ impl RunReceipt {
             }
         }
         result["contentPreview"] = json!(message);
+        // 布局降级和缺图是两种不同结果；没有图片时仍只保留原有错误信息。
+        if generated > 0 && self.layout_warning {
+            result["layoutWarning"] = json!(true);
+        }
         result["partial"] = json!(partial);
         result["missingOutputCount"] = json!(missing);
         result["missingOutputs"] = Value::Array(self.missing_outputs);
@@ -348,6 +353,19 @@ mod tests {
             Value::Object(stages),
             json!({"width":[640,800,800],"height":[640,480,480]})
         );
+    }
+
+    #[test]
+    fn layout_warning_is_not_a_missing_image() {
+        let receipt = RunReceipt {
+            layout_warning: true,
+            ..Default::default()
+        };
+        let mut result = json!({});
+        receipt.finish(&mut result, 1, false);
+        assert_eq!(result["layoutWarning"], true);
+        assert_eq!(result["partial"], false);
+        assert_eq!(result["missingOutputCount"], 0);
     }
 
     #[test]

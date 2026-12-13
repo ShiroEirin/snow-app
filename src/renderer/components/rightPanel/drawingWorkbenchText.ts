@@ -1,4 +1,5 @@
 import type { Locale } from "../../i18n";
+import { historyText } from "../mainContent/chatMessages/toolCalls/imagegenHistory.ts";
 import type { ParsedImageGenResult } from "../mainContent/chatMessages/toolCalls/imagegenUtils";
 
 const messages = {
@@ -189,10 +190,11 @@ export function drawingResultSummary(
   const seed = effectiveParams?.seed;
   const seeds = [...(stages.seed ?? []), ...(stages.noise_seed ?? [])];
   return {
-    partialNote:
-      missing > 0
-        ? `${note} · ${drawingText(locale, "missingOutputs").replace("{count}", String(missing))}`
-        : note,
+    partialNote: [
+      note,
+      missing > 0 && drawingText(locale, "missingOutputs").replace("{count}", String(missing)),
+      history?.layoutWarning && historyText(locale).layoutWarning,
+    ].filter(Boolean).join(" · "),
     stageText: stageText
       ? `${drawingText(locale, "stageValues")} · ${stageText}`
       : "",

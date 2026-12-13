@@ -11,6 +11,7 @@
  * - 变体注入的 seed 范围必须与旧实现一致（2_147_483_647 上界）。
  */
 import assert from "node:assert/strict";
+import { drawingResultSummary } from "../src/renderer/components/rightPanel/drawingWorkbenchText.ts";
 import { registerHooks } from "node:module";
 import { existsSync } from "node:fs";
 
@@ -1097,6 +1098,41 @@ const regressions = [
         "inputImageCount",
       ])
         assert.ok(!(key in JSON.parse(wire)));
+    },
+  ],
+  [
+    "布局告警独立于缺图，工作台和卡片共用三语提示，云端忽略本地标记",
+    () => {
+      const result = parseImageGenResult(
+        receipt({ layoutWarning: true, partial: false }),
+      );
+      assert.equal(result.type, "success");
+      assert.equal(result.history.layoutWarning, true);
+      assert.equal(partialFailureNote(result.history, "", "en"), "");
+      for (const locale of ["en", "zh-CN", "zh-TW"]) {
+        const text = drawingResultSummary(locale, result).partialNote;
+        assert.match(text, /MOSS/);
+        const both = drawingResultSummary(locale, {
+          ...result,
+          history: { ...result.history, missingOutputCount: 2 },
+        }).partialNote;
+        assert.ok(both.includes(text) && both.includes("2"));
+      }
+      assert.equal(
+        parseImageGenResult(receipt({ layoutWarning: "true" })).history
+          .layoutWarning,
+        undefined,
+      );
+      assert.equal(
+        parseImageGenResult(
+          receipt({
+            provider: "openai",
+            layoutWarning: true,
+            effectiveParams: {},
+          }),
+        ).history?.layoutWarning,
+        undefined,
+      );
     },
   ],
   [

@@ -65,6 +65,12 @@ export const ImageGenHistoryPanel = ({
           </span>
         </div>
       ) : null}
+      {history?.layoutWarning && result.type === "success" ? (
+        <div className="tool-call-imagegen-partial-warning" role="alert">
+          <AlertCircle size={12} aria-hidden="true" />
+          <span>{text.layoutWarning}</span>
+        </div>
+      ) : null}
       {rows.length ? (
         <details className="tool-call-imagegen-workflow-details">
           <summary>

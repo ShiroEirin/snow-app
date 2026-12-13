@@ -6,7 +6,6 @@ import {
   coerceScalarValue,
   workflowSeedValue,
   parseLayoutJson,
-  validateLayout,
   type ComfyLayout,
 } from "./comfyContract.ts";
 import { readWorkflowSize } from "./drawingWorkflowSize.ts";
@@ -139,7 +138,7 @@ export function restoreDrawingDraft(
   // 不代替用户越权写入，也不把不完整的恢复结果当作原运行。
   const params = data.params ?? {};
   const editable = new Set(controls.scalars.map((field) => field.name));
-  if (controls.layout) editable.add(controls.layout.name);
+  if (controls.layout?.structure === "moss") editable.add(controls.layout.name);
   if (
     !object(params) ||
     Object.keys(params).some((name) => !editable.has(name)) ||
@@ -195,23 +194,19 @@ export function restoreDrawingDraft(
     values[field.name] = token;
   }
   let layout: ComfyLayout | null = null;
-  if (controls.layout && Object.hasOwn(params, controls.layout.name)) {
+  if (
+    controls.layout?.structure === "moss" &&
+    Object.hasOwn(params, controls.layout.name)
+  ) {
+    const canvas = readWorkflowSize(size) ?? defaultSize;
+    if (!canvas) throw Error("snapshotInput");
+    // 旧文字框可能只有 text；允许还原并编辑，实际提交仍走完整 MOSS 校验。
     const parsed = parseLayoutJson(
       drawingJson(params[controls.layout.name]),
-    ).layout;
-    const canvas = readWorkflowSize(size) ?? defaultSize;
-    if (
-      !parsed ||
-      !canvas ||
-      validateLayout(
-        parsed,
-        parsed.width && parsed.height
-          ? { width: parsed.width, height: parsed.height }
-          : canvas,
-      )
-    )
-      throw Error("snapshotInput");
-    layout = { ...canvas, ...parsed };
+      canvas,
+    );
+    if (!parsed.layout) throw Error("snapshotInput");
+    layout = { ...canvas, ...parsed.layout };
   }
   return {
     prompt,

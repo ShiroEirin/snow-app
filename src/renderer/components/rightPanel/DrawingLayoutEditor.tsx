@@ -21,7 +21,11 @@ import {
 import { Plus, Trash2 } from "lucide-react";
 import { useI18n } from "../../i18n";
 import {
+  layoutErrorI18nKey,
+  MOSS_MAX_ITEMS,
+  MOSS_MIN_BOX as MIN_BOX,
   scaleLayout,
+  validateLayout,
   type ComfyLayout,
   type ComfyLayoutError,
   type ComfyLayoutItem,
@@ -64,7 +68,6 @@ type DragState =
       startBox: [number, number, number, number];
     };
 
-const MIN_BOX = 8;
 const LABEL_OPTIONS = ["object", "text", "character"] as const;
 
 const clamp = (value: number, min: number, max: number): number =>
@@ -80,7 +83,7 @@ export const DrawingLayoutEditor = ({
   const { t, locale } = useI18n();
   const [draft, setDraft] = useState<ComfyLayout>(layout);
   const [tab, setTab] = useState<"canvas" | "json">("canvas");
-  const [selected, setSelected] = useState<number>(-1);
+  const [selected, setSelected] = useState(layout.items.length ? 0 : -1);
   const [jsonText, setJsonText] = useState<string | null>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
   const [drag, setDrag] = useState<DragState | null>(null);
@@ -108,7 +111,10 @@ export const DrawingLayoutEditor = ({
     const initial = layout;
     setDraft(initial);
     setTab("canvas");
-    setSelected(initial.items.length > 0 ? 0 : -1);
+    const issue = validateLayout(initial, size);
+    setSelected(
+      issue && "index" in issue ? issue.index : initial.items.length ? 0 : -1,
+    );
     setJsonText(null);
     setDrag(null);
     prevSizeRef.current = size;
@@ -203,10 +209,12 @@ export const DrawingLayoutEditor = ({
     [],
   );
 
+  const atLimit = draft.items.length >= MOSS_MAX_ITEMS;
   const addItem = useCallback((): void => {
+    if (atLimit) return;
     const index = draft.items.length;
-    const width = Math.round(canvasSize.width / 2);
-    const height = Math.round(canvasSize.height / 3);
+    const width = Math.max(MIN_BOX, Math.round(canvasSize.width / 2));
+    const height = Math.max(MIN_BOX, Math.round(canvasSize.height / 3));
     const offset = Math.min(index, 4) * 24;
     const box: [number, number, number, number] = [
       Math.min(offset, canvasSize.width - width),
@@ -219,7 +227,7 @@ export const DrawingLayoutEditor = ({
       items: [...current.items, { label: "object", caption: "", box }],
     }));
     setSelected(index);
-  }, [canvasSize.height, canvasSize.width, draft.items.length]);
+  }, [atLimit, canvasSize.height, canvasSize.width, draft.items.length]);
 
   const removeItem = useCallback(
     (index: number): void => {
@@ -237,7 +245,7 @@ export const DrawingLayoutEditor = ({
   const handleCanvasPointerDown = (
     event: React.PointerEvent<HTMLDivElement>,
   ): void => {
-    if (event.button !== 0) {
+    if (event.button !== 0 || atLimit) {
       return;
     }
     const target = event.target as HTMLElement;
@@ -389,47 +397,13 @@ export const DrawingLayoutEditor = ({
     [draft, jsonText, canvasSize],
   );
 
-  const errorText = useCallback(
-    (error: ComfyLayoutError): string => {
-      const values = { index: ("index" in error ? error.index : 0) + 1 };
-      switch (error.code) {
-        case "empty":
-          return t("rightPanel.aiDrawing.layout.err.empty", {
-            defaultValue: "至少需要一个条目",
-          });
-        case "badBox":
-          return t("rightPanel.aiDrawing.layout.err.badBox", {
-            defaultValue: "第 {{index}} 个条目的坐标必须是 4 个整数",
-            values,
-          });
-        case "boxOrder":
-          return t("rightPanel.aiDrawing.layout.err.boxOrder", {
-            defaultValue: "第 {{index}} 个条目：左上角必须小于右下角",
-            values,
-          });
-        case "boxBounds":
-          return t("rightPanel.aiDrawing.layout.err.boxBounds", {
-            defaultValue: "第 {{index}} 个条目的框超出画布",
-            values,
-          });
-        case "textRequired":
-          return t("rightPanel.aiDrawing.layout.err.textRequired", {
-            defaultValue: "第 {{index}} 个条目是文字类型，必须填写内容",
-            values,
-          });
-        case "captionOrText":
-          return t("rightPanel.aiDrawing.layout.err.captionOrText", {
-            defaultValue: "第 {{index}} 个条目需要描述或文字内容",
-            values,
-          });
-        default:
-          return t("rightPanel.aiDrawing.layout.err.unknown", {
-            defaultValue: "布局无效",
-          });
-      }
-    },
-    [t],
-  );
+  const errorText = (error: ComfyLayoutError): string =>
+    t(layoutErrorI18nKey(error), {
+      defaultValue: t("rightPanel.aiDrawing.layout.err.unknown"),
+      values: { index: "index" in error ? error.index + 1 : 0 },
+    });
+  const invalidIndex =
+    validation && "index" in validation ? validation.index : -1;
 
   if (!open) {
     return null;
@@ -576,6 +550,7 @@ export const DrawingLayoutEditor = ({
                 onPointerCancel={handlePointerUp}
               >
                 {draft.items.map((item, index) => {
+                  if (!item.box.every(Number.isFinite)) return null;
                   const [x1, y1, x2, y2] = item.box;
                   const left = (x1 / canvasSize.width) * 100;
                   const top = (y1 / canvasSize.height) * 100;
@@ -654,6 +629,7 @@ export const DrawingLayoutEditor = ({
                   type="button"
                   key={index}
                   className={index === selected ? "is-active" : ""}
+                  aria-invalid={index === invalidIndex}
                   onClick={() => setSelected(index)}
                 >
                   <span className="ai-drawing-layout-list-index">
@@ -673,7 +649,16 @@ export const DrawingLayoutEditor = ({
               ))}
             </div>
             <div className="ai-drawing-layout-list-actions">
-              <button type="button" onClick={addItem}>
+              <button
+                type="button"
+                disabled={atLimit}
+                title={
+                  atLimit
+                    ? t("rightPanel.aiDrawing.layout.itemLimit")
+                    : undefined
+                }
+                onClick={addItem}
+              >
                 <Plus size={12} strokeWidth={1.8} />
                 <span>
                   {t("rightPanel.aiDrawing.layout.addItem", {
@@ -727,6 +712,12 @@ export const DrawingLayoutEditor = ({
                     })}
                   </span>
                   <textarea
+                    name="caption"
+                    aria-required="true"
+                    aria-invalid={
+                      invalidIndex === selected &&
+                      validation?.code === "captionRequired"
+                    }
                     value={selectedItem.caption ?? ""}
                     onChange={(event) =>
                       updateItem(selected, { caption: event.target.value })
@@ -757,6 +748,12 @@ export const DrawingLayoutEditor = ({
                       </button>
                     </span>
                     <textarea
+                      name="text"
+                      aria-required="true"
+                      aria-invalid={
+                        invalidIndex === selected &&
+                        validation?.code === "textRequired"
+                      }
                       value={selectedItem.text ?? ""}
                       onChange={(event) =>
                         updateItem(selected, { text: event.target.value })
@@ -775,19 +772,21 @@ export const DrawingLayoutEditor = ({
                       <input
                         key={axis}
                         type="number"
-                        value={selectedItem.box[axis]}
+                        aria-label={["x1", "y1", "x2", "y2"][axis]}
+                        aria-invalid={
+                          !Number.isSafeInteger(selectedItem.box[axis])
+                        }
+                        value={
+                          Number.isFinite(selectedItem.box[axis])
+                            ? selectedItem.box[axis]
+                            : ""
+                        }
                         onChange={(event) => {
-                          const value = Number(event.target.value);
-                          if (!Number.isFinite(value)) {
-                            return;
-                          }
-                          const box = [...selectedItem.box] as [
-                            number,
-                            number,
-                            number,
-                            number,
+                          // 空值和小数交给校验提示，不能悄悄替换成 0 或取整。
+                          const box: ComfyLayoutItem["box"] = [
+                            ...selectedItem.box,
                           ];
-                          box[axis] = Math.round(value);
+                          box[axis] = event.target.valueAsNumber;
                           updateItem(selected, { box });
                         }}
                       />

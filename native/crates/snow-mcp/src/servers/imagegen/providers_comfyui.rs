@@ -1440,7 +1440,11 @@ async fn run_comfyui_request(
             }
         }
     }
-    let layout_overflow = prepared.layout_overflow.clone();
+    // 裁切许可不代表同意丢框、忽略文字或退化为纯提示词；上传前一律拦截。
+    if let Some(error) = prepared.layout_error {
+        return Err(profile_runtime::invalid(error));
+    }
+    let layout_overflow = prepared.layout_overflow;
     let mut graph = prepared.graph;
     let mut injected = prepared.injected;
     let mut warnings = prepared.warnings;
@@ -1672,14 +1676,13 @@ async fn run_comfyui_request(
     cleanup_guard.set_prompt_id(&prompt_id);
     receipt.submitted(&prompt_id, &summary);
     // --- d. 轮询 history（可被用户取消） ---
-    let (media, engine_failed) = match wait_comfyui_history(
+    let (history_outputs, engine_failed) = match wait_comfyui_history(
         client,
         &prompt_id,
         client_id,
         timeout_secs,
         cancel_token.as_ref(),
         runtime_cancel,
-        node_ids,
     )
     .await
     {
@@ -1695,13 +1698,16 @@ async fn run_comfyui_request(
                 }
                 return Err(error);
             };
-            (
-                workflow::collect_selected_media(Some(&outputs), node_ids),
-                false,
-            )
+            (outputs, false)
         }
     };
     cleanup_guard.disarm();
+    // 正常完成与取消竞态中收回的输出，走相同检查；不因布局告警丢弃图片或再次排队。
+    let layout_warnings = layout_notes(&prepared.layout_counts, &history_outputs);
+    receipt.layout_warning |= !layout_warnings.is_empty();
+    warnings.extend(layout_warnings);
+    let media = workflow::collect_selected_media(Some(&history_outputs), node_ids);
+    drop(history_outputs);
     if !engine_failed {
         receipt.cleanup = CleanupOutcome::AlreadyFinished;
     }
@@ -2319,7 +2325,46 @@ fn queue_tracks_prompt(queue: &Value, prompt_id: &str, client_id: &str) -> bool 
     false
 }
 
-/// 轮询 `GET /history/{prompt_id}` 直到任务完成，返回按图片/视频分类后的产物。
+/// 只消费已请求布局的节点回执，不回显插件的任意文本、路径或原始提示词。
+fn layout_notes(expected: &[(String, usize)], outputs: &Value) -> Vec<String> {
+    let mut notes = Vec::new();
+    for (id, requested) in expected {
+        let board = &outputs[id];
+        let ok = board["moss_ok"][0].as_bool();
+        let warnings = board["moss_warnings"].as_array().map_or(0, Vec::len);
+        let compiled = board["moss_prompt"][0]
+            .as_str()
+            .and_then(|text| serde_json::from_str::<Value>(text).ok());
+        let actual = compiled
+            .as_ref()
+            .and_then(|v| v["items"].as_array())
+            .map(Vec::len);
+        let prefix = format!("MOSS layout node {id}");
+        if ok == Some(false) {
+            notes.push(format!("{prefix}: layout was not applied (moss_ok=false)"));
+        } else if let Some(count) = actual {
+            if count != *requested {
+                notes.push(format!(
+                    "{prefix}: compiled {count} of {requested} requested boxes"
+                ));
+            } else if ok.is_none() {
+                notes.push(format!("{prefix}: layout status is unconfirmed"));
+            }
+        } else {
+            notes.push(format!(
+                "{prefix}: could not verify {requested} requested boxes"
+            ));
+        }
+        if warnings > 0 {
+            notes.push(format!(
+                "{prefix}: {warnings} layout warning(s); check the composition"
+            ));
+        }
+    }
+    notes
+}
+
+/// 轮询 `GET /history/{prompt_id}` 直到任务完成，返回节点产物及引擎失败标记。
 async fn wait_comfyui_history(
     client: &ComfyUiClient,
     prompt_id: &str,
@@ -2327,8 +2372,7 @@ async fn wait_comfyui_history(
     timeout_secs: Option<u64>,
     cancel_token: Option<&CancellationToken>,
     runtime_token: Option<&CancellationToken>,
-    node_ids: &[String],
-) -> napi::Result<(workflow::OutputMedia, bool)> {
+) -> napi::Result<(Value, bool)> {
     let total = Duration::from_secs(
         timeout_secs
             .unwrap_or(REQUEST_TIMEOUT_SECS)
@@ -2347,7 +2391,7 @@ async fn wait_comfyui_history(
             )));
         }
         // HTTP 等待期间也要能被取消：请求卡住时不能等它超时才响应停止。
-        let body = tokio::select! {
+        let mut body = tokio::select! {
             biased;
             _ = wait_cancel(cancel_token, runtime_token) => {
                 return Err(generic_error(format!(
@@ -2371,13 +2415,10 @@ async fn wait_comfyui_history(
         };
         // 完成后的 entry 形如 {outputs: {...}, status: {status_str: "success", completed: true}}；
         // 未完成时 /history 里根本看不到该 prompt_id。
-        if let Some(entry) = body.get(prompt_id) {
+        if let Some(entry) = body.get_mut(prompt_id) {
             let failed = workflow::entry_error(entry).is_some();
             if failed || history_finished(entry) {
-                return Ok((
-                    workflow::collect_selected_media(entry.get("outputs"), node_ids),
-                    failed,
-                ));
+                return Ok((entry.get_mut("outputs").map(Value::take).unwrap_or_default(), failed));
             }
         }
 
@@ -3908,6 +3949,68 @@ mod tests {
             &json!({}),
         )
         .await
+    }
+
+    #[test]
+    fn moss_rejects_lossy_layout_before_submit_and_keeps_degraded_images() {
+        let mock = MockComfy::with_outputs(
+            moss_merge_object_info(),
+            json!({
+                "9":{"images":[{"filename":"mock.png","subfolder":"","type":"output"}]},
+                "20":{"moss_ok":[true],"moss_prompt":[r#"{"items":[{}]}"#],"moss_warnings":["private note"]}
+            }),
+        );
+        let map = moss_merge_isolated_param_map();
+        let policy = ControlPolicy::default();
+        let mut template = moss_merge_isolated_template();
+        let mut layout = json!({"items":[
+            {"caption":"cup", "box":[64,176,800,848]},
+            {"label":"text", "text":"TEA", "box":[864,320,1472,704]}
+        ]});
+        let rt = test_runtime();
+        let run = |graph: &Value| {
+            rt.block_on(run_moss_merge_request(
+                &mock.base_url,
+                graph,
+                &map,
+                &policy,
+                1536,
+                1024,
+                true,
+            ))
+        };
+        template["20"]["inputs"]["layout"] = json!(layout.to_string());
+        let error = run(&template).err().expect("missing caption");
+        assert_eq!(error.status, napi::Status::InvalidArg);
+        assert!(error.reason.contains("caption"), "{}", error.reason);
+        assert_eq!(mock.prompt_count(), 0);
+        layout["items"][1]["caption"] = json!("bold title");
+        template["20"]["inputs"]["layout"] = json!(layout.to_string());
+        let (blocks, notes, _) = run(&template).expect("keep the returned image");
+        assert_eq!(mock.prompt_count(), 1);
+        assert_eq!(blocks.len(), 1);
+        let notes = notes.join(" ");
+        assert!(
+            notes.contains("compiled 1 of 2") && notes.contains("1 layout warning"),
+            "{notes}"
+        );
+        assert!(!notes.contains("private note"));
+    }
+
+    #[test]
+    fn moss_checks_only_requested_layouts_and_distinguishes_unknown_status() {
+        let counts = [("20".to_string(), 1)];
+        let mut outputs = json!({"20":{
+            "moss_ok":[true], "moss_prompt":[r#"{"items":[{}]}"#], "moss_warnings":[]
+        }});
+        assert!(layout_notes(&counts, &outputs).is_empty());
+        outputs["20"]["moss_ok"][0] = json!(false);
+        assert!(layout_notes(&counts, &outputs)[0].contains("not applied"));
+        assert!(layout_notes(&[], &outputs).is_empty());
+        outputs["20"]["moss_ok"][0] = json!(true);
+        outputs["20"]["moss_prompt"][0] = json!("plain prompt");
+        assert!(layout_notes(&counts, &outputs)[0].contains("could not verify"));
+        assert!(layout_notes(&counts, &json!({}))[0].contains("could not verify"));
     }
 
     /// describe 宣布可写 → 提交图里必须看到覆盖值。

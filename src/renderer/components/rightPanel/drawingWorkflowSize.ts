@@ -49,21 +49,19 @@ export function workflowDefaultSize(
 
 /** 始终由原始布局派生，反复切换尺寸不会把取整误差写回草稿。 */
 export function layoutAtSize(layout: ComfyLayout, size: Size): ComfyLayout {
-  const { width, height } = layout;
-  if (!width || !height) return { ...layout, ...size };
-  if (width === size.width && height === size.height) return layout;
+  if (layout.width === size.width && layout.height === size.height)
+    return layout;
+  const { width = size.width, height = size.height } = layout;
+  if (width === size.width && height === size.height)
+    return { ...layout, ...size };
   return scaleLayout(layout, { width, height }, size);
 }
 
 export function readLayoutDraft(raw: string, size: Size) {
   const { layout } = parseLayoutJson(raw);
-  if (
-    !layout ||
-    !layout.width ||
-    !layout.height ||
-    (layout.items.length &&
-      validateLayout(layout, { width: layout.width, height: layout.height }))
-  )
-    return null;
-  return layoutAtSize(layout, size);
+  if (!layout?.width || !layout.height) return null;
+  // 空模板只用于开始编辑。非空模板在原尺寸和目标尺寸均须合法。
+  if (layout.items.length && validateLayout(layout)) return null;
+  const draft = layoutAtSize(layout, size);
+  return draft.items.length && validateLayout(draft, size) ? null : draft;
 }

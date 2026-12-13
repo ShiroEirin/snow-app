@@ -30,10 +30,17 @@ test("直接应用和回到画布都取 JSON 新值，尺寸以画布为准", ()
 });
 
 test("非法原文即使有可用旧草稿也不能提交，修正后可用", () => {
-  for (const input of ["", "  ", "{broken", "null", "[]", '{"items":[null]}']) {
+  for (const [input, code] of [
+    ["", "json"],
+    ["  ", "json"],
+    ["{broken", "json"],
+    ["null", "badLayout"],
+    ["[]", "badLayout"],
+    ['{"items":[null]}', "badItem"],
+  ]) {
     const result = resolveLayoutDraft(canvas, input, size);
     assert.equal(result.layout, null);
-    assert.equal(result.error.code, "json");
+    assert.equal(result.error.code, code);
   }
   assert.equal(resolveLayoutDraft(canvas, edited, size).error, null);
 });
@@ -44,7 +51,7 @@ test("非法布局不会回退；重新按当前画布约束校验", () => {
     [[{ ...item, box: [0, 0, 0, 1] }], "boxOrder"],
     [[{ ...item, box: [0, 0, 1.2, 2] }], "badBox"],
     [[{ ...item, label: "text" }], "textRequired"],
-    [[{ ...item, caption: "  " }], "captionOrText"],
+    [[{ ...item, caption: "  " }], "captionRequired"],
     [[{ ...item, box: [0, 0, 101, 1] }], "boxBounds"],
   ]) {
     const result = resolveLayoutDraft(canvas, JSON.stringify({ items }), size);
@@ -202,7 +209,120 @@ import {
 } from "../src/renderer/components/rightPanel/drawingWorkflowSize.ts";
 import { drawingJson } from "../src/renderer/components/rightPanel/drawingJson.ts";
 import { drawingText } from "../src/renderer/components/rightPanel/drawingWorkbenchText.ts";
-import { normalizeLayoutForSubmit } from "../src/renderer/components/rightPanel/comfyContract.ts";
+import {
+  layoutErrorI18nKey,
+  normalizeLayoutForSubmit,
+} from "../src/renderer/components/rightPanel/comfyContract.ts";
+import { zhCN } from "../src/renderer/i18n/lang/zh-CN.ts";
+import { zhTW } from "../src/renderer/i18n/lang/zh-TW.ts";
+import { en } from "../src/renderer/i18n/lang/en.ts";
+
+// 同一反例走画布与 JSON；失败时既不能回退到原画布，也不能改写用户字段。
+function rejectLayout(layout, expected) {
+  const raw = drawingJson(layout);
+  for (const result of [
+    resolveLayoutDraft(layout, null, size),
+    resolveLayoutDraft(canvas, raw, size),
+  ]) {
+    assert.equal(result.layout, null);
+    assert.deepEqual(result.error, expected);
+    for (const messages of [zhCN, zhTW, en]) {
+      const text = messages[layoutErrorI18nKey(result.error)];
+      assert.ok(text?.trim(), expected.code);
+      assert.equal(text.includes("{{index}}"), "index" in expected);
+    }
+  }
+  assert.equal(drawingJson(layout), raw);
+}
+
+test("MOSS 每项都要描述，文字框还要原文；类型错误定位到具体条目", () => {
+  const title = { label: "text", text: "新\n年", box: [92, 72, 100, 80] };
+  for (const [block, code] of [
+    [title, "captionRequired"],
+    [{ ...title, label: "object" }, "captionRequired"],
+    [{ ...title, label: "character", caption: " " }, "captionRequired"],
+    [{ ...title, caption: "\t" }, "captionRequired"],
+    [{ ...title, caption: 42 }, "captionRequired"],
+    [{ ...item, label: "text", text: " \n" }, "textRequired"],
+    [{ ...item, label: "text", text: false }, "textRequired"],
+    [{ ...item, text: null }, "badText"],
+    [{ ...item, label: null }, "badLabel"],
+    [null, "badItem"],
+  ])
+    rejectLayout({ items: [item, block] }, { code, index: 1 });
+  const items = [
+    { box: item.box, caption: "物件" },
+    { ...title, caption: "竖排贺词" },
+  ];
+  const result = resolveLayoutDraft(canvas, drawingJson({ items }), size);
+  assert.deepEqual(result.layout.items, [
+    { ...items[0], label: "object" },
+    items[1],
+  ]);
+});
+
+test("MOSS 仅认整数像素角点：含贴边 8 px、16 项和非标准尺寸的正例", () => {
+  const edge = { ...item, box: [92, 72, 100, 80] };
+  const items = Array.from({ length: 16 }, () => edge);
+  for (const blocks of [[edge], items]) {
+    const raw = drawingJson({ items: blocks });
+    assert.deepEqual(resolveLayoutDraft(canvas, raw, size).layout, {
+      ...size,
+      items: blocks,
+    });
+  }
+  rejectLayout({ items: [...items, item] }, { code: "tooMany" });
+  rejectLayout({ items: [] }, { code: "empty" });
+  rejectLayout({ items: {} }, { code: "badLayout" });
+  rejectLayout({ ...canvas, caption: 42 }, { code: "badLayoutCaption" });
+  rejectLayout({ ...canvas, width: 0 }, { code: "badSize" });
+  rejectLayout({ ...canvas, width: 96 }, { code: "boxBounds", index: 0 });
+  for (const [box, code] of [
+    [[1, 1, 8, 9], "boxTooSmall"],
+    [[1, 1, 9, 8], "boxTooSmall"],
+    [[0, 0, 99, 81], "boxBounds"],
+    [[10, 0, 9, 20], "boxOrder"],
+    [[-1, 0, 8, 9], "boxOrder"],
+    [[0, 0, 9.5, 9], "badBox"],
+    [[0, 0, "9", 9], "badBox"],
+  ])
+    rejectLayout({ items: [item, { ...item, box }] }, { code, index: 1 });
+});
+
+test("MOSS 拒绝顶层和条目中混入的三种 bbox 键，不按字段值真假判断", () => {
+  for (const key of ["bbox", "bbox_coord_space", "bbox_format"]) {
+    rejectLayout({ ...canvas, [key]: null }, { code: "mixedLayout" });
+    rejectLayout(
+      { items: [item, { ...item, [key]: "" }] },
+      { code: "mixedItem", index: 1 },
+    );
+  }
+});
+
+test("放大不能修好非法源框，缩小后仍检查两边，不能静默拉伸到 8 px", () => {
+  const large = { width: 200, height: 160 };
+  for (const [from, to, box] of [
+    [size, large, [0, 0, 7, 8]],
+    [size, large, [0, 0, 8, 7]],
+    [large, size, [0, 0, 14, 16]],
+    [large, size, [0, 0, 16, 14]],
+  ]) {
+    const source = { ...from, items: [{ ...item, box }] };
+    const raw = drawingJson(source);
+    assert.equal(readLayoutDraft(raw, to), null);
+    const preview = layoutAtSize(source, to);
+    assert.equal(
+      resolveLayoutDraft(preview, null, to).error.code,
+      "boxTooSmall",
+    );
+    assert.equal(drawingJson(source), raw);
+  }
+  const ok = { ...large, items: [{ ...item, box: [184, 144, 200, 160] }] };
+  assert.deepEqual(
+    readLayoutDraft(drawingJson(ok), size).items[0].box,
+    [92, 72, 100, 80],
+  );
+});
 
 test("模板读取后按源画布缩放；保留根字段、条目扩展和完整大数", () => {
   const raw = drawingJson({

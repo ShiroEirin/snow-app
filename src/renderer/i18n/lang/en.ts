@@ -6900,9 +6900,11 @@ export const en = {
   "rightPanel.aiDrawing.layout.addItem": "Add block",
   "rightPanel.aiDrawing.layout.removeItem": "Remove block",
   "rightPanel.aiDrawing.layout.fieldLabel": "Kind",
-  "rightPanel.aiDrawing.layout.fieldCaption": "Description",
-  "rightPanel.aiDrawing.layout.fieldText": "Text content",
-  "rightPanel.aiDrawing.layout.fieldBox": "Corners [x1, y1, x2, y2]",
+  "rightPanel.aiDrawing.layout.fieldCaption": "Caption (required)",
+  "rightPanel.aiDrawing.layout.fieldText": "Text content (required)",
+  "rightPanel.aiDrawing.layout.fieldBox": "Pixel corners [x1, y1, x2, y2]",
+  "rightPanel.aiDrawing.layout.itemLimit":
+    "Limit: 16 blocks. Remove a block before adding another.",
   "rightPanel.aiDrawing.layout.vertical": "Vertical",
   "rightPanel.aiDrawing.layout.valid": "Layout is valid",
   "rightPanel.aiDrawing.layout.cancel": "Cancel",
@@ -6912,17 +6914,38 @@ export const en = {
   "rightPanel.aiDrawing.layout.label.object": "Object",
   "rightPanel.aiDrawing.layout.label.text": "Text",
   "rightPanel.aiDrawing.layout.label.character": "Character",
-  "rightPanel.aiDrawing.layout.err.empty": "At least one block is required",
+  "rightPanel.aiDrawing.layout.err.badLayout":
+    "Layout must be an object with an items array.",
+  "rightPanel.aiDrawing.layout.err.badSize":
+    "Canvas width and height must be positive integers.",
+  "rightPanel.aiDrawing.layout.err.badLayoutCaption":
+    "The top-level caption must be a string.",
+  "rightPanel.aiDrawing.layout.err.mixedLayout":
+    "Remove bbox, bbox_coord_space and bbox_format from the layout root. Use pixel box coordinates in each block.",
+  "rightPanel.aiDrawing.layout.err.empty":
+    "The items array needs at least 1 block.",
+  "rightPanel.aiDrawing.layout.err.tooMany":
+    "The items array can contain at most 16 blocks. Remove the extra blocks.",
+  "rightPanel.aiDrawing.layout.err.badItem":
+    "Block {{index}} must be an object.",
+  "rightPanel.aiDrawing.layout.err.badLabel":
+    "Block {{index}}: label must be object, text or character.",
+  "rightPanel.aiDrawing.layout.err.mixedItem":
+    "Block {{index}}: remove bbox, bbox_coord_space and bbox_format. Use pixel box coordinates only.",
   "rightPanel.aiDrawing.layout.err.badBox":
-    "Block {{index}}: corners must be 4 integers",
+    "Block {{index}}: box must contain four integer pixel coordinates [x1, y1, x2, y2].",
   "rightPanel.aiDrawing.layout.err.boxOrder":
-    "Block {{index}}: top-left must be before bottom-right",
+    "Block {{index}}: box must satisfy 0 ≤ x1 < x2 and 0 ≤ y1 < y2.",
   "rightPanel.aiDrawing.layout.err.boxBounds":
-    "Block {{index}}: box is outside the canvas",
+    "Block {{index}}: box is outside the canvas. Check the canvas size and bottom-right corner.",
+  "rightPanel.aiDrawing.layout.err.boxTooSmall":
+    "Block {{index}}: box width and height must each be at least 8 px.",
+  "rightPanel.aiDrawing.layout.err.captionRequired":
+    "Block {{index}}: caption must be a nonblank string, even for text blocks.",
+  "rightPanel.aiDrawing.layout.err.badText":
+    "Block {{index}}: text must be a string.",
   "rightPanel.aiDrawing.layout.err.textRequired":
-    "Block {{index}} is a text block and needs its content",
-  "rightPanel.aiDrawing.layout.err.captionOrText":
-    "Block {{index}} needs a description or text content",
+    "Block {{index}}: a text block also needs text content as a nonblank string.",
   "rightPanel.aiDrawing.layout.err.unknown": "Layout is invalid",
   "rightPanel.aiDrawing.streamOffCount":
     "Stream preview is not supported when count is greater than 1",

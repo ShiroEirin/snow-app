@@ -558,6 +558,84 @@ const checkDocFacts = (filePath, source) => {
   return assertionCount;
 };
 
+// 仅拦截分发技能和工具参考中已核实的旧说法，不扫描用户安装目录。
+const checkConfigFacts = (filePath, proseLines) => {
+  const stale = [
+    [
+      /skills\/logs\/|read-only logs scope|\bscope\s*=\s*logs\b|`logs`\s*(?:域|删文件)/i,
+      "日志查询是只读的 action=logs，范围参数为 logScope。",
+    ],
+    [
+      /`action=logs` 与旧日志工具一致，默认关闭|`hasMore` (?:始终限定当前会话|remain scoped to the current conversation)/,
+      "action=logs 随 config-manage 启用，默认 logScope=all。",
+    ],
+    [/渠道需 `enabled`\+`apiKey`\+`model` 齐备/, "本地 ComfyUI 无需 apiKey。"],
+    [
+      /改\/删\/暂停在|`scheduledTasks` (?:与|and) `usage` (?:为\*\*只读|are \*\*read-only)|`scheduledTasks`.*(?:其余写入被拒绝|every other write is rejected)/,
+      "scheduledTasks 可管理已有任务，见 manageGuidance。",
+    ],
+  ];
+  for (const { line, text } of proseLines) {
+    for (const [pattern, message] of stale) {
+      if (pattern.test(text))
+        addDiagnostic("DOC_FACT_MISMATCH", filePath, line, message);
+    }
+  }
+};
+
+// 只核对 MOSSLayoutBoard 的填参说明，不把节点约束推广到其他工作流。
+const checkMossLayout = (filePath, proseLines) => {
+  const start = proseLines.findIndex(({ text }) =>
+    text.includes("MOSSLayoutBoard"),
+  );
+  if (start < 0) {
+    addDiagnostic(
+      "DOC_FACT_MISMATCH",
+      filePath,
+      1,
+      "缺少 MOSSLayoutBoard 布局说明。",
+    );
+    return;
+  }
+  const section = proseLines
+    .slice(start)
+    .map(({ text }) => text)
+    .join("\n")
+    .split(/\n#+\s/, 1)[0]
+    .replace(/\s+/g, " ");
+  const facts = [
+    ["params.layout", /`params\.layout`/],
+    ["1..16 个框", /`1\.\.16`/],
+    ["非空 caption", /(?:非空|non-empty)\s*`caption`/],
+    ["文本框另需非空 text", /`label=text`.*(?:非空|non-empty)\s*`text`/],
+    ["整数像素角点", /整数像素|integer pixels/],
+    ["items[].box", /items\[\]\.box\s*=\s*\[x1,\s*y1,\s*x2,\s*y2\]/],
+    ["画布边界", /0 <= x1 < x2 <= width.*0 <= y1 < y2 <= height/],
+    [
+      "缩放后最小边长 8 像素",
+      /(?:缩放后|after scaling).*(?:至少为?|at least)\s*8\s*(?:像素|pixels)/i,
+    ],
+    [
+      "不混用坐标格式",
+      /(?:不(?:要)?混用|do not mix).*`bbox`.*`bbox_coord_space`.*`bbox_format`/i,
+    ],
+    [
+      "越界不放宽结构要求",
+      /allowLayoutOverflow:\s*true.*(?:不放宽|does not relax).*(?:结构|structure)/,
+    ],
+  ];
+  for (const [label, pattern] of facts) {
+    if (!pattern.test(section)) {
+      addDiagnostic(
+        "DOC_FACT_MISMATCH",
+        filePath,
+        proseLines[start].line,
+        `请核对 MOSSLayoutBoard：${label}。`,
+      );
+    }
+  }
+};
+
 const main = () => {
   if (!fs.existsSync(DOCS_ROOT) || !fs.statSync(DOCS_ROOT).isDirectory()) {
     console.error(
@@ -583,8 +661,16 @@ const main = () => {
     if (docsRelativePath.startsWith("en/")) {
       checkEnglishProse(filePath, scan.proseLines);
     }
+    const locale = LOCALES.find((id) => docsRelativePath.startsWith(`${id}/`));
+    if (locale) {
+      const key = localizedDocumentKey(docsRelativePath, locale);
+      if (key === "2/9") checkMossLayout(filePath, scan.proseLines);
+      if (key === "3/2") checkConfigFacts(filePath, scan.proseLines);
+    }
   }
 
+  const skill = path.join(ROOT, "resources/skills/snow-app-docs/SKILL.md");
+  checkConfigFacts(skill, scanMarkdown(skill, readUtf8(skill)).proseLines);
   const localePairCount = checkLocalizedPairs(markdownFiles);
   checkReadmeIndex(markdownFiles, scans.get(DOCS_INDEX)?.proseLines || []);
   const coverageRowCount = checkFeatureCoverageStatuses();

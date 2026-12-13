@@ -650,6 +650,27 @@ check("[布局] 没有该标记的普通对象输入不会冒出布局控件", (
   assert.equal(plain.layout, null);
 });
 
+check("[布局] 同名普通对象和其它布局结构不套用 MOSS 规则", () => {
+  const other = { bbox_format: "xywh", items: [{ bbox: [0, 0, 1, 1] }] };
+  for (const structure of [undefined, "other"]) {
+    const controls = controlsOf([
+      input("layout", {
+        valueType: "object",
+        schema: { type: "object", "x-layoutStructure": structure },
+      }),
+    ]);
+    assert.equal(controls.layout, null);
+    assert.deepEqual(
+      buildWorkflowParams(
+        controls,
+        { layout: drawingJson(other) },
+        { layout: { items: [] } },
+      ),
+      { params: { layout: other } },
+    );
+  }
+});
+
 check("[布局] 未启用自定义布局 → 不提交 layout（沿用模板）", () => {
   const built = buildWorkflowParams(layoutControls, {}, { layout: null });
   assert.equal("layout" in built.params, false);
@@ -661,7 +682,12 @@ check("[布局] 自定义布局提交为对象，并带画布宽高", () => {
     height: 1024,
     items: [
       { label: "object", caption: "a cat", box: [10, 20, 300, 400] },
-      { label: "text", text: "新\n年", box: [1200, 80, 1400, 900] },
+      {
+        label: "text",
+        caption: "竖排贺词",
+        text: "新\n年",
+        box: [1200, 80, 1400, 900],
+      },
     ],
   };
   const built = buildWorkflowParams(
@@ -689,10 +715,21 @@ check("[布局] 越界 / 次序颠倒 / 空列表 / 缺文字都被拦下", () =
       "boxBounds",
     ],
     [
-      { items: [{ label: "text", text: "  ", box: [0, 0, 100, 100] }] },
+      {
+        items: [
+          { label: "text", caption: "标题", text: "  ", box: [0, 0, 100, 100] },
+        ],
+      },
       "textRequired",
     ],
-    [{ items: [{ label: "object", box: [0, 0, 100, 100] }] }, "captionOrText"],
+    [
+      { items: [{ label: "object", box: [0, 0, 100, 100] }] },
+      "captionRequired",
+    ],
+    [
+      { items: [{ label: "text", text: "新年", box: [0, 0, 100, 100] }] },
+      "captionRequired",
+    ],
     [
       { items: [{ label: "object", caption: "x", box: [0, 0, 100] }] },
       "badBox",
@@ -749,22 +786,63 @@ check("[布局] JSON 视图只认合法结构，不做猜测式修补", () => {
   );
 });
 
-check("[布局] 提交前丢弃空的可选字段（不往工作流里写 undefined）", () => {
+check("[布局] 提交只省略未定义的可选字段，保留原文和扩展数据", () => {
   const normalized = normalizeLayoutForSubmit({
     width: 800,
     height: 600,
     items: [
-      { label: "object", caption: "  ", text: undefined, box: [0, 0, 10, 10] },
-      { label: "text", caption: "c", text: "a", box: [1, 1, 9, 9] },
+      {
+        label: "object",
+        caption: " 木杯 ",
+        text: undefined,
+        box: [0, 0, 10, 10],
+      },
+      { label: "text", caption: "c", text: " a\n", box: [1, 1, 9, 9] },
+      {
+        label: "character",
+        caption: "人像",
+        text: "  ",
+        weight: 0,
+        box: [0, 0, 8, 8],
+      },
     ],
   });
-  assert.deepEqual(Object.keys(normalized.items[0]).sort(), ["box", "label"]);
-  assert.deepEqual(Object.keys(normalized.items[1]).sort(), [
+  assert.deepEqual(Object.keys(normalized.items[0]).sort(), [
     "box",
     "caption",
     "label",
-    "text",
   ]);
+  assert.equal(normalized.items[0].caption, " 木杯 ");
+  assert.equal(normalized.items[1].text, " a\n");
+  assert.equal(normalized.items[2].text, "  ");
+  assert.equal(normalized.items[2].weight, 0);
+});
+
+check("[布局] 直接提交同样检查 MOSS 边界和冲突键，错误不产生任何覆盖", () => {
+  const block = { caption: "杯子", box: [0, 0, 8, 8] };
+  const build = (layout) => buildWorkflowParams(layoutControls, {}, { layout });
+  const full = { width: 97, height: 81, items: Array(16).fill(block) };
+  assert.deepEqual(build(full).params.layout, full);
+  for (const [layout, code] of [
+    [{ ...full, items: [...full.items, block] }, "tooMany"],
+    [{ items: [{ ...block, caption: null }] }, "captionRequired"],
+    [{ items: [{ ...block, label: "text", text: 42 }] }, "textRequired"],
+    [{ items: [{ ...block, box: [1, 0, 8, 8] }] }, "boxTooSmall"],
+    [{ ...full, height: 7 }, "boxBounds"],
+  ]) {
+    assert.equal(build(layout).layoutError.code, code);
+    assert.deepEqual(build(layout).params, {});
+  }
+  for (const key of ["bbox", "bbox_coord_space", "bbox_format"]) {
+    assert.equal(
+      build({ ...full, [key]: false }).layoutError.code,
+      "mixedLayout",
+    );
+    assert.deepEqual(build({ items: [block, { ...block, [key]: null }] }), {
+      params: {},
+      layoutError: { code: "mixedItem", index: 1 },
+    });
+  }
 });
 
 check("[预设] 种子留空不覆盖，显式零仍提交", () => {
@@ -1412,6 +1490,96 @@ import {
   prepareDrawingRequest,
   workflowInputWarning,
 } from "../src/renderer/components/rightPanel/drawingWorkflowRequest.ts";
+
+check(
+  "[历史] MOSS 旧文字框可读可修，提交前拦截并准确定位，不补写或吞掉字段",
+  () => {
+    const task = { profile, operation: "t2i" };
+    const contract = {
+      workflowHash: profile.workflowHash,
+      inputs: [
+        input("prompt"),
+        input("layout", {
+          valueType: "object",
+          schema: { type: "object", "x-layoutStructure": "moss" },
+        }),
+      ],
+    };
+    const size = { width: 321, height: 111 };
+    const target = {
+      isComfyEntry: true,
+      local: true,
+      task,
+      contract,
+      profile,
+      selectedEntry: { channelId: "ch", id: "m", item: { id: "id" } },
+      comfyControls: deriveComfyWorkbenchControls(contract, task),
+      defaultSize: size,
+      comfySizeOptions: [],
+      binding: workflowBinding(contract, profile),
+      promptWritable: true,
+      refImages: [],
+    };
+    const legacy = {
+      revision: 9007199254740993n,
+      items: [
+        { caption: "杯子", box: [0, 0, 8, 8] },
+        {
+          label: "text",
+          text: "新\n年",
+          box: [8, 0, 20, 18],
+          style: { depth: 0 },
+        },
+      ],
+    };
+    const data = parseDrawingSnapshot(
+      drawingJson({
+        snapshotId: "s",
+        channelId: "ch",
+        model: "m",
+        prompt: "海报",
+        workflowHash: profile.workflowHash,
+        profileRevision: profile.revision,
+        executionHash: "run",
+        params: { layout: legacy },
+      }),
+    );
+    const draft = restoreDrawingDraft(data, target);
+    assert.equal(draft.layout.items[0].label, "object");
+    assert.deepEqual(draft.layout.items[1], legacy.items[1]);
+    const submit = (layout) => {
+      const args = { prompt: draft.prompt };
+      const error = prepareDrawingRequest(
+        args,
+        {
+          ...target,
+          comfyScalarValues: draft.values,
+          executionHash: draft.executionHash,
+          comfyLayout: layout,
+          comfyLayoutCanvasSize: size,
+        },
+        draft.seed,
+        false,
+        {
+          locale: "zh-CN",
+          t: (key, options) => `${key}:${options.values.index}`,
+        },
+      );
+      return { error, params: args.params };
+    };
+    assert.deepEqual(submit(draft.layout), {
+      error: "rightPanel.aiDrawing.layout.err.captionRequired:2",
+      params: undefined,
+    });
+    const fixed = {
+      ...draft.layout,
+      items: [draft.layout.items[0], { ...legacy.items[1], caption: "贺词" }],
+    };
+    assert.deepEqual(submit(fixed), { error: null, params: { layout: fixed } });
+    assert.equal(fixed.revision, legacy.revision);
+    assert.deepEqual(data.params.layout, legacy);
+  },
+);
 
 check(
   "[历史] describe 无执行哈希：恢复后真实提交白名单保留工作台指纹，旧快照回退原指纹",

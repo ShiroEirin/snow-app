@@ -6,6 +6,7 @@ export type ImageGenHistory = {
   retryRouteUnavailable?: true;
   canVarySeed?: boolean;
   inputImageCount?: number;
+  layoutWarning?: true;
   partial?: boolean;
   missingOutputCount?: number;
   stageValues?: Record<string, (string | number)[]>;
@@ -164,6 +165,7 @@ export const readImageGenHistory = (
       nonEmpty(effective.workflow))
   ) {
     history.provider = "comfyui";
+    if (result.layoutWarning === true) history.layoutWarning = true;
   } else if (
     history.failed &&
     (provider === "openai" || provider === "gemini" || provider === "novelai")
@@ -192,6 +194,7 @@ const copy = {
     stages: "分阶段参数",
     missingOutputs: "缺失输出数",
     partial: "部分输出未生成",
+    layoutWarning: "MOSS 布局可能未完全生效，请核对成图。",
     unavailable: "无法核实原渠道和模型。请指定渠道 ID 和模型后重新发起请求。",
     id: "预设 ID",
     revision: "版本",
@@ -216,6 +219,7 @@ const copy = {
     stages: "分階段參數",
     missingOutputs: "缺失輸出數",
     partial: "部分輸出未產生",
+    layoutWarning: "MOSS 佈局可能未完全生效，請核對成圖。",
     unavailable: "無法核實原渠道和模型。請指定渠道 ID 和模型後重新提出請求。",
     id: "預設 ID",
     revision: "版本",
@@ -240,6 +244,7 @@ const copy = {
     stages: "Stage values",
     missingOutputs: "Missing outputs",
     partial: "Some outputs were not generated",
+    layoutWarning: "The MOSS layout may not have been fully applied. Check the image.",
     unavailable:
       "Cannot verify the original channel and model. Start a new request with an explicit channel ID and model.",
     id: "Preset ID",
