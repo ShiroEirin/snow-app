@@ -446,8 +446,10 @@ export const deriveComfyWorkbenchControls = (
   }
   // 图片按 image / image2 / ... 注入；不能跨过锁定的槽位，也不能按字典序重排。
   const roles: string[] = [];
+  // 显式角色的张数是硬约束；不能再开放契约里额外探测到的模板图片。
+  const slotLimit = presetReferenceCount(task) || writable.size;
   let explicit = true;
-  for (let i = 1; i <= writable.size; i++) {
+  for (let i = 1; i <= slotLimit; i++) {
     const key = i === 1 ? "image" : `image${i}`;
     const slot = visible.get(key);
     if (!slot) break;
@@ -928,6 +930,7 @@ export function workflowInputIssue({
   upscale,
   promptWritable,
   referenceCount,
+  referenceSpan = referenceCount,
   ready,
   task,
   writableRoles,
@@ -938,6 +941,8 @@ export function workflowInputIssue({
   upscale: boolean;
   promptWritable: boolean;
   referenceCount: number;
+  /** 最后一个已占槽位的编号。快照是连续列表，编辑中的草稿不一定连续。 */
+  referenceSpan?: number;
   ready: boolean;
   task?: ImageGenTaskContract;
   writableRoles?: readonly string[];
@@ -946,10 +951,15 @@ export function workflowInputIssue({
   | "needsImage"
   | "needsReference"
   | "exactReferences"
+  | "referenceGap"
   | "locked"
   | null {
   // 与原生 Execution::resolve 一致：旧契约显式声明的角色也不能回退到模板图。
   const required = presetReferenceCount(task);
+  for (let i = 1; i <= required; i++) {
+    if (!has(task?.inputs, i === 1 ? "image" : `image${i}`))
+      return "unavailable";
+  }
   const process = upscale || isImageProcess(task);
   const needsImage =
     process ||
@@ -963,6 +973,8 @@ export function workflowInputIssue({
     writableRoles.length < Math.max(required, needsImage ? 1 : 0)
   )
     return "unavailable";
+  // 即便旧工作流只要求至少一张图，位置协议也无法表达中间缺口。
+  if (referenceSpan !== referenceCount) return "referenceGap";
   if (required && referenceCount !== required) return "exactReferences";
   if (needsImage && !referenceCount)
     return upscale ? "needsImage" : "needsReference";
@@ -1132,6 +1144,7 @@ export const classifyCancelCleanup = (
   const text = message.toLowerCase();
   if (
     text.includes("before submit") ||
+    text.includes("current request not submitted") ||
     text.includes("waiting for a concurrency slot")
   )
     return "notSubmitted";
@@ -1139,35 +1152,89 @@ export const classifyCancelCleanup = (
   if (text.includes("unknown") || text.includes("not in queue"))
     return "unknown";
   if (text.includes("removed from queue")) return "removedFromQueue";
-  if (text.includes("already finished")) return "alreadyFinished";
+  if (
+    text.includes("already finished") ||
+    text.includes("engine history confirmed completion")
+  )
+    return "alreadyFinished";
   if (/\binterrupted\b/.test(text) && !text.includes("not interrupted"))
     return "interrupted";
   return "unknown";
 };
 
+/** 点击停止不是终态。显式成功/失败优先，只有缺少终态的旧回执才按清理文案推断。 */
 export function cancellationResult(
   raw: string,
   requested: boolean,
 ): CancelCleanupOutcome | null {
   let payload: unknown;
+  let message = raw;
   try {
-    payload = JSON.parse(raw);
+    // 某些旧回执在 JSON 后另附内联图片标签。
+    const tag = raw.indexOf("\n@@image:");
+    payload = JSON.parse(tag < 0 ? raw : raw.slice(0, tag));
   } catch {
     /* 旧版异常为纯文本 */
   }
   if (isRecord(payload)) {
+    const status = payload.status;
     if (
-      !requested &&
-      payload.status !== "cancelled" &&
-      !has(payload, "cleanupOutcome")
+      status === "completed" ||
+      status === "success" ||
+      status === "failed" ||
+      status === "error"
     )
       return null;
-    return classifyCancelCleanup(
-      String(payload.contentPreview ?? payload.message ?? ""),
-      payload.cleanupOutcome,
-    );
+    message = [payload.contentPreview, payload.message, payload.error]
+      .filter((value) => typeof value === "string")
+      .join("\n");
+    if (
+      status === "cancelled" ||
+      status === "canceled" ||
+      payload.errorCode === "cancelled"
+    )
+      return classifyCancelCleanup(message, payload.cleanupOutcome);
+    if (
+      (Array.isArray(payload.content) &&
+        payload.content.some(
+          (block) => isRecord(block) && block.type === "image",
+        )) ||
+      (Array.isArray(payload.remoteUrls) && payload.remoteUrls.length) ||
+      (typeof payload.imageCount === "number" && payload.imageCount > 0)
+    )
+      return null;
+    if (typeof payload.cleanupOutcome === "string")
+      return classifyCancelCleanup(message, payload.cleanupOutcome);
+    if (payload.errorCode || (payload.isError === true && !message))
+      return null;
   }
-  return requested ? classifyCancelCleanup(raw) : null;
+  if (!requested) return null;
+  // 未携带任何信息的回执不能证明已停止；普通异常则继续走原来的错误卡片。
+  if (
+    !message.trim() ||
+    /\b(?:cancell?ed|cleanup|not in queue)\b/i.test(message) ||
+    /^(?:aborterror:.*|aborted|unknown|interrupted\b.*)$/i.test(message.trim())
+  )
+    return classifyCancelCleanup(message);
+  // “connection interrupted/aborted” 等网络错误不是引擎中止回执。
+  const outcome = classifyCancelCleanup(message);
+  return outcome === "unknown" || outcome === "interrupted" ? null : outcome;
+}
+
+export type PromptStamp = { draftKey: string; revision: number; text: string };
+
+/** 返回值与撤销都只能写回原版本。改后又改回、输入法还未触发 input 也算新编辑。 */
+export function promptUnchanged(
+  expected: PromptStamp,
+  current: PromptStamp,
+  composing: boolean,
+) {
+  return (
+    !composing &&
+    expected.draftKey === current.draftKey &&
+    expected.revision === current.revision &&
+    expected.text === current.text
+  );
 }
 
 /** 每次优化独占一个流。取消立即屏蔽迟到回填，IPC 只请求停止该流。 */

@@ -12,7 +12,13 @@ import {
   drawingJson,
   parseDrawingJson,
 } from "../../../../../shared/drawingJson";
-import { readImageGenHistory, type ImageGenHistory } from "./imagegenHistory";
+import {
+  displaySeed,
+  imageGenErrorMessage,
+  isWorkflowHistory,
+  readImageGenHistory,
+  type ImageGenHistory,
+} from "./imagegenHistory";
 import { localImageProxyUrl } from "../../../../utils/imageProxyUrl";
 import {
   IMAGE_DATA_PLACEHOLDER,
@@ -96,6 +102,7 @@ export type ImageParamDiff = {
 export type ReferenceSlot = { index: number; target?: string };
 
 export type EffectiveImageParams = {
+  stageValues?: ImageGenHistory["stageValues"];
   workflow?: string;
   prompt?: string;
   negative?: string;
@@ -212,24 +219,6 @@ export const isWorkflowRequest = (args: Record<string, unknown>): boolean =>
   "workflowHash" in args ||
   "executionHash" in args ||
   "profileRevision" in args;
-
-/** 仅展示合法 u64；原生结果可用十进制字符串，原始请求不能借此转型。 */
-const displaySeed = (
-  value: unknown,
-  fromResult = false,
-): number | string | undefined => {
-  if (typeof value === "number")
-    return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
-  const text =
-    typeof value === "bigint"
-      ? String(value)
-      : fromResult && typeof value === "string"
-        ? value.trim()
-        : "";
-  return /^\d{1,20}$/.test(text) && BigInt(text) <= 18446744073709551615n
-    ? text
-    : undefined;
-};
 
 /** 仅投影到 UI 的自由结构字段；差异明细等下游仍使用普通 JSON.stringify。 */
 const displayParam = (value: unknown): unknown => {
@@ -399,6 +388,7 @@ export const parseImageGenArgs = (args: string): ParsedImageGenArgs | null => {
 /** 解析后端返回的生效参数摘要；没有有效字段时返回 undefined（不伪造默认值）。 */
 const parseEffectiveParams = (
   receipt: Record<string, unknown>,
+  stages?: ImageGenHistory["stageValues"],
 ): EffectiveImageParams | undefined => {
   // 原生终态将明细与 effectiveParams 并列；旧嵌套记录仍可展示。
   const nested = isRecord(receipt.effectiveParams)
@@ -502,6 +492,22 @@ const parseEffectiveParams = (
       parsed.referenceSlots = slots;
     }
   }
+  // 多阶段回执优先于旧的首阶段标量。保留标记，让图注也不会回退到请求值。
+  if (stages) {
+    parsed.stageValues = stages;
+    if (stages.seed || stages.noise_seed) {
+      delete parsed.seed;
+      delete parsed.seedSource;
+    }
+    if (stages.steps) delete parsed.steps;
+    if (stages.cfg) delete parsed.cfg;
+    if (stages.width || stages.height || stages.size) {
+      delete parsed.width;
+      delete parsed.height;
+    }
+    if (stages.prompt) delete parsed.prompt;
+    if (stages.negative) delete parsed.negative;
+  }
   return Object.keys(parsed).length > 0 ? parsed : undefined;
 };
 
@@ -523,9 +529,8 @@ export const parseImageGenResult = (
       return { type: "raw", text: result };
     }
     const history = readImageGenHistory(parsed);
-    if (typeof parsed.error === "string") {
-      return { type: "error", message: parsed.error, history };
-    }
+    const error = imageGenErrorMessage(parsed);
+    if (error !== undefined) return { type: "error", message: error, history };
     if (parsed.status === "pending" && typeof parsed.taskId === "string") {
       return {
         type: "pending",
@@ -563,10 +568,8 @@ export const parseImageGenResult = (
             typeof block.path === "string" ? block.path.trim() : "";
           if (inlineValue?.startsWith("data:")) {
             const comma = inlineValue.indexOf(",");
-            images.push({
-              data: comma > 0 ? inlineValue.slice(comma + 1) : "",
-              mimeType,
-            });
+            const inline = comma > 0 ? inlineValue.slice(comma + 1) : "";
+            if (inline) images.push({ data: inline, mimeType });
           } else if (inlineValue || (isPlaceholder && blockPath)) {
             // 落盘引用（image/ 图库、upload/ 上传）：渲染时经 img-proxy 读盘
             images.push({
@@ -574,7 +577,8 @@ export const parseImageGenResult = (
               mimeType,
               path: inlineValue ?? blockPath,
             });
-          } else {
+          } else if (!isPlaceholder && data.trim()) {
+            // 无附件的占位符不是可用图片，不能进入图集变体。
             images.push({ data, mimeType });
           }
         }
@@ -606,7 +610,7 @@ export const parseImageGenResult = (
       remoteUrls,
       contentPreview:
         typeof parsed.contentPreview === "string" ? parsed.contentPreview : "",
-      effectiveParams: parseEffectiveParams(parsed),
+      effectiveParams: parseEffectiveParams(parsed, history?.stageValues),
     };
   } catch {
     return { type: "raw", text: result };
@@ -768,19 +772,58 @@ const referenceInput = async (
   return { data, mimeType };
 };
 
-/** 参考图替换分组和多图请求，保留原始路由、seed 与工作流参数。 */
+/** 单图编辑器不能为多槽工作流猜测底图，也不能丢弃其余输入。按原始数组判断，
+ * 不能使用已经滤掉占位符的展示数据。云端 markup 的标注层不算工作流输入槽。 */
+export const canReplaceReference = (
+  args: Record<string, unknown>,
+  result?: ParsedImageGenResult,
+): boolean => {
+  if (result && result.type !== "success") return false;
+  const history = result?.history;
+  if (history?.inputImageCount !== undefined && history.inputImageCount !== 1)
+    return false;
+  const slots = result?.effectiveParams?.referenceSlots;
+  if (slots && slots.length > 1) return false;
+  const workflow =
+    isWorkflowHistory(history) || isWorkflowRequest(args) || !!slots;
+  const maxImages = !workflow && args.markup === true ? 2 : 1;
+  if (Array.isArray(args.images) && args.images.length > maxImages)
+    return false;
+  if (Array.isArray(args.requestImages)) {
+    if (workflow && args.requestImages.length > 1) return false;
+    if (
+      args.requestImages.some(
+        (group) => !Array.isArray(group) || group.length > maxImages,
+      )
+    )
+      return false;
+  }
+  return true;
+};
+
+/** 换底图时不沿用前一张的蒙版、标注层、分组或仅文生图可用的输出选项。 */
 export const withReferenceImage = async (
   argsJson: string,
   image: GeneratedImage,
   prompt: string,
   resolve?: LibraryResolver,
+  result?: ParsedImageGenResult,
 ): Promise<string> => {
   const args = parseImageGenRequest(argsJson);
+  if (!canReplaceReference(args, result))
+    throw new Error("Reference replacement requires a single image input");
   const reference = await referenceInput(image, resolve);
+  if (args.outputFormat === "svg" || args.outputFormat === "gif")
+    delete args.outputFormat;
   return drawingJson({
     ...args,
     prompt: prompt.trim() || args.prompt || "",
     images: [reference],
+    mask: undefined,
+    markup: undefined,
+    inputFidelity: undefined,
+    frameCount: undefined,
+    frameDurationMs: undefined,
     requestImages: undefined,
     n: 1,
     prompts: undefined,
@@ -819,6 +862,13 @@ export const galleryCommonDiff = (
 ): ImageParamDiff[] | undefined => {
   const first = entries[0]?.effective?.diff;
   if (!first?.length) return undefined;
+  // 各格旧摘要可能同为首阶段值，不能因此把它当作所有阶段的共同差异。
+  if (
+    entries.some(({ effective }) =>
+      first.some((item) => effective?.stageValues?.[item.name]),
+    )
+  )
+    return undefined;
   const ordered = first
     .map((item) => ({ item, key: diffKey(item) }))
     .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
@@ -828,6 +878,29 @@ export const galleryCommonDiff = (
     if (keys.some((key, i) => key !== ordered[i].key)) return undefined;
   }
   return ordered.map(({ item }) => item);
+};
+
+/** 图集请求标签只取每格相同的标量，不把首格的渠道、模型或尺寸当作整批参数。 */
+export const galleryRequestTags = (
+  entries: readonly {
+    args: ParsedImageGenArgs | null;
+    effective?: EffectiveImageParams;
+  }[],
+): ParsedImageGenArgs | null => {
+  const first = entries[0]?.args;
+  if (!first) return null;
+  const tags = Object.entries(first).filter(
+    ([key, value]) =>
+      key !== "prompt" &&
+      key !== "seed" &&
+      typeof value !== "object" &&
+      entries.every(
+        ({ args, effective }) =>
+          args?.[key as keyof ParsedImageGenArgs] === value &&
+          (key !== "size" || gallerySlotParams(args, effective).size === value),
+      ),
+  );
+  return { prompt: "", ...Object.fromEntries(tags) };
 };
 
 /** 与逐格图注使用同一取值顺序；云端回执可没有 effectiveParams。 */
@@ -865,14 +938,22 @@ export const gallerySlotParams = (
     const value = args?.params?.[key];
     return typeof value === "number" ? value : undefined;
   };
+  const stages = effective?.stageValues;
   return {
-    seed: effective?.seed ?? args?.seed,
-    cfg: effective?.cfg ?? paramNumber("cfg"),
-    steps: effective?.steps ?? paramNumber("steps"),
+    seed:
+      stages?.seed || stages?.noise_seed
+        ? undefined
+        : (effective?.seed ?? args?.seed),
+    cfg: stages?.cfg ? undefined : (effective?.cfg ?? paramNumber("cfg")),
+    steps: stages?.steps
+      ? undefined
+      : (effective?.steps ?? paramNumber("steps")),
     size:
-      effective?.width !== undefined && effective?.height !== undefined
-        ? `${effective.width}×${effective.height}`
-        : args?.size,
+      stages?.width || stages?.height || stages?.size
+        ? undefined
+        : effective?.width !== undefined && effective?.height !== undefined
+          ? `${effective.width}×${effective.height}`
+          : args?.size,
   };
 };
 

@@ -27,3 +27,36 @@
   font-family: inherit;
   font-weight: 600;
 }
+
+.ai-drawing-result-partial,
+.ai-drawing-stage-values {
+  flex: none;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  color: var(--text-secondary);
+}
+
+.ai-drawing-result-partial {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  padding: 6px 9px;
+  border-radius: 6px;
+  background: color-mix(
+    in srgb,
+    var(--warning-color, #d99025) 13%,
+    transparent
+  );
+  color: var(--text-primary);
+}
+
+.ai-drawing-result-partial svg {
+  flex: none;
+  color: var(--warning-color, #d99025);
+}
+
+.ai-drawing-stage-values {
+  font-variant-numeric: tabular-nums;
+  user-select: text;
+}

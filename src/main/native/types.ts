@@ -1541,6 +1541,7 @@ export type ImageLibraryRecord = {
   albumId: string | null;
   profileLabel?: string | null;
   profileRevision?: number | null;
+  hasWorkflowSnapshot?: boolean;
   /** 媒体类型：image | video | audio */
   mediaKind?: string;
   /** 来源类型：mcp_imagegen | native_imagegen | code_interpreter | imported | chat_upload */
@@ -2315,12 +2316,6 @@ export type GitCloneProgress = {
 /** 批量删除会话的真实进度：阶段 + 已处理/总工作单元数（total=0 表示未定）。 */
 export type ConversationDeleteProgress = {
   phase: string;
-  done: number;
-  total: number;
-};
-
-/** 会话图片级联删除的真实进度（已处理/待处理图片数）。 */
-export type ConversationImageDeleteProgress = {
   done: number;
   total: number;
 };
@@ -3453,16 +3448,18 @@ export type NativeBridge = ImageGenerationNativeApi & {
     title: string,
     initialText?: string,
   ) => Promise<string>;
-  /** deleteMemories=true 时把该会话（含级联子会话）保存的项目记忆一并删除；默认保留。 */
+  /** 默认保留项目记忆与图库图片；勾选删图时只清理确定归属且未共享的生成图。 */
   deleteConversation: (
     conversationId: string,
     deleteMemories?: boolean,
+    deleteImages?: boolean,
   ) => Promise<void>;
-  /** deleteMemories=true 时把这些会话（含级联子会话）保存的项目记忆一并删除；默认保留。 */
+  /** 保留旧进度回调位置，图片清理在会话提交后上报。 */
   deleteConversations: (
     conversationIds: string[],
     deleteMemories?: boolean,
     onProgress?: (progress: ConversationDeleteProgress) => void,
+    deleteImages?: boolean,
   ) => Promise<void>;
   /** 归档会话：从运行库搬移到独立的归档冷数据库（含子代理级联），置顶会话不参与归档。 */
   archiveConversations: (conversationIds: string[]) => Promise<void>;
@@ -3842,10 +3839,7 @@ export type NativeBridge = ImageGenerationNativeApi & {
     skip: number,
     limit: number,
   ) => Promise<GitLogEntry[]>;
-  getGitCommitStat: (
-    repoPath: string,
-    hash: string,
-  ) => Promise<GitCommitStat>;
+  getGitCommitStat: (repoPath: string, hash: string) => Promise<GitCommitStat>;
   getGitCommitFiles: (
     repoPath: string,
     hash: string,
@@ -4375,11 +4369,6 @@ export type NativeBridge = ImageGenerationNativeApi & {
   browserSourceMapRelease: (prefix: string) => Promise<void>;
   deleteImageLibraryImage: (id: string) => Promise<void>;
   countConversationImages: (conversationIds: string[]) => Promise<number>;
-  /** 级联删除会话引用的图库图片，onProgress 按真实处理的图片数量推送进度。 */
-  deleteConversationImages: (
-    conversationIds: string[],
-    onProgress?: (progress: ConversationImageDeleteProgress) => void,
-  ) => Promise<number>;
   /** 准备图库迁移：校验目标目录并写入迁移日志；返回待迁移图片数量（0 表示无需迁移） */
   prepareImageLibraryMigration: (targetDir: string) => Promise<number>;
   /** 复制下一批图库文件并返回迁移进度 */

@@ -22,10 +22,20 @@ struct TaskCancellation {
 }
 
 impl TaskCancellation {
-    fn new(task_id: &str) -> Self {
+    fn new(task_id: &str, tool_id: Option<&str>) -> Self {
+        use crate::api::cancel;
+        // An early stop may already be recorded. Alias the existing token instead
+        // of waiting on a second event, even when the outer invoke is about to end.
+        let token = match tool_id.and_then(cancel::get_tool_execution_token) {
+            Some(token) => {
+                cancel::register_tool_execution_alias(task_id, &token);
+                token
+            }
+            None => cancel::register_tool_execution(task_id),
+        };
         Self {
-            task_id: task_id.to_string(),
-            token: crate::api::cancel::register_tool_execution(task_id),
+            task_id: task_id.to_owned(),
+            token,
         }
     }
 }
@@ -140,11 +150,17 @@ fn saved_layout(
     };
     let overrides = workflow::parse_param_map(raw_map).map_err(|_| denied())?;
     let task = item.task_contract.as_ref();
-    let controls =
-        effective::workbench_controls(&graph, &overrides, item.agent_controls.as_ref(), task)
-            .map_err(|_| denied())?;
+    let info = crate::servers::comfyui::cached_object_info(&channel.base_url);
+    let controls = effective::workbench_controls_with_info(
+        &graph,
+        &overrides,
+        item.agent_controls.as_ref(),
+        task,
+        info.as_ref(),
+    )
+    .map_err(|_| denied())?;
     let policy = ControlPolicy::from_json(Some(&controls)).map_err(|_| denied())?;
-    let scope = profile::WorkflowScope::new(&graph, None, task);
+    let scope = profile::WorkflowScope::new(&graph, info.as_ref(), task);
     let map = workflow::merge_param_map(convert::scoped_param_map(&scope), overrides);
     let [target] = map.get("layout").ok_or_else(denied)?.as_slice() else {
         return Err(denied());
@@ -153,9 +169,9 @@ fn saved_layout(
     // Only an actual literal layout socket on the active branch, not an alias to
     // arbitrary JSON, a linked input, or another semantic's locked destination.
     if policy.exposure_for("layout") == Exposure::Locked
-        || !path
+        || path
             .split_once('.')
-            .is_some_and(|(_, field)| field == "inputs.layout")
+            .is_none_or(|(_, field)| field != "inputs.layout")
         || map.iter().any(|(key, paths)| {
             key != "layout"
                 && paths
@@ -163,7 +179,7 @@ fn saved_layout(
                     .any(|p| workflow::normalize_path(p).eq_ignore_ascii_case(&path))
         })
         || !scope
-            .candidates_for(None, &policy)
+            .candidates_for(info.as_ref(), &policy)
             .iter()
             .any(|c| workflow::normalize_path(&c.path) == path && c.value_type == "object")
     {
@@ -376,14 +392,21 @@ async fn supervise(
             ));
         }
     };
-    let _ = admission_tx.send(Ok(admission.clone()));
     if !admission.execute {
+        let _ = admission_tx.send(Ok(admission.clone()));
         return if tasks::is_terminal(&admission.task.status) {
             stored_result(&admission.task)
         } else {
             Ok(admission.pending())
         };
     }
+    // Only the first admission may register the durable handle. Do it before
+    // returning an async receipt (the caller then unregisters the tool handle).
+    let cancellation = TaskCancellation::new(
+        &admission.task.task_id,
+        args.get("__snowComfyCancelId").and_then(Value::as_str),
+    );
+    let _ = admission_tx.send(Ok(admission.clone()));
     let started = Instant::now();
     // The generation worker is spawned only after prepare_task committed queued.
     // The outer admission supervisor merely prevents invoke cancellation from orphaning that commit.
@@ -397,6 +420,7 @@ async fn supervise(
             &settings,
             &worker_admission,
             &worker_callback,
+            cancellation,
             started,
             workbench,
         ))
@@ -408,8 +432,9 @@ async fn supervise(
         Ok(value) => Ok(value),
         Err(_) => {
             // Includes panic or failed success persistence. Never emit an uncommitted success.
-            let failure = tasks::failure_result(&admission.task, "terminal_persistence_failed",
+            let mut failure = tasks::failure_result(&admission.task, "terminal_persistence_failed",
                 "Image generation could not commit its final result. The paid request was not retried.", "failed");
+            failure["retryRouteUnavailable"] = json!(true);
             match commit_result(
                 &database_path,
                 &admission.task,
@@ -438,18 +463,19 @@ async fn supervise(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_admitted(
     database_path: &Path,
     args: &Value,
     settings: &napi::Result<ImageGenSettings>,
     admission: &Admission,
     on_chunk: &BashStreamCallback,
+    cancellation: TaskCancellation,
     started: Instant,
     workbench: bool,
 ) -> napi::Result<Value> {
     log_stage(database_path, &admission.task, "submission_committed", None);
     emit_snapshot(database_path, on_chunk, &admission.task);
-    let cancellation = TaskCancellation::new(&admission.task.task_id);
     let enqueue_status = on_chunk.call(
         BashStreamChunk {
             stream: "tool_execution".to_string(),
@@ -505,7 +531,7 @@ async fn execute_admitted(
     })
     .await;
     let settings = settings.as_ref().ok();
-    let result = match generated {
+    let mut result = match generated {
         Ok(value) => value,
         Err(error) => {
             let detail = result_privacy::safe_error(&error, settings);
@@ -521,6 +547,9 @@ async fn execute_admitted(
             }
         }
     };
+    if result["isError"] == true || result["status"] == "cancelled" {
+        retry_route::annotate_failure(&mut result, &request_args, settings);
+    }
     let result = match tokio::time::timeout(
         Duration::from_secs(FINALIZATION_TIMEOUT_SECS),
         guard_panic(result_privacy::mask_result(result, settings)),
@@ -528,12 +557,16 @@ async fn execute_admitted(
     .await
     {
         Ok(Ok(value)) => value,
-        _ => tasks::failure_result(
-            &admission.task,
-            "privacy_filter_failed",
-            "Image generation result privacy filtering failed. The request was not retried.",
-            "failed",
-        ),
+        _ => {
+            let mut failure = tasks::failure_result(
+                &admission.task,
+                "privacy_filter_failed",
+                "Image generation result privacy filtering failed. The request was not retried.",
+                "failed",
+            );
+            failure["retryRouteUnavailable"] = json!(true);
+            failure
+        }
     };
     let task = commit_result(
         database_path,
@@ -691,6 +724,35 @@ fn log_stage(
 #[cfg(test)]
 mod workbench_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stop_via_either_handle_prevents_queued_cloud_dispatch() {
+        use crate::api::cancel;
+        for (case, early) in [("early", true), ("queued", false), ("task", false)] {
+            let tool = format!("qa-generation-tool-{case}");
+            let task = format!("qa-generation-task-{case}");
+            let outer = cancel::register_tool_execution(&tool);
+            if early {
+                assert!(cancel::cancel_tool_execution(&tool));
+            }
+            let guard = TaskCancellation::new(&task, Some(&tool));
+            if case == "queued" {
+                assert!(cancel::cancel_tool_execution(&tool));
+            }
+            cancel::unregister_tool_execution(&tool);
+            if case == "task" {
+                assert!(cancel::cancel_tool_execution(&task));
+            }
+            assert!(outer.is_cancelled() && guard.token.is_cancelled());
+            let result = race_with_cancel(Some(&guard.token), async {
+                panic!("a cancelled request must not reach the provider");
+            })
+            .await;
+            assert!(result.is_err());
+            drop(guard);
+            assert!(cancel::get_tool_execution_token(&task).is_none());
+        }
+    }
 
     fn fixture(layout: Value) -> (ImageGenSettings, String) {
         let graph = json!({

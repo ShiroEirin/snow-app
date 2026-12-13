@@ -731,10 +731,10 @@ export const zhTW = {
   "sidebar.chatDeleteConfirm": "確定要刪除此對話嗎？",
   "sidebar.chatDeleteConfirmTitle": "確認刪除",
   "sidebar.chatDeleteImagesOption":
-    "同時刪除該對話生成的 {{count}} 張圖片（從圖片庫移除）",
+    "從圖片庫刪除該對話獨有的 {{count}} 張生成圖（共用或歸屬不明的圖片會保留）",
   "sidebar.chatDeleteImagesOptionBatch":
-    "同時刪除所選對話生成的 {{count}} 張圖片（從圖片庫移除）",
-  "sidebar.chatDeleteImagesNote": "不勾選則生成的圖片保留在圖片庫中。",
+    "從圖片庫刪除所選對話獨有的 {{count}} 張生成圖（共用或歸屬不明的圖片會保留）",
+  "sidebar.chatDeleteImagesNote": "不勾選則保留圖片庫中的所有圖片。",
   "sidebar.chatDeleteMemoriesOption":
     "同時刪除該對話保存的 {{count}} 條專案記憶",
   "sidebar.chatDeleteMemoriesOptionBatch":
@@ -2596,7 +2596,7 @@ export const zhTW = {
     "確定刪除這張圖片嗎？會話中的對應圖片也會一併移除。",
   "settings.imageLibraryMigrateTitle": "遷移圖片",
   "settings.imageLibraryMigrateConfirm":
-    "圖片庫中的圖片將遷移到：{{dir}}。遷移完成前不會刪除原圖片，中途取消或失敗會自動回滾。",
+    "複製圖庫至 {{dir}}，驗證成功後切換目錄。原檔會保留並繼續占用舊磁碟空間；不會覆寫內容不同的同名檔案。取消或失敗時只回收可確認安全的新副本。",
   "settings.imageLibraryMigrateStart": "開始遷移",
   "settings.imageLibraryMigrateProgress": "正在遷移圖片 {{current}}/{{total}}",
   "settings.imageLibraryMigrateRollingBack": "正在回滾…",

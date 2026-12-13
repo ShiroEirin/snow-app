@@ -31,7 +31,9 @@ export const targets = (value?: string | string[]) =>
     .map((v) => v.trim())
     .filter(Boolean);
 export const advancedOnly = (path: string) =>
-  /^(sampler|sampler_name|scheduler)$/i.test(leaf(path));
+  /^(sampler|samplername|scheduler)$/i.test(
+    leaf(path).trim().replace(/[_-]/g, ""),
+  );
 export const specialRole = (path: string) =>
   /^(prompt|negative|negativeprompt|negative_prompt|seed|noise_seed|width|height|image\d*)$/i.test(
     leaf(path),
@@ -54,6 +56,13 @@ type Binding = {
   exposed?: boolean;
   exposure?: string;
   role?: string;
+  valueType?: string;
+  templateValue?: unknown;
+  presetValue?: unknown;
+  effectiveDefault?: unknown;
+  defaultSource?: string;
+  resolvedFrom?: string;
+  schema?: { default?: unknown };
 };
 /** 只从原生契约中读语义；候选仅决定可选路径。 */
 export function bindings(raw?: string): Binding[] {
@@ -87,7 +96,7 @@ export function standardRows(
     return {
       name,
       path: typeof v === "string" ? v : "",
-      multiple: Array.isArray(v) ? v : v === "" ? [] : undefined,
+      multiple: Array.isArray(v) ? [...v] : v === "" ? [] : undefined,
       exposure: item.agentControls?.[name]?.exposure ?? "",
       ui: { ...p?.ui[name] },
       value: value === undefined ? "" : String(value),
@@ -121,19 +130,34 @@ export function scopeProfile(
   const slots = Object.keys(auto)
     .filter((k) => /^image(?:[2-9]|[1-9]\d+)?$/.test(k))
     .sort((a, b) => Number(a.slice(5) || 1) - Number(b.slice(5) || 1));
+  const byPath = new Map(images.map((c) => [canonical(c.path), c.path]));
   const suggested = slots
     .flatMap((name) => targets(auto[name]))
-    .filter((path) => paths.has(path));
-  const references = form.references.flatMap((ref, index) => {
-    const nodePath = ref.nodePath || suggested[index];
-    return nodePath && paths.has(nodePath) ? [{ ...ref, nodePath }] : [];
+    .flatMap((path) => byPath.get(canonical(path)) ?? []);
+  // 上一轮可见的槽用当前草稿整体替换（含删除和重排），其余槽留在原位。
+  // 旧版只有 role 的输入仅在首次定位时按槽位补路径，之后不再按下标移植。
+  const current = form.references.flatMap((ref, index) => {
+    const nodePath = ref.nodePath || (!form.referenceScope && suggested[index]);
+    return nodePath ? [{ ...ref, nodePath }] : [];
   });
+  const history = form.referenceScope;
+  const visible = new Set(history?.visible);
+  const ordered: typeof current = [];
+  let cursor = 0;
+  for (const ref of history?.ordered ?? []) {
+    if (visible.has(ref.nodePath)) {
+      if (cursor < current.length) ordered.push(current[cursor++]);
+    } else if (!current.some((r) => r.nodePath === ref.nodePath)) {
+      ordered.push(ref);
+    }
+  }
+  ordered.push(...current.slice(cursor));
+  const references = ordered.filter((r) => paths.has(r.nodePath));
   for (const nodePath of suggested) {
-    if (!references.some((r) => r.nodePath === nodePath))
-      references.push({
-        nodePath,
-        role: references.length ? "reference" : "base",
-      });
+    if (references.some((r) => r.nodePath === nodePath)) continue;
+    const ref = { nodePath, role: references.length ? "reference" : "base" };
+    references.push(ref);
+    ordered.push(ref);
   }
   const operation = form.autoOperation
     ? images.length
@@ -142,7 +166,12 @@ export function scopeProfile(
         : "edit"
       : "t2i"
     : form.operation;
-  return { ...form, operation, references };
+  return {
+    ...form,
+    operation,
+    references,
+    referenceScope: { visible: [...paths], ordered },
+  };
 }
 
 /** 最终复核不能仅凭候选、旧快照或原始控件声明判定主提示词已绑定。 */

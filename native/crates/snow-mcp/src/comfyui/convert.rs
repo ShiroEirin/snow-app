@@ -841,7 +841,10 @@ fn derive_param_map(api: &Map<String, Value>) -> (BTreeMap<String, String>, Vec<
                 .get("class_type")
                 .and_then(Value::as_str)
                 .unwrap_or("unknown");
-            if !target_class.contains("LoadImage") || !target_node["inputs"]["image"].is_string() {
+            // 陌生节点即使名字包含 LoadImage 也不自动分配角色。
+            if !super::workflow::builtin_image_loader(target_class)
+                || !target_node["inputs"]["image"].is_string()
+            {
                 warnings.push(format!(
                     "`{node_id}.{key}` links to {target} ({target_class}), not a LoadImage; map the reference image explicitly"
                 ));
@@ -870,7 +873,10 @@ fn derive_param_map(api: &Map<String, Value>) -> (BTreeMap<String, String>, Vec<
             .filter(|(_, node)| {
                 node.get("class_type")
                     .and_then(Value::as_str)
-                    .map(|class| class.contains("LoadImage") && node["inputs"]["image"].is_string())
+                    .map(|class| {
+                        super::workflow::builtin_image_loader(class)
+                            && node["inputs"]["image"].is_string()
+                    })
                     .unwrap_or(false)
             })
             .map(|(id, _)| (id.parse::<i64>().unwrap_or(i64::MAX), id.clone()))

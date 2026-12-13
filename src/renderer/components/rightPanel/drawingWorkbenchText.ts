@@ -1,4 +1,5 @@
 import type { Locale } from "../../i18n";
+import type { ParsedImageGenResult } from "../mainContent/chatMessages/toolCalls/imagegenUtils";
 
 const messages = {
   app: ["绘画应用", "繪畫應用", "Drawing app"],
@@ -46,6 +47,7 @@ const messages = {
     "解除鎖定，使用目前預設",
     "Unlock and use current preset",
   ],
+  imageOnly: ["仅图片 · 无快照", "僅圖片 · 無快照", "Image only · no snapshot"],
   noSnapshot: [
     "本地快照缺失或不可读，请刷新图库或选择带快照的结果。",
     "本機快照遺失或無法讀取，請重新整理圖庫或選擇含快照的結果。",
@@ -107,6 +109,11 @@ const messages = {
     "請依角色順序加入 {count} 張參考圖（目前 {current} 張）",
     "Provide exactly {count} images in role order ({current} selected).",
   ],
+  referenceGap: [
+    "请补齐第 {slot} 个参考图槽位，或移除后面的图片。",
+    "請補齊第 {slot} 個參考圖欄位，或移除後面的圖片。",
+    "Fill reference slot {slot} or remove the images after it.",
+  ],
   referenceFull: [
     "没有可用的参考图槽位，未更改参考图或提示词。",
     "沒有可用的參考圖欄位，未變更參考圖或提示詞。",
@@ -138,6 +145,13 @@ const messages = {
   mask: ["蒙版", "遮罩", "Mask"],
   control: ["控制图", "控制圖", "Control"],
   reference: ["参考图", "參考圖", "Reference"],
+  partial: ["仅返回部分结果", "僅回傳部分結果", "Partial results"],
+  missingOutputs: [
+    "缺少 {count} 个输出",
+    "缺少 {count} 個輸出",
+    "Missing outputs: {count}",
+  ],
+  stageValues: ["各阶段参数", "各階段參數", "Stage values"],
   notSubmitted: [
     "已取消，任务未提交到引擎。",
     "已取消，任務未提交至引擎。",
@@ -154,3 +168,36 @@ export const drawingText = (
   locale: Locale,
   key: keyof typeof messages,
 ): string => messages[key][locale === "zh-CN" ? 0 : locale === "zh-TW" ? 1 : 2];
+
+/** 画布和「固定此种子」共用同一份成功回执，不从请求张数或当前表单推断。 */
+export function drawingResultSummary(
+  locale: Locale,
+  {
+    history,
+    effectiveParams,
+  }: Extract<ParsedImageGenResult, { type: "success" }>,
+) {
+  const missing = history?.missingOutputCount ?? 0;
+  const partial = history?.partial || missing > 0;
+  const note = partial ? drawingText(locale, "partial") : "";
+  const stages: Record<string, (number | string)[]> =
+    history?.stageValues ?? {};
+  const stageText = Object.entries(stages)
+    .map(([name, values]) => `${name}: ${values.join(" → ")}`)
+    .join(" · ");
+  // 旧回执可能还带有首阶段的 seed。只有各阶段与它一致时才能当作共同种子。
+  const seed = effectiveParams?.seed;
+  const seeds = [...(stages.seed ?? []), ...(stages.noise_seed ?? [])];
+  return {
+    partialNote:
+      missing > 0
+        ? `${note} · ${drawingText(locale, "missingOutputs").replace("{count}", String(missing))}`
+        : note,
+    stageText: stageText
+      ? `${drawingText(locale, "stageValues")} · ${stageText}`
+      : "",
+    seed: seeds.every((value) => String(value) === String(seed))
+      ? seed
+      : undefined,
+  };
+}

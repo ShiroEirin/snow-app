@@ -1,4 +1,5 @@
 import { useI18n } from "../../../i18n";
+import { SamplingPermissions, TargetChecks } from "./ProfileTargets";
 import { profileText } from "./profileMessages";
 import {
   acceptsDefault,
@@ -28,7 +29,7 @@ export function FieldPermissions({
       exposure,
       ui: { ...row.ui, editable },
       ...(!acceptsDefault(row.name, row.path, exposure, editable)
-        ? { value: "", explicitEmpty: false }
+        ? { value: "", tree: undefined, explicitEmpty: false }
         : {}),
     });
   return (
@@ -59,7 +60,7 @@ export function FieldPermissions({
             edit(e.target.value as ProfileRow["exposure"], row.ui.editable)
           }
         >
-          {!row.exposure && <option value="">{t("inherit")}</option>}
+          <option value="">{t("inherit")}</option>
           {row.exposure === "basic" && <option value="basic">basic</option>}
           <option value="locked">{t("locked")}</option>
           <option value="advanced">{t("advanced")}</option>
@@ -109,10 +110,17 @@ export function ProfileRoles({ form, graph, update }: ProfileSectionProps) {
                 value={multiple?.length ? "multiple" : multiple ? "off" : path}
                 onChange={(e) => {
                   const v = e.target.value;
+                  if (v === "multiple") {
+                    change({
+                      path: "",
+                      multiple: paths.length ? [...paths] : [""],
+                    });
+                    return;
+                  }
                   change({
                     path: v === "off" ? "" : v,
                     multiple: v === "off" ? [] : undefined,
-                    value: "",
+                    value: v === "off" ? "" : row.value,
                   });
                 }}
               >
@@ -121,9 +129,10 @@ export function ProfileRoles({ form, graph, update }: ProfileSectionProps) {
                   {targets(auto[name]).join(", ") || t("optional")}
                 </option>
                 <option value="off">{t("none")}</option>
-                {multiple?.length ? (
-                  <option value="multiple">{multiple.join(", ")}</option>
-                ) : null}
+                <option value="multiple">
+                  {t("multiple")} · {multiple?.join(", ")}
+                </option>
+
                 {path && !choices.some((c) => c.path === path) && (
                   <option value={path}>
                     {path} · {t("missing")}
@@ -136,6 +145,16 @@ export function ProfileRoles({ form, graph, update }: ProfileSectionProps) {
                 ))}
               </select>
             </label>
+            {!!multiple?.length && (
+              <TargetChecks
+                name={name}
+                choices={choices}
+                paths={paths}
+                change={(next) =>
+                  change({ multiple: next.length ? next : [""] })
+                }
+              />
+            )}
             {!!paths.length && (
               <>
                 <FieldPermissions row={row} change={change} />
@@ -151,7 +170,7 @@ export function ProfileRoles({ form, graph, update }: ProfileSectionProps) {
                 </label>
               </>
             )}
-            {stage(name) && paths.length === 1 && (
+            {stage(name) && paths.length > 0 && (
               <label>
                 {t("value")}
                 <input
@@ -193,6 +212,7 @@ export function ProfileRoles({ form, graph, update }: ProfileSectionProps) {
         </select>
       </label>
       {recommendsAngle(graph) && <small>{t("recommend")}</small>}
+      <SamplingPermissions form={form} graph={graph} update={update} />
     </>
   );
 }

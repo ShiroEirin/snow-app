@@ -11,7 +11,8 @@ import {
   readParamMap,
   rejectedDefault,
 } from "./workflowProfile";
-import { bindings, missingPrompt } from "./profileBindings";
+import { missingPrompt } from "./profileBindings";
+import { ProfileReview } from "./ProfileReview";
 import { formatJsonObject } from "./utils";
 import type { ImageGenModelItem } from "./types";
 
@@ -63,7 +64,7 @@ function LiveFields({
 }) {
   const t = profileText(useI18n().locale);
   const [result, setResult] = useState<{ raw?: string; error?: string }>({});
-  const [values, setValues] = useState<Record<string, string>>({});
+  // 工作台样式仅作只读核对，不维护第二份可提交的覆盖值。
   const key = JSON.stringify(args);
   useEffect(() => {
     let current = true;
@@ -93,78 +94,60 @@ function LiveFields({
   if (!graph || !contract) return <small role="alert">{t("graphError")}</small>;
   if (graph.workflowHash !== task?.profile?.workflowHash)
     return <small role="alert">{t("version")}</small>;
-  if (missingPrompt(item, graph, readParamMap(args[2]) ?? {}))
-    return <small role="alert">{t("missingPrompt")}</small>;
-  const denied = rejectedDefault(item, raw);
-  if (denied)
-    return (
-      <small role="alert">
-        {t("invalidDefault")} · {denied}
-      </small>
-    );
+  const map = readParamMap(args[2]) ?? {};
+  const missing = missingPrompt(item, graph, map);
+  const denied = rejectedDefault({ ...item, paramMap: args[2] }, raw);
   const controls = deriveComfyWorkbenchControls(contract, task);
   return (
     <>
-      <div className="workflow-profile-line">
-        {bindings(raw).map((i) => (
-          <code key={i.name}>
-            {i.name} · {t("user")}:{" "}
-            {t(
-              i.workbenchEditable === true
-                ? "yes"
-                : i.workbenchEditable === false
-                  ? "no"
-                  : "inherit",
-            )}{" "}
-            · AI:{" "}
-            {t(
-              i.agentWritable === true
-                ? "yes"
-                : i.agentWritable === false
-                  ? "no"
-                  : "inherit",
-            )}
-          </code>
-        ))}
-      </div>
-      {controls.visible.has("prompt") && (
-        <label>
-          prompt
-          <textarea rows={2} />
-        </label>
+      {missing && <small role="alert">{t("missingPrompt")}</small>}
+      {denied && (
+        <small role="alert">
+          {t("invalidDefault")} · {denied}
+        </small>
       )}
-      {controls.negativeWritable && (
-        <label>
-          negative
-          <textarea rows={2} placeholder={controls.negativeTemplate} />
-        </label>
-      )}
-      <div className="workflow-profile-grid">
-        {["seed", "width", "height"]
-          .filter((name) =>
-            name === "seed"
-              ? controls.visible.has(name)
-              : controls.sizeWritable,
-          )
-          .map((name) => (
-            <label key={name}>
-              {name}
-              <input type="number" />
+      <ProfileReview graph={graph} item={item} map={map} />
+      {!missing && !denied && (
+        <fieldset disabled className="workflow-read-only">
+          <legend>{t("workbench")}</legend>
+          {controls.visible.has("prompt") && (
+            <label>
+              prompt
+              <textarea rows={2} />
             </label>
+          )}
+          {controls.negativeWritable && (
+            <label>
+              negative
+              <textarea rows={2} placeholder={controls.negativeTemplate} />
+            </label>
+          )}
+          <div className="workflow-profile-grid">
+            {["seed", "width", "height"]
+              .filter((name) =>
+                name === "seed"
+                  ? controls.visible.has(name)
+                  : controls.sizeWritable,
+              )
+              .map((name) => (
+                <label key={name}>
+                  {name}
+                  <input type="number" />
+                </label>
+              ))}
+          </div>
+          {controls.roles.map((role, i) => (
+            <div key={i}>
+              image{i ? i + 1 : ""} · {role}
+            </div>
           ))}
-      </div>
-      {controls.roles.map((role, i) => (
-        <div key={i}>
-          image{i ? i + 1 : ""} · {role}
-        </div>
-      ))}
-      <DrawingWorkflowFields
-        controls={controls.scalars}
-        values={values}
-        onChange={(name, value) =>
-          setValues((prev) => ({ ...prev, [name]: value }))
-        }
-      />
+          <DrawingWorkflowFields
+            controls={controls.scalars}
+            values={{}}
+            onChange={() => {}}
+          />
+        </fieldset>
+      )}
     </>
   );
 }

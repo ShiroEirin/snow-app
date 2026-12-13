@@ -43,10 +43,13 @@ const base = new URL(
 );
 const moduleUrl = new URL("toolCalls/imagegenUtils.ts", base);
 const { parseImageGenResult } = await import(moduleUrl);
-const { imageGenRunArgs, runImageGenCall } = await import(
-  new URL("toolCalls/imagegenRun.ts", base)
-);
-const { historyRows, hasImageGenVersion } = await import(
+const {
+  imageGenRetryHistory,
+  imageGenRunArgs,
+  imageGenRunOptions,
+  runImageGenCall,
+} = await import(new URL("toolCalls/imagegenRun.ts", base));
+const { historyRows, hasImageGenVersion, partialFailureNote } = await import(
   new URL("toolCalls/imagegenHistory.ts", base)
 );
 const { projectImageGenerationTask, settleImageGenerationReceipt } =
@@ -57,6 +60,9 @@ const {
   galleryArgsText,
   withReferenceImage,
   galleryCommonParams,
+  galleryCommonDiff,
+  galleryCommonSeed,
+  galleryRequestTags,
   gallerySlotParams,
   galleryVaryingParams,
   parseImageGenArgs,
@@ -578,7 +584,8 @@ check("失败任务：保留原始历史和错误，重试使用结果指纹而�
   );
   const result = parseImageGenResult(failed.result);
   assert.equal(result.message, "mismatch");
-  assert.deepEqual(parseMobileResult(failed.result).history, history);
+  assert.deepEqual(result.history, { ...history, failed: true });
+  assert.deepEqual(parseMobileResult(failed.result).history, result.history);
   assert.deepEqual(
     JSON.parse(
       imageGenRunArgs(JSON.stringify(pinned), result.history, "checked"),
@@ -799,11 +806,18 @@ check("旧请求显式最新：删除两项顶层版本约束，保留渠道和�
 
 // 纯内存 IPC 替身：拒绝时没有任何隐式第二次调用。
 const requests = [];
+const attempts = new Set();
 globalThis.window = {
   snow: {
     callMcpTool: async (name, args, ...rest) => {
       assert.equal(name, target.name);
-      assert.equal(rest[5], target.interactionId);
+      const id = rest[5];
+      assert.ok(typeof id === "string" && id.trim());
+      assert.notEqual(id, target.interactionId);
+      assert.ok(!attempts.has(id));
+      attempts.add(id);
+      assert.equal(rest[7], undefined); // 不回写会话
+      assert.equal(rest[8], undefined); // 不挂到原批次
       const request = JSON.parse(args);
       requests.push(request);
       return "workflowHash" in request
@@ -854,6 +868,77 @@ try {
   delete globalThis.window;
 }
 
+await checkAsync(
+  "同卡同参连续重跑：独立任务、同次重投去重、预览不串格或倒灌",
+  async () => {
+    const tasks = new Map();
+    const callbacks = [];
+    const submit = (id) => {
+      if (!tasks.has(id)) tasks.set(id, `attempt-${tasks.size}`);
+      return tasks.get(id);
+    };
+    const send = (callback, index, data) =>
+      callback({
+        stream: "imagegen",
+        data: JSON.stringify({
+          type: "partial_image",
+          index,
+          data,
+          mimeType: "image/png",
+        }),
+      });
+    globalThis.window = {
+      snow: {
+        callMcpTool: async (_name, args, ...rest) => {
+          const [, , , , onChunk, id, , conversationId, batch] = rest;
+          assert.equal(JSON.parse(args).mode, "sync");
+          assert.equal(conversationId, undefined);
+          assert.equal(batch, undefined);
+          assert.ok(id && id !== target.interactionId);
+          const data = submit(id);
+          assert.equal(submit(id), data);
+          callbacks.push(onChunk);
+          await Promise.resolve();
+          send(onChunk, 2, "old");
+          send(onChunk, 0, data);
+          send(onChunk, 2, "updated");
+          return JSON.stringify({
+            content: [{ type: "image", mimeType: "image/png", data }],
+          });
+        },
+      },
+    };
+    try {
+      const frames = [[], [], []];
+      const run = (i) =>
+        runImageGenCall(
+          i === 2 ? { name: target.name } : target,
+          call.arguments,
+          undefined,
+          "checked",
+          (images) => frames[i].push(images.map(({ data }) => data)),
+        );
+      const first = await run(0);
+      const pending = Promise.all([run(1), run(2)]);
+      send(callbacks[0], 3, "late");
+      const outputs = [first, ...(await pending)];
+      assert.equal(tasks.size, 3);
+      assert.equal(target.interactionId, "fixture");
+      for (const [i, output] of outputs.entries()) {
+        const data = `attempt-${i}`;
+        assert.equal(output.parsed.images[0].data, data);
+        assert.deepEqual(frames[i], [
+          ["old"],
+          [data, "old"],
+          [data, "updated"],
+        ]);
+      }
+    } finally {
+      delete globalThis.window;
+    }
+  },
+);
+
 // 对照原生 finish_image_result + ComfyUI 顶层明细 + runtime 终态，不依赖真实图库。
 const receipt = (fields = {}) =>
   JSON.stringify({
@@ -871,8 +956,521 @@ const receipt = (fields = {}) =>
     ],
     ...fields,
   });
-const { galleryCommonDiff, galleryCommonSeed } = await import(moduleUrl);
 const regressions = [
+  [
+    "本地失败无 status 仍按回执锁定路由和零版本，最新只移除核对项",
+    () => {
+      const result = parseImageGenResult(
+        JSON.stringify({
+          error: "offline",
+          ...localRoute,
+          profileId: "preset",
+          profileRevision: 0,
+          workflowHash: "recorded",
+        }),
+      );
+      const args = '{"prompt":"x","provider":"auto","executionHash":"exec"}';
+      const expected = {
+        prompt: "x",
+        provider: localRoute.channelId,
+        workflowChannelId: localRoute.channelId,
+        model: localRoute.model,
+        workflowProfileId: "preset",
+        mode: "sync",
+      };
+      assert.deepEqual(imageGenRunOptions(args, result), {
+        workflow: true,
+        canRun: true,
+        canVary: false,
+        canReference: false,
+      });
+      assert.deepEqual(
+        JSON.parse(imageGenRunArgs(args, result.history, "checked")),
+        {
+          ...expected,
+          profileRevision: 0,
+          workflowHash: "recorded",
+          executionHash: "exec",
+        },
+      );
+      assert.deepEqual(
+        JSON.parse(imageGenRunArgs(args, result.history, "latest")),
+        expected,
+      );
+      const old = parseImageGenResult('{"error":"legacy"}');
+      assert.equal(
+        JSON.parse(
+          imageGenRunArgs(JSON.stringify(expected), old.history, "checked"),
+        ).workflowChannelId,
+        localRoute.channelId,
+      );
+    },
+  ],
+  [
+    "新回执：桌面和手机无损显示分阶段值，单图和图集不回退到首阶段或请求值",
+    () => {
+      const raw = receipt({
+        canVarySeed: true,
+        inputImageCount: 1,
+        partial: true,
+        missingOutputCount: 2,
+        effectiveParams: {
+          seed: 1,
+          seedSource: "request",
+          cfg: 4.5,
+          steps: 20,
+          width: 640,
+          height: 960,
+        },
+        stageValues: {
+          seed: [1, "exact", "9007199254740993"],
+          cfg: [4.5, 2],
+          steps: [20, 10],
+          width: [640, 1280],
+          sampler: ["a", "b"],
+        },
+      }).replace('"exact"', "18446744073709551615");
+      const parsed = parseImageGenResult(raw);
+      assert.equal(parsed.type, "success");
+      assert.equal(parsed.images.length, 1);
+      const { history: h, effectiveParams: effective } = parsed;
+      assert.deepEqual(parseMobileResult(raw).history, h);
+      assert.deepEqual(h.stageValues.seed, [
+        1,
+        "18446744073709551615",
+        "9007199254740993",
+      ]);
+      assert.deepEqual(effective, { stageValues: h.stageValues });
+      assert.doesNotThrow(() => JSON.stringify(parsed));
+      for (const locale of ["zh-CN", "zh-TW", "en"]) {
+        const rows = historyRows(h, locale);
+        assert.ok(
+          rows.some(
+            ([key, value]) =>
+              key.includes("seed") &&
+              value === "1 → 18446744073709551615 → 9007199254740993",
+          ),
+        );
+        assert.ok(rows.some(([, value]) => value === "a → b"));
+        assert.match(partialFailureNote(h, "", locale), /2$/);
+      }
+      const args = {
+        prompt: "x",
+        seed: 1,
+        params: { cfg: 4.5, steps: 20 },
+        size: "640×960",
+      };
+      const staged = { args, effective };
+      const ordinary = {
+        args,
+        effective: { seed: 1, cfg: 4.5, steps: 20, width: 640, height: 960 },
+      };
+      for (const entries of [
+        [staged, ordinary],
+        [ordinary, staged],
+        [staged, staged],
+      ]) {
+        const slots = entries.map(({ args, effective }) =>
+          gallerySlotParams(args, effective),
+        );
+        assert.equal(galleryCommonSeed(entries), undefined);
+        assert.deepEqual(galleryCommonParams(slots), []);
+        assert.equal(galleryRequestTags(entries).size, undefined);
+      }
+      assert.equal(
+        galleryRequestTags([
+          { args: { ...args, provider: "a", model: "a" } },
+          { args: { ...args, provider: "b", model: "b" } },
+        ]).model,
+        undefined,
+      );
+      assert.equal(
+        imageGenRunOptions(JSON.stringify(args), parsed).canVary,
+        true,
+      );
+      const wire = imageGenRunArgs(JSON.stringify(args), h, "checked");
+      for (const key of [
+        "stageValues",
+        "partial",
+        "missingOutputCount",
+        "canVarySeed",
+        "inputImageCount",
+      ])
+        assert.ok(!(key in JSON.parse(wire)));
+    },
+  ],
+  [
+    "部分失败：结构化计数、无数量提示与旧云端并行错误互不误报，非法字段不伪造",
+    () => {
+      const h = parseImageGenResult(
+        receipt({
+          canVarySeed: false,
+          inputImageCount: 0,
+          partial: false,
+          missingOutputCount: 0,
+        }),
+      ).history;
+      assert.equal(h.inputImageCount, 0);
+      assert.equal(h.canVarySeed, false);
+      assert.equal(h.partial, false);
+      assert.equal(h.missingOutputCount, 0);
+      assert.equal(partialFailureNote(h, "generated", "zh-CN"), "");
+      assert.match(
+        partialFailureNote({ ...h, partial: true }, "", "en"),
+        /not generated/,
+      );
+      assert.equal(
+        partialFailureNote(
+          undefined,
+          "ok\n1/3 parallel requests failed: busy",
+          "en",
+        ),
+        "1/3 parallel requests failed: busy",
+      );
+      const bad = parseImageGenResult(
+        receipt({
+          canVarySeed: "true",
+          inputImageCount: -1,
+          missingOutputCount: 1.5,
+          partial: "yes",
+          stageValues: { steps: [], cfg: [1, null, 3], seed: [{}] },
+          effectiveParams: {
+            canVarySeed: true,
+            inputImageCount: 1,
+            partial: true,
+          },
+        }),
+      );
+      assert.deepEqual(bad.history, {
+        provider: "comfyui",
+        channelId: "studio",
+        model: "board",
+      });
+      const placeholder = parseImageGenResult(
+        receipt({
+          canVarySeed: true,
+          content: [
+            {
+              type: "image",
+              mimeType: "image/png",
+              data: "[attached as multimodal image]",
+            },
+          ],
+        }),
+      );
+      assert.equal(
+        imageGenRunOptions(call.arguments, placeholder).canVary,
+        false,
+      );
+    },
+  ],
+  [
+    "重跑再失败：保存本次云端渠道，保留核对指纹，禁止回退和自动重发",
+    async () => {
+      const failures = [
+        {
+          error: "busy",
+          provider: "openai",
+          channelId: "second",
+          model: "image",
+        },
+        {
+          error: "changed",
+          retryRouteUnavailable: true,
+          ...localRoute,
+          workflowHash: "different",
+        },
+      ];
+      globalThis.window = {
+        snow: { callMcpTool: async () => JSON.stringify(failures.shift()) },
+      };
+      const args = '{"prompt":"x"}';
+      const source = resultHistory({
+        ...localRoute,
+        workflowHash: "original",
+        executionHash: "contract",
+      });
+      try {
+        const rejected = async (original) => {
+          try {
+            await runImageGenCall(target, args, original, "checked");
+          } catch (error) {
+            return imageGenRetryHistory(error, original);
+          }
+          assert.fail("expected rejection");
+        };
+        const retry = await rejected(undefined);
+        assert.deepEqual(JSON.parse(imageGenRunArgs(args, retry, "checked")), {
+          prompt: "x",
+          provider: "second",
+          retryChannelId: "second",
+          retryProvider: "openai",
+          model: "image",
+          mode: "sync",
+        });
+        const blocked = await rejected(source);
+        assert.equal(blocked.workflowHash, "original");
+        assert.equal(blocked.executionHash, "contract");
+        assert.equal(blocked.retryRouteUnavailable, true);
+        assert.throws(
+          () => imageGenRunArgs(args, blocked, "latest"),
+          /Cannot verify/,
+        );
+        assert.throws(
+          () =>
+            imageGenRunArgs(
+              args,
+              imageGenRetryHistory(new Error("offline")),
+              "checked",
+            ),
+          /Cannot verify/,
+        );
+        assert.equal(failures.length, 0);
+      } finally {
+        delete globalThis.window;
+      }
+    },
+  ],
+  [
+    "停止时已入库的 ComfyUI 结果不被取消提示吞掉",
+    () => {
+      const raw = JSON.stringify({
+        status: "cancelled",
+        provider: "comfyui",
+        cleanupOutcome: "alreadyFinished",
+        partial: true,
+        missingOutputCount: 1,
+        content: [
+          { type: "image", path: "image/qa/ok.png", mimeType: "image/png" },
+        ],
+      });
+      const result = parseImageGenResult(raw);
+      assert.equal(result.type, "success");
+      assert.equal(result.images[0].path, "image/qa/ok.png");
+      assert.equal(result.history.partial, true);
+      assert.equal(parseMobileResult(raw).images[0].path, "image/qa/ok.png");
+    },
+  ],
+  [
+    "失败路由：无状态、旧默认、协议和不可证回执均在 IPC 前拦截，最新不绕过",
+    async () => {
+      let sent = 0;
+      globalThis.window = {
+        snow: {
+          callMcpTool: async () => {
+            sent++;
+            return receipt();
+          },
+        },
+      };
+      try {
+        for (const fields of [
+          { error: "legacy" },
+          { status: "failed", message: "failed" },
+          { status: "cancelled" },
+          { error: "partial", provider: "gemini", model: "m" },
+          {
+            error: "unknown",
+            provider: "comfyui",
+            effectiveParams: { channelId: "guess", model: "guess" },
+          },
+          { error: "unknown", ...localRoute, retryRouteUnavailable: true },
+          {
+            error: "unknown",
+            provider: "novelai",
+            channelId: "paid",
+            model: "m",
+            retryRouteUnavailable: true,
+          },
+        ]) {
+          const raw = JSON.stringify(fields);
+          const parsed = parseImageGenResult(raw);
+          assert.equal(parsed.type, "error");
+          assert.deepEqual(parseMobileResult(raw).history, parsed.history);
+          for (const provider of [
+            undefined,
+            "auto",
+            "ComfyUI",
+            "openai",
+            "gemini",
+            "novelai",
+            ...(fields.retryRouteUnavailable ? ["explicit-id"] : []),
+          ]) {
+            const args = JSON.stringify({ provider, prompt: "x", model: "m" });
+            assert.equal(imageGenRunOptions(args, parsed).canRun, false);
+            for (const mode of ["checked", "latest"]) {
+              await assert.rejects(
+                runImageGenCall(target, args, parsed.history, mode),
+                /Cannot verify/,
+              );
+            }
+          }
+        }
+        assert.equal(sent, 0);
+      } finally {
+        delete globalThis.window;
+      }
+    },
+  ],
+  [
+    "云端失败按真实 ID 锁定，三种协议均无工作流字段，普通成功仍沿用原请求",
+    () => {
+      for (const provider of ["openai", "gemini", "novelai"]) {
+        const channelId = `${provider}-second`;
+        const fields = { provider, channelId, model: "paid-model" };
+        const args =
+          '{"prompt":"x","provider":"auto","model":"alias","seed":18446744073709551615}';
+        const success = parseImageGenResult(receipt(fields));
+        assert.equal(success.history, undefined);
+        assert.equal(imageGenRunOptions(args, success).canVary, true);
+        assert.equal(
+          imageGenRunArgs(args, success.history, "checked"),
+          args.slice(0, -1) + ',"mode":"sync"}',
+        );
+        for (const status of [undefined, "failed"]) {
+          const raw = JSON.stringify({ ...fields, error: "busy", status });
+          const result = parseImageGenResult(raw);
+          assert.deepEqual(result.history, { ...fields, failed: true });
+          assert.deepEqual(parseMobileResult(raw).history, result.history);
+          assert.deepEqual(imageGenRunOptions(args, result), {
+            workflow: false,
+            canRun: true,
+            canVary: false,
+            canReference: false,
+          });
+          for (const mode of ["checked", "latest"]) {
+            const wire = imageGenRunArgs(args, result.history, mode);
+            assert.match(wire, /"seed":18446744073709551615/);
+            assert.deepEqual(JSON.parse(wire), {
+              ...JSON.parse(args),
+              provider: channelId,
+              retryChannelId: channelId,
+              retryProvider: provider,
+              model: fields.model,
+              mode: "sync",
+            });
+            assert.equal(imageGenRunArgs(wire, undefined, "checked"), wire);
+          }
+        }
+      }
+      const old = parseImageGenResult('{"error":"legacy"}');
+      const wire = imageGenRunArgs(call.arguments, old.history, "checked");
+      assert.equal(JSON.parse(wire).retryChannelId, route.provider);
+    },
+  ],
+  [
+    "混合图集逐调用筛选：仅有效成功格能变体，模板零种子、旧回执与云端兼容",
+    () => {
+      const args = '{"prompt":"x","seed":9}';
+      const options = (raw) =>
+        imageGenRunOptions(args, parseImageGenResult(raw));
+      const slots = [
+        receipt({ canVarySeed: false, effectiveParams: { seed: 22 } }),
+        receipt({ canVarySeed: true }),
+        receipt({ error: "busy", canVarySeed: true }),
+        receipt({ effectiveParams: { seed: 0, seedSource: "template" } }),
+        receipt({
+          effectiveParams: { seed: 1 },
+          paramDiff: [{ name: "seed", reason: "locked" }],
+        }),
+        receipt({ effectiveParams: { workflow: "no-seed" } }),
+        receipt({ provider: "openai", channelId: "cloud" }),
+        receipt({ retryRouteUnavailable: true, canVarySeed: true }),
+        receipt({ channelId: null, canVarySeed: true }),
+        '{"status":"pending","taskId":"wait"}',
+        "bad json",
+        undefined,
+      ];
+      assert.deepEqual(
+        slots.flatMap((raw, i) => (options(raw).canVary ? [i] : [])),
+        [1, 3, 6],
+      );
+      assert.equal(options(slots[2]).canRun, true);
+      assert.equal(
+        imageGenRunOptions("bad", parseImageGenResult(slots[1])).canVary,
+        false,
+      );
+    },
+  ],
+  [
+    "换图：零槽、多槽及旧记录原始多输入均先于读图拒绝，不丢控制图",
+    async () => {
+      let reads = 0;
+      const resolve = async () => {
+        reads++;
+        return "data:image/png;base64,iVBORw0KGgo=";
+      };
+      const image = parseImageGenResult(receipt()).images[0];
+      for (const [fields, extra] of [
+        [{ inputImageCount: 0 }, {}],
+        [{ inputImageCount: 2 }, {}],
+        [{ referenceSlots: [{ index: 1 }, { index: 2 }] }, {}],
+        [{ inputImageCount: 1 }, { images: [{}, {}] }],
+        [{}, { requestImages: [[imageBlock, {}]] }],
+        [{}, { requestImages: [[imageBlock], [imageBlock]] }],
+        [{}, { markup: true, images: [imageBlock, imageBlock] }],
+      ]) {
+        const args = JSON.stringify({ ...route, ...extra });
+        const result = parseImageGenResult(receipt(fields));
+        assert.equal(imageGenRunOptions(args, result).canReference, false);
+        await assert.rejects(
+          withReferenceImage(args, image, "edit", resolve, result),
+          /single image/,
+        );
+      }
+      assert.equal(reads, 0);
+    },
+  ],
+  [
+    "换图：清除原图蒙版、批次和标注附件，保留生效路由、版本与无损参数",
+    async () => {
+      const result = parseImageGenResult(
+        receipt({
+          inputImageCount: 1,
+          canVarySeed: false,
+          workflowHash: "hash",
+          executionHash: "exec",
+          profileId: "preset",
+          profileRevision: 0,
+        }),
+      );
+      const args =
+        exactRequest("18446744073709551615").slice(0, -1) +
+        ',"mask":{"data":"old"},"markup":true,"inputFidelity":"high","frameCount":4,"frameDurationMs":120,"outputFormat":"gif"}';
+      assert.equal(imageGenRunOptions(args, result).canReference, true);
+      const next = await withReferenceImage(
+        args,
+        imageBlock,
+        "edit",
+        undefined,
+        result,
+      );
+      const wire = imageGenRunArgs(next, result.history, "checked");
+      assert.ok(wire.includes('"seed":18446744073709551615'));
+      assert.ok(wire.includes(nestedParams));
+      const { seed, params, ...rest } = JSON.parse(wire);
+      assert.deepEqual(rest, {
+        prompt: "edit",
+        images: [{ path: imageBlock.path, mimeType: imageBlock.mimeType }],
+        n: 1,
+        mode: "sync",
+        provider: "studio",
+        workflowChannelId: "studio",
+        model: "board",
+        workflowProfileId: "preset",
+        workflowHash: "hash",
+        executionHash: "exec",
+        profileRevision: 0,
+      });
+      const cloud = await withReferenceImage(
+        '{"prompt":"x","provider":"openai","images":[{},{}],"markup":true}',
+        imageBlock,
+        "edit",
+      );
+      assert.equal(JSON.parse(cloud).images.length, 1);
+      assert.ok(!("markup" in JSON.parse(cloud)));
+    },
+  ],
   [
     "图集：旧新回执的完整差异必须全格相同，缺失或不一致时与调用顺序无关",
     () => {

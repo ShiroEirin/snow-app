@@ -22,6 +22,10 @@ import {
   type ProfileGraph,
 } from "./workflowProfile";
 import { profileText } from "./profileMessages";
+import { templateAt, valueTree, safeNumbers } from "./profileValues";
+import type { ProfileRow } from "./workflowProfile";
+import { samplingChoices, samplingDiscovery } from "./profileSampling";
+import type { RevisionContext } from "./profileRevision";
 import "./workflowProfile.css";
 
 type Props = {
@@ -29,6 +33,10 @@ type Props = {
   onDismissAction?: () => void;
   item: ImageGenModelItem;
   models: ImageGenModelItem[];
+  directory?: readonly string[];
+  prepareDirectory?: () => Promise<boolean>;
+  revisionContext?: RevisionContext;
+  reviewed?: ImageGenModelItem;
   previous?: ImageGenTaskContract["profile"];
   workflow: string;
   endpoint: string;
@@ -51,24 +59,59 @@ export function WorkflowProfileEditor(props: Props) {
   const map = useMemo(() => readParamMap(props.paramMap), [props.paramMap]);
   const valid = !props.invalid && !!map && validProfileShape(item.taskContract);
   const label = valid ? item.taskContract?.profile?.label : undefined;
-  const begin = (copy: boolean) => ({
-    copy,
-    target: copy
-      ? copyProfileItem(
-          item,
-          models,
-          workflow,
-          crypto.randomUUID(),
-          [label || item.name || item.model, t("copy")].join(" · "),
-        )
-      : item,
-  });
-  const [session, setSession] = useState<ReturnType<typeof begin> | null>(null);
+  const [session, setSession] = useState<{
+    copy: boolean;
+    id: string;
+    directory?: readonly string[];
+  } | null>(null);
+  const [directoryError, setDirectoryError] = useState(false);
+  // 独立入口可能比异步目录先打开。等待当前端点的真实目录，不用旧闭包分配路由。
+  const [pendingCopy, setPendingCopy] = useState(false);
+  const begin = (copy: boolean) => {
+    if (copy && !props.directory && props.prepareDirectory) {
+      setPendingCopy(true);
+      setDirectoryError(false);
+      void props.prepareDirectory().then((ok) => {
+        if (!ok) {
+          setPendingCopy(false);
+          setDirectoryError(true);
+        }
+      });
+      return;
+    }
+    setSession({
+      copy,
+      id: copy ? crypto.randomUUID() : item.id,
+      directory: props.directory,
+    });
+  };
+  useEffect(() => {
+    if (pendingCopy && props.directory) {
+      setPendingCopy(false);
+      setSession({
+        copy: true,
+        id: crypto.randomUUID(),
+        directory: props.directory,
+      });
+    }
+  }, [pendingCopy, props.directory]);
+  const target = session?.copy
+    ? copyProfileItem(
+        item,
+        models,
+        workflow,
+        session.id,
+        [label || item.name || item.model, t("copy")].join(" · "),
+        props.directory ?? session.directory,
+      )
+    : item;
   // 独立入口首次同时挂载渠道和预设时，先让外层 Modal 完成聚焦，
   // 再创建内层 Portal，否则外层会遮住预设并接管 Escape。
   useEffect(() => {
-    if (props.action && valid && !disabled)
-      setSession(begin(props.action === "copy"));
+    if (!props.action || !valid || disabled) return;
+    // 等待父面板完成端点切换，否则复制入口发起的目录请求会被上一端点作废。
+    const timer = window.setTimeout(() => begin(props.action === "copy"), 0);
+    return () => window.clearTimeout(timer);
     // 每次入口动作有独立的组件 key，不能因只读快照刷新而重复打开。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -81,21 +124,24 @@ export function WorkflowProfileEditor(props: Props) {
         </strong>
         <button
           type="button"
-          disabled={disabled || !valid}
+          disabled={disabled || !valid || pendingCopy}
           className="api-settings-form-btn secondary"
-          onClick={() => setSession({ target: item, copy: false })}
+          onClick={() => begin(false)}
         >
           {t(label ? "editPreset" : "create")}
         </button>
         <button
           type="button"
-          disabled={disabled || !valid}
+          disabled={disabled || !valid || pendingCopy}
           className="api-settings-form-btn secondary"
-          onClick={() => setSession(begin(true))}
+          onClick={() => begin(true)}
         >
-          {t("copy")}
+          {t(pendingCopy ? "loading" : "copy")}
         </button>
       </div>
+      {directoryError && !props.directory && (
+        <small role="alert">{t("directoryError")}</small>
+      )}
       {!valid ? (
         <small role="alert">{t("invalidJson")}</small>
       ) : props.changed ? (
@@ -104,7 +150,8 @@ export function WorkflowProfileEditor(props: Props) {
       {session && valid && map ? (
         <ProfileModal
           {...props}
-          {...session}
+          target={target}
+          copy={session.copy}
           map={map}
           close={() => {
             setSession(null);
@@ -124,11 +171,19 @@ export function ProfileModal({
   endpoint,
   map,
   paramMap,
+  revisionContext,
+  reviewed,
   close,
   onApply,
 }: Pick<
   Props,
-  "workflow" | "endpoint" | "paramMap" | "previous" | "onApply"
+  | "workflow"
+  | "endpoint"
+  | "paramMap"
+  | "previous"
+  | "onApply"
+  | "revisionContext"
+  | "reviewed"
 > & {
   target: ImageGenModelItem;
   copy: boolean;
@@ -139,6 +194,7 @@ export function ProfileModal({
   const t = profileText(locale);
   const [form, setForm] = useState<ProfileDraft>(() => ({
     ...startProfile(target, map),
+    sampling: samplingChoices(target, map, copy ? target : reviewed),
     ...(copy ? { label: target.name || target.model } : {}),
   }));
   const [graph, setGraph] = useState<ProfileGraph | null>(null);
@@ -151,18 +207,19 @@ export function ProfileModal({
   const seq = useRef(0);
   const options = useCandidateOptions();
   const graphError = t("graphError");
+  const discovery = samplingDiscovery(form.sampling);
   useEffect(() => {
     const request = ++seq.current;
     setBusy(true);
     setError("");
     setConfirmed("");
     setGraph(null);
-    // 候选按选定终点的上游计算。仅传输出，避免旧 nodePath / profile 阻止修复。
+    // 候选按选定终点的上游计算。只传输出和采样勾选，避免旧映射阻止修复。
     const scope = form.outputs.length
       ? JSON.stringify({ outputs: { adapter: "image", nodeIds: form.outputs } })
       : undefined;
     void window.snow
-      .describeComfyuiWorkflow(workflow, endpoint, undefined, undefined, scope)
+      .describeComfyuiWorkflow(workflow, endpoint, undefined, discovery, scope)
       .then((raw) => {
         if (request !== seq.current) return;
         const result = readProfileGraph(raw);
@@ -180,10 +237,13 @@ export function ProfileModal({
     return () => {
       seq.current++;
     };
-  }, [workflow, endpoint, retry, graphError, form.outputs, map]);
+  }, [workflow, endpoint, retry, graphError, form.outputs, map, discovery]);
   const update = (patch: Partial<ProfileDraft>) => {
     setError("");
-    if (patch.outputs) {
+    if (
+      patch.outputs ||
+      (patch.sampling && samplingDiscovery(patch.sampling) !== discovery)
+    ) {
       seq.current++;
       setGraph(null);
     }
@@ -193,7 +253,16 @@ export function ProfileModal({
   const proposal = graph
     ? stale && confirmed !== graph.workflowHash
       ? { error: "version" as const, detail: "" }
-      : buildProfile(target, map, form, graph, previous, confirmed, copy)
+      : buildProfile(
+          target,
+          map,
+          form,
+          graph,
+          previous,
+          confirmed,
+          copy,
+          revisionContext,
+        )
     : null;
   const images = graph?.candidates.filter((c) => c.type === "image") ?? [];
   const outputs = [
@@ -202,6 +271,51 @@ export function ProfileModal({
       .filter((id) => !graph?.outputNodes.some((n) => n.id === id))
       .map((id) => ({ id, nodeType: t("missing") })),
   ];
+  // 自定义输入往往不在自动映射中。按需单独 describe 该落点，不带默认值或授权。
+  const loadTemplate = async (row: ProfileRow) => {
+    if (busy || !graph) return;
+    const request = ++seq.current;
+    setBusy(true);
+    setError("");
+    try {
+      let value = templateAt(graph.contractJson, row.path);
+      if (value === undefined) {
+        const raw = await window.snow.describeComfyuiWorkflow(
+          workflow,
+          endpoint,
+          JSON.stringify({ [row.name]: row.path }),
+          undefined,
+          form.outputs.length
+            ? JSON.stringify({
+                outputs: { adapter: "image", nodeIds: form.outputs },
+              })
+            : undefined,
+        );
+        if (request !== seq.current) return;
+        const live = readProfileGraph(raw);
+        if (!live) throw new Error(graphError);
+        if (live.workflowHash !== graph.workflowHash) {
+          setRetry((r) => r + 1);
+          return;
+        }
+        value = templateAt(live.contractJson, row.path);
+      }
+      if (!safeNumbers(value)) throw new Error(t("unsafeNumber"));
+      if (!value || typeof value !== "object") throw new Error(t("noTemplate"));
+      const tree = valueTree(value);
+      if (!tree) throw new Error(t("largeValue"));
+      if (tree.kind !== graph.candidates.find((c) => c.path === row.path)?.type)
+        throw new Error(t("invalidDefault"));
+      setForm((prev) => ({
+        ...prev,
+        rows: prev.rows.map((r) => (r === row ? { ...r, tree, value: "" } : r)),
+      }));
+    } catch (e) {
+      if (request === seq.current) setError(String(e));
+    } finally {
+      if (request === seq.current) setBusy(false);
+    }
+  };
   const apply = async () => {
     if (!graph || !proposal || !("item" in proposal) || busy) return;
     const next = proposal.item;
@@ -333,7 +447,12 @@ export function ProfileModal({
               </label>
             )}
             <ProfileRoles form={form} graph={graph} update={update} />
-            <ProfileCustomFields form={form} graph={graph} update={update} />
+            <ProfileCustomFields
+              form={form}
+              graph={graph}
+              update={update}
+              loadTemplate={loadTemplate}
+            />
             {images
               .filter(
                 (c) => !form.references.some((ref) => ref.nodePath === c.path),

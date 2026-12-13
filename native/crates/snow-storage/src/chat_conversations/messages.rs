@@ -405,6 +405,26 @@ pub fn delete_conversations_with_progress(
     delete_memories: bool,
     on_progress: Option<ConversationDeleteProgressSink<'_>>,
 ) -> Result<()> {
+    delete_conversations_with_staged_cleanup(
+        database_path,
+        conversation_ids,
+        delete_memories,
+        on_progress,
+        |_| Ok(()),
+        |_, ()| Ok(()),
+    )
+}
+
+/// 两步均在同一个 IMMEDIATE 事务中：级联前读取即将消失的归属证据，
+/// 删除会话后、提交前处理关联索引。调用方只能在本函数成功返回后删文件。
+pub fn delete_conversations_with_staged_cleanup<T>(
+    database_path: &Path,
+    conversation_ids: &[String],
+    delete_memories: bool,
+    on_progress: Option<ConversationDeleteProgressSink<'_>>,
+    prepare: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>,
+    apply: impl FnOnce(&rusqlite::Transaction<'_>, T) -> Result<()>,
+) -> Result<()> {
     let mut progress = DeleteProgress::new(on_progress);
     if conversation_ids.is_empty() {
         progress.finish();
@@ -526,6 +546,8 @@ pub fn delete_conversations_with_progress(
             }
         }
     }
+
+    let staged = prepare(&transaction)?;
 
     // 删除前收集消息中内联图片标签路径，供提交后清理孤儿文件
     let upload_paths = collect_inline_upload_paths(&transaction, &all_target_ids).map_err(
@@ -675,6 +697,7 @@ pub fn delete_conversations_with_progress(
     super::record_conversation_tombstones(&transaction, &all_target_ids)
         .map_err(|error| database::database_error(database_path, "delete conversations", error))?;
 
+    apply(&transaction, staged)?;
     transaction
         .commit()
         .map_err(|error| database::database_error(database_path, "delete conversations", error))?;

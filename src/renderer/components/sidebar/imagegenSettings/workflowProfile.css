@@ -137,6 +137,100 @@
   font-size: 12px;
   color: var(--text-secondary);
 }
+.workflow-profile-review {
+  display: grid;
+  min-width: 0;
+  gap: 5px;
+}
+.workflow-profile-review > div {
+  display: grid;
+  gap: 4px;
+  border-top: 1px solid var(--border-subtle);
+  padding-block: 7px;
+}
+.workflow-profile-review pre {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 12em;
+  overflow: auto;
+}
+.workflow-profile-review summary {
+  cursor: pointer;
+}
+.workflow-profile-preview .workflow-read-only {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  border: none;
+  padding: 0;
+  margin: 0;
+}
+.workflow-profile-preview .workflow-read-only legend {
+  padding-block: 6px;
+}
+.workflow-profile-preview [role="alert"] {
+  color: var(--danger, #db695c);
+}
+.workflow-structured {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  max-height: 40vh;
+  overflow: auto;
+  padding: 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+}
+.workflow-structured .workflow-profile-line > :is(input, select, textarea) {
+  flex: 1 1 120px;
+  min-width: 0;
+}
+.workflow-structured .workflow-profile-line > select {
+  flex: 0 1 108px;
+}
+.workflow-structured textarea {
+  font: inherit;
+  color: inherit;
+  background: var(--bg-primary);
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  padding: 6px;
+  resize: vertical;
+}
+.workflow-structured .workflow-tree {
+  border-inline-start: 2px solid var(--border-subtle);
+  padding-inline-start: 8px;
+  margin: 6px 0 6px 4px;
+}
+.workflow-structured [role="alert"] {
+  color: var(--danger, #db695c);
+}
+.workflow-targets {
+  grid-column: 1 / -1;
+  display: flex;
+  gap: 4px 14px;
+  flex-wrap: wrap;
+  max-height: 170px;
+  overflow: auto;
+  margin: 0;
+  padding: 6px 10px;
+  min-width: 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+}
+.workflow-targets legend {
+  font-size: 12px;
+}
+.workflow-profile-form .workflow-sampling {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  padding: 12px;
+  background: var(--surface-subtle);
+  border-radius: 10px;
+}
 @media (min-width: 620px) {
   .workflow-profile-wide {
     grid-column: span 2;

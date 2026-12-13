@@ -26,6 +26,7 @@ import type { DrawingGalleryItem, StreamingImageItem } from "./drawingTypes";
 import { resolveLibraryDataUrl, resolveUploadDataUrl } from "./LibraryImage";
 import { drawingAnimation, type DrawingAnimation } from "./drawingAnimation";
 import { drawingLabels } from "./drawingLabels";
+import type { drawingResultSummary } from "./drawingWorkbenchText";
 import "./drawingLayout.css";
 
 /** 流式预览图项。 */
@@ -50,6 +51,7 @@ export type DrawingCanvasAreaProps = {
   onOpenImageGenSettings?: () => void;
   resultRawText: string | null;
   resultItems: CanvasGalleryItem[];
+  resultSummary?: ReturnType<typeof drawingResultSummary>;
   lastDurationMs: number;
   saving: boolean;
   handleSaveAll: () => Promise<void>;
@@ -253,6 +255,7 @@ export const DrawingCanvasArea = memo(function DrawingCanvasArea({
   onOpenImageGenSettings,
   resultRawText,
   resultItems,
+  resultSummary,
   lastDurationMs,
   saving,
   handleSaveAll,
@@ -424,6 +427,17 @@ export const DrawingCanvasArea = memo(function DrawingCanvasArea({
           </button>
         </div>
 
+        {resultSummary?.partialNote && (
+          <div className="ai-drawing-result-partial" role="status">
+            <AlertCircle size={14} strokeWidth={1.8} aria-hidden />
+            <span>{resultSummary.partialNote}</span>
+          </div>
+        )}
+        {resultSummary?.stageText && (
+          <div className="ai-drawing-stage-values">
+            {resultSummary.stageText}
+          </div>
+        )}
         <div className="ai-drawing-gallery">
           {resultItems.map((item, itemIdx) => (
             <div

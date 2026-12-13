@@ -12,7 +12,7 @@
  *
  * 与单图卡片（ImageGenToolCall）共用 ImageGenToolbar / ImageGenPromptParams /
  * useImageGenActions / runImageGenCall：图集此前完全没有操作入口，「生成变体」
- * 在这里解释为「对每个调用并行注入新种子重跑」，结果只落在本地状态，不写回会话。
+ * 在这里解释为「仅对允许变体的成功调用并行重跑」，结果只落在本地状态，不写回会话。
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
@@ -37,7 +37,10 @@ import { imageGenerationStatusKey } from "../utils/imageGenerationState";
 import { ImageGenPromptParams } from "./ImageGenPromptParams";
 import { ImageGenToolbar } from "./ImageGenToolbar";
 import {
+  imageGenRetryHistory,
+  imageGenRunOptions,
   runImageGenCall,
+  type ImageGenRunOptions,
   type ImageGenOutput,
   type ImageGenVersionMode,
 } from "./imagegenRun";
@@ -49,6 +52,7 @@ import {
   galleryCommonDiff,
   galleryCommonParams,
   galleryCommonSeed,
+  galleryRequestTags,
   gallerySlotParams,
   galleryVaryingParams,
   generatedImageSrc,
@@ -75,7 +79,12 @@ type ImageGenGalleryProps = {
 type SlotRun = { output?: ImageGenOutput } & (
   | { status: "running"; streaming: { mimeType: string; data: string } | null }
   | { status: "done" }
-  | { status: "failed"; error: string; argsJson: string }
+  | {
+      status: "failed";
+      error: string;
+      argsJson: string;
+      history: ReturnType<typeof imageGenRetryHistory>;
+    }
 );
 
 /** 画廊格子：一个图片贡献一格（成功图 / 生成中占位 / 错误 / 空结果）。 */
@@ -124,6 +133,7 @@ type GalleryCall = {
   args: ParsedImageGenArgs | null;
   run?: SlotRun;
   parsed: ParsedImageGenResult;
+  options: ImageGenRunOptions;
 };
 
 const callKeyOf = (toolCall: ToolCallInfo, index: number): string =>
@@ -166,6 +176,12 @@ export const ImageGenGallery = ({
         const key = callKeyOf(toolCall, index);
         const run = runs[key];
         const argsJson = run?.output?.argsJson ?? toolCall.arguments;
+        const source =
+          run?.output?.parsed ?? parseImageGenResult(toolCall.result);
+        const parsed =
+          run?.status === "failed"
+            ? { ...source, history: run.history }
+            : source;
         return {
           key,
           index,
@@ -173,7 +189,11 @@ export const ImageGenGallery = ({
           argsJson,
           args: parseImageGenArgs(argsJson),
           run,
-          parsed: run?.output?.parsed ?? parseImageGenResult(toolCall.result),
+          parsed,
+          options: imageGenRunOptions(
+            run?.status === "failed" ? run.argsJson : argsJson,
+            parsed,
+          ),
         };
       }),
     [toolCalls, runs],
@@ -261,34 +281,40 @@ export const ImageGenGallery = ({
     return result;
   }, [calls]);
 
-  // 每格图注只展示「与同批其它调用不同」的参数（一致项交给上方参数区）
-  const varyingByCall = useMemo(() => {
-    const slotParams = calls.map((call) =>
-      gallerySlotParams(call.args, effectiveOf(call)),
-    );
-    return galleryVaryingParams(slotParams);
-  }, [calls]);
+  // 失败、空白和未完成的调用没有生效值，不拿它们的请求值证明全组一致。
+  const entries = useMemo(
+    () =>
+      calls.map((call) => ({
+        args: call.parsed.type === "success" ? call.args : null,
+        effective: effectiveOf(call),
+      })),
+    [calls],
+  );
+  const slotParams = useMemo(
+    () =>
+      entries.map(({ args, effective }) => gallerySlotParams(args, effective)),
+    [entries],
+  );
+  const varyingByCall = useMemo(
+    () => galleryVaryingParams(slotParams),
+    [slotParams],
+  );
 
   // 生效参数区只展示所有调用一致的项：差异项已经在各自图注里
   const commonEffective = useMemo<EffectiveImageParams | undefined>(() => {
-    const entries = calls.map((call) => ({
-      args: call.args,
-      effective: effectiveOf(call),
-    }));
     const seed = galleryCommonSeed(entries);
     const defined = entries
       .map(({ effective }) => effective)
       .filter((value): value is EffectiveImageParams => value !== undefined);
     if (defined.length === 0) return seed;
     const first = defined[0];
-    const common = galleryCommonParams(
-      entries.map(({ args, effective }) => gallerySlotParams(args, effective)),
-    );
+    const common = galleryCommonParams(slotParams);
     const pick = (name: string): string | undefined =>
       common.find((item) => item.name === name)?.value;
 
     const result: EffectiveImageParams = { ...seed };
     if (
+      defined.length === entries.length &&
       defined.every((item) => item.workflow === first.workflow) &&
       first.workflow
     ) {
@@ -311,7 +337,7 @@ export const ImageGenGallery = ({
     const diff = galleryCommonDiff(entries);
     if (diff) result.diff = diff;
     return Object.keys(result).length > 0 ? result : undefined;
-  }, [calls]);
+  }, [entries, slotParams]);
 
   // 提示词：各调用一致时只显示一次，不同则按调用顺序逐条列出
   const promptTexts = useMemo(() => {
@@ -378,11 +404,19 @@ export const ImageGenGallery = ({
 
   // 等原调用全部收尾再允许整批变体，否则尚未返回的指纹会被跳过。
   const variantRunning = slots.some((slot) => slot.kind === "loading");
+  const variantCalls = calls.filter(
+    (call) => call.options.canVary && call.run?.status !== "failed",
+  );
   const runCall = async (
     call: GalleryCall,
     mode: ImageGenVersionMode | "variant",
   ): Promise<void> => {
-    if (variantRunning) return;
+    if (
+      variantRunning ||
+      !call.options.canRun ||
+      (mode === "variant" && !call.options.canVary)
+    )
+      return;
     const { key, run, parsed, toolCall } = call;
     const output = run?.output;
     let argsJson = call.argsJson;
@@ -419,6 +453,7 @@ export const ImageGenGallery = ({
           status: "failed",
           output,
           argsJson,
+          history: imageGenRetryHistory(error, parsed.history),
           error: getErrorMessage(error),
         },
       }));
@@ -426,7 +461,7 @@ export const ImageGenGallery = ({
   };
 
   const handleVariantAll = (): void => {
-    for (const call of calls) void runCall(call, "variant");
+    for (const call of variantCalls) void runCall(call, "variant");
   };
 
   // 远程图加载失败的记录：按 slot key 降级为占位展示
@@ -701,11 +736,11 @@ export const ImageGenGallery = ({
   return (
     <div className="tool-call-imagegen tool-call-imagegen-result tool-call-imagegen-gallery">
       <ImageGenToolbar
-        imageCount={imageSlotCount > 0 ? imageSlotCount : slotCount}
+        imageCount={imageSlotCount}
         seed={commonEffective?.seed}
         seedSource={commonEffective?.seedSource}
         variantRunning={variantRunning}
-        onVariant={handleVariantAll}
+        onVariant={variantCalls.length ? handleVariantAll : undefined}
         onCopyArgs={() => void handleCopyArgs()}
         copiedArgs={copiedArgs}
         onCopyImage={() => void handleCopyImage()}
@@ -878,7 +913,7 @@ export const ImageGenGallery = ({
 
       {/* 提示词与生效参数：图集此前完全没有这一块，只剩截断到 24 字的图注 */}
       <ImageGenPromptParams
-        args={calls[0]?.args ?? null}
+        args={galleryRequestTags(entries)}
         effective={commonEffective}
         promptTexts={promptTexts}
         negatives={negativeLines}
@@ -900,7 +935,7 @@ export const ImageGenGallery = ({
           <ImageGenHistoryPanel
             key={call.key}
             result={call.parsed}
-            workflowRequest={!!call.args?.hasVersionConstraint}
+            options={call.options}
             slotLabel={numbers.join(", ")}
             disabled={variantRunning}
             failed={call.run?.status === "failed" ? call.run.error : undefined}

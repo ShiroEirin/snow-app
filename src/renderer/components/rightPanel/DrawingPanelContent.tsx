@@ -58,6 +58,8 @@ import {
   cancellationResult,
   createDrawingRun,
   createPromptOptimizationRun,
+  promptUnchanged,
+  type PromptStamp,
   galleryReferenceAction,
   coerceSeedValue,
   workflowSeedValue,
@@ -66,7 +68,12 @@ import {
 } from "./comfyContract";
 import {
   IMAGE_PLACEHOLDER_RE,
-  resolveImagePlaceholders,
+  addReferences,
+  removeReferences,
+  occupiedReferences,
+  readDrawingReferences,
+  validReferenceBatch,
+  type DrawingRefImage,
 } from "./drawingReferences";
 import { drawingJson } from "./drawingJson";
 import {
@@ -80,7 +87,7 @@ import {
   WorkflowAdvanced,
 } from "./DrawingWorkflowForm";
 import { prepareDrawingRequest } from "./drawingWorkflowRequest";
-import { drawingText } from "./drawingWorkbenchText";
+import { drawingResultSummary, drawingText } from "./drawingWorkbenchText";
 
 import { DrawingCanvasArea } from "./DrawingCanvasArea";
 
@@ -635,7 +642,7 @@ export function DrawingPanelContent({
     comfyControls?.visible.get("seed"),
     profile,
   );
-  const [prompt, setPrompt] = isComfyEntry
+  const [prompt, writePrompt] = isComfyEntry
     ? ([draftPrompt, setDraftPrompt] as const)
     : ([legacyPrompt, setLegacyPrompt] as const);
   /** 模型条目 key → 模型 ID 映射（供品牌图标查询，避免逐项线性查找）。 */
@@ -684,7 +691,10 @@ export function DrawingPanelContent({
 
   /** 参考图 ref 镜像（事件/拖拽追加时同步读取，避免闭包过期）。 */
   const refImagesRef = useRef(refImages);
-  refImagesRef.current = refImages;
+  useLayoutEffect(() => {
+    refImagesRef.current = refImages;
+  }, [draftKey, refImages]);
+  const references = useMemo(() => occupiedReferences(refImages), [refImages]);
 
   /** maxRefLimit 的 ref 镜像（appendRefImages 内部读取，避免闭包过期；
    *  实际上限在 capabilities 派生后同步，见下）。 */
@@ -693,7 +703,7 @@ export function DrawingPanelContent({
   const promptEditorRef = useRef<HTMLDivElement | null>(null);
   const promptComposingRef = useRef(false);
   const promptRendererRef = useRef<((value: string) => void) | null>(null);
-  const promptPresentationRefreshPendingRef = useRef(false);
+  const [composing, setComposing] = useState(false);
 
   // ----------------------------------------------------------------
   // 提示词优化（复用宿主 prompt 优化接口 window.snow.optimizePrompt）
@@ -703,7 +713,50 @@ export function DrawingPanelContent({
   /** 本次优化的取消控制器（取消按钮 / 卸载时中止，绝不影响普通聊天）。 */
   const optimizeAbortRef = useRef<AbortController | null>(null);
   /** 优化前原文（供「还原」回退，仅在优化成功后设置）。 */
-  const [optimizeUndoText, setOptimizeUndoText] = useState<string | null>(null);
+  const [optimizeUndo, setOptimizeUndo] = useState<{
+    original: string;
+    expected: PromptStamp;
+  } | null>(null);
+  const promptRevision = useRef(0);
+
+  /** 取消正在进行的优化（仅中止本次优化流，不影响普通聊天）。 */
+  const handleCancelOptimize = useCallback((): void => {
+    optimizeAbortRef.current?.abort();
+    optimizeAbortRef.current = null;
+    setOptimizing(false);
+  }, []);
+
+  // 输入事件中同步失效，即使文字改回原样，也不能接受旧结果。
+  const markPromptEdit = useCallback(() => {
+    promptRevision.current++;
+    setOptimizeUndo(null);
+    if (optimizeAbortRef.current) handleCancelOptimize();
+  }, [handleCancelOptimize]);
+  const setPrompt = useCallback(
+    (next: React.SetStateAction<string>) => {
+      markPromptEdit();
+      writePrompt(next);
+    },
+    [markPromptEdit, writePrompt],
+  );
+  const canReplacePrompt = useCallback(
+    (expected: PromptStamp) => {
+      const editor = promptEditorRef.current;
+      return (
+        !!editor &&
+        promptUnchanged(
+          expected,
+          {
+            draftKey: draftKeyRef.current,
+            revision: promptRevision.current,
+            text: readPromptEditor(editor),
+          },
+          promptComposingRef.current,
+        )
+      );
+    },
+    [draftKeyRef],
+  );
 
   /**
    * 绘图场景专用优化指令：约束模型「只做视觉化改写」，不执行、不回答、
@@ -729,7 +782,17 @@ export function DrawingPanelContent({
    */
   const handleOptimizePrompt = useCallback(async (): Promise<void> => {
     const source = prompt.trim();
-    if (!source || optimizing) {
+    const expected = {
+      draftKey,
+      revision: promptRevision.current,
+      text: prompt,
+    };
+    if (
+      !source ||
+      !promptWritable ||
+      optimizing ||
+      !canReplacePrompt(expected)
+    ) {
       return;
     }
     const backend = window.snow as typeof window.snow & {
@@ -759,6 +822,10 @@ export function DrawingPanelContent({
       backend.abortPromptOptimization,
     );
     optimizeAbortRef.current = controller;
+    const current = () =>
+      optimizeAbortRef.current === controller &&
+      !controller.signal.aborted &&
+      canReplacePrompt(expected);
     setOptimizing(true);
     try {
       // 流式增量仅用于「实时预览」体验，这里静默累积，最终以完整结果回填。
@@ -771,9 +838,7 @@ export function DrawingPanelContent({
         },
         () => undefined,
       );
-      if (controller.signal.aborted) {
-        return;
-      }
+      if (!current()) return;
       const next =
         typeof result?.content === "string" ? result.content.trim() : "";
       if (!next) {
@@ -783,17 +848,19 @@ export function DrawingPanelContent({
         });
         return;
       }
-      // 安全回填：保留原文供还原；setPrompt 会经 effect 同步到 contenteditable。
-      setOptimizeUndoText(source);
-      setPrompt(next);
+      // 撤销绑定优化后的版本，保留原文的前后空白。
+      const revision = ++promptRevision.current;
+      setOptimizeUndo({
+        original: prompt,
+        expected: { draftKey, revision, text: next },
+      });
+      writePrompt(next);
       setImportNotice({
         kind: "ok",
         text: t("rightPanel.aiDrawing.optimizeDone"),
       });
     } catch (error) {
-      if (controller.signal.aborted) {
-        return;
-      }
+      if (!current()) return;
       const message = getErrorMessage(error);
       setImportNotice({
         kind: "error",
@@ -808,71 +875,59 @@ export function DrawingPanelContent({
         setOptimizing(false);
       }
     }
-  }, [prompt, setPrompt, optimizing, DRAWING_OPTIMIZATION_INSTRUCTIONS, t]);
-
-  /** 取消正在进行的优化（仅中止本次优化流，不影响普通聊天）。 */
-  const handleCancelOptimize = useCallback((): void => {
-    optimizeAbortRef.current?.abort();
-    optimizeAbortRef.current = null;
-    setOptimizing(false);
-  }, []);
+  }, [
+    prompt,
+    draftKey,
+    promptWritable,
+    canReplacePrompt,
+    writePrompt,
+    optimizing,
+    DRAWING_OPTIMIZATION_INSTRUCTIONS,
+    t,
+  ]);
 
   /** 还原优化前的原文。 */
   const handleUndoOptimize = useCallback((): void => {
-    if (optimizeUndoText === null) return;
-    setPrompt(optimizeUndoText);
-    setOptimizeUndoText(null);
+    if (
+      !optimizeUndo ||
+      optimizeAbortRef.current ||
+      !canReplacePrompt(optimizeUndo.expected)
+    )
+      return;
+    setPrompt(optimizeUndo.original);
     setImportNotice({
       kind: "ok",
       text: t("rightPanel.aiDrawing.optimizeRestored"),
     });
-  }, [optimizeUndoText, setPrompt, t]);
+  }, [optimizeUndo, canReplacePrompt, setPrompt, t]);
 
   // 组件卸载时中止未完成的优化，避免悬挂流。
-  useEffect(() => {
+  useLayoutEffect(() => {
     return () => {
       optimizeAbortRef.current?.abort();
       optimizeAbortRef.current = null;
     };
   }, []);
 
-  /** 追加参考图（去重 + 上限）；返回追加张数与跳过原因。 */
+  /** 原生多选、拖放、图库与懒挂载队列共用。连续事件在 React 提交前也能看到刚填的槽。 */
   const appendRefImages = useCallback(
-    (
-      images: Array<{ path: string; mimeType: string }>,
-    ): { added: number; duplicate: boolean; overLimit: boolean } => {
-      if (draftKeyRef.current !== draftKey)
+    (images: DrawingRefImage[], target?: number) => {
+      if (currentContext.current !== requestContext)
         return { added: 0, duplicate: false, overLimit: false };
-      const current = refImagesRef.current;
-      // 同一张图可以承担多个角色。工作流整批接收或拒绝，不能悄悄裁掉尾槽。
-      if (
-        isComfyEntry &&
-        current.length + images.length > maxRefLimitRef.current
-      )
-        return { added: 0, duplicate: false, overLimit: true };
-      const seen = new Set(current.map((item) => item.path));
-      const next = [...current];
-      let duplicate = false;
-      let overLimit = false;
-      for (const image of images) {
-        if (!isComfyEntry && seen.has(image.path)) {
-          duplicate = true;
-          continue;
-        }
-        if (next.length >= maxRefLimitRef.current) {
-          overLimit = true;
-          continue;
-        }
-        seen.add(image.path);
-        next.push(image);
+      const result = addReferences(
+        refImagesRef.current,
+        images,
+        isComfyEntry,
+        maxRefLimitRef.current,
+        target,
+      );
+      if (result.added) {
+        refImagesRef.current = result.slots;
+        setRefImages(result.slots);
       }
-      if (next.length !== current.length) {
-        refImagesRef.current = next;
-        setRefImages(next);
-      }
-      return { added: next.length - current.length, duplicate, overLimit };
+      return result;
     },
-    [draftKey, setRefImages, isComfyEntry, draftKeyRef],
+    [currentContext, requestContext, setRefImages, isComfyEntry],
   );
 
   const [gen, setGen] = useState<GenerationState>({ status: "idle" });
@@ -998,7 +1053,9 @@ export function DrawingPanelContent({
 
   /** 参考图数量上限（按当前模型能力；未识别模型兜底 MAX_REF_IMAGES）。 */
   const maxRefLimit = capabilities?.maxReferenceImages ?? MAX_REF_IMAGES;
-  maxRefLimitRef.current = maxRefLimit;
+  useLayoutEffect(() => {
+    maxRefLimitRef.current = maxRefLimit;
+  }, [maxRefLimit]);
 
   // 三位一体尺寸控件（比例 × 尺寸 × 质量）已收敛至 DrawingSizeControl 组件。
 
@@ -1381,6 +1438,7 @@ export function DrawingPanelContent({
   const handleGenerate = useCallback(async (): Promise<void> => {
     if (
       isGenerating ||
+      promptComposingRef.current ||
       activeRun.current ||
       currentContext.current !== requestContext
     )
@@ -1392,28 +1450,6 @@ export function DrawingPanelContent({
     const rawText = promptWritable ? prompt.trim() : "";
     if (!submit || (!promptOptional && !rawText)) return;
 
-    // 变量引用注入：提示词中 `{{Image N}}` → 工作流模式 `<imageN>`（Qwen 系列
-    // 的参考图写法）/ 其它模型 `[Image N]`，对应第 N 张参考图；越界/无参考图
-    // 引用则拦截并提示（不静默丢弃）。
-    const { expanded, unresolved } = resolveImagePlaceholders(
-      rawText,
-      refImages.length,
-      imageSyntax,
-    );
-    if (unresolved.length > 0) {
-      setImportNotice({
-        kind: "error",
-        text: t("rightPanel.aiDrawing.refPlaceholderOutOfRange", {
-          values: {
-            refs: unresolved.map((n) => `{{Image ${n}}}`).join("、"),
-            count: refImages.length,
-          },
-        }),
-      });
-      return;
-    }
-    const text = expanded.trim();
-    if (!text && !promptOptional) return;
     const workflowDriven = isComfyEntry;
     // 有条目但没选中：说明之前选的目标已失效（渠道被禁用/删除）。
     // 此时绝不能靠 effectiveChannel 的 channels[0] 兜底提交——那可能换成
@@ -1432,37 +1468,8 @@ export function DrawingPanelContent({
       });
       return;
     }
-    // 契约未就绪（读取中 / 读不到）：只允许纯提示词请求。参考图是否真有槽位、
-    // 尺寸与参数覆盖能否落进图都未确认，靠基线能力猜着发等于偷偷改工作流。
-    if (workflowDriven && !comfyControls && refImages.length > 0) {
-      setImportNotice({
-        kind: "error",
-        text: t("rightPanel.aiDrawing.workflowContractRefBlocked", {
-          defaultValue:
-            "工作流参数还没读到，暂时只能提交纯提示词；请移除参考图后重试，或点参数区的刷新按钮重新读取",
-        }),
-      });
-      return;
-    }
-    // 工作流模式的参考图上限由工作流决定（当前按 1 张保守处理）：超限时
-    // 明确提示，不能静默丢掉多余的图让用户以为它们生效了。
-    if (workflowDriven) {
-      const limit = capabilities?.maxReferenceImages ?? MAX_REF_IMAGES;
-      // limit=0 表示工作流根本没有参考图输入：交给下面「不支持参考图」的
-      // 分支给出准确文案，而不是提示「最多支持 0 张」。
-      if (limit > 0 && refImages.length > limit) {
-        setImportNotice({
-          kind: "error",
-          text: t("rightPanel.aiDrawing.refLimitExceeded", {
-            defaultValue: "该工作流最多支持 {{count}} 张参考图",
-            values: { count: limit },
-          }),
-        });
-        return;
-      }
-    }
     const args: Record<string, unknown> = {
-      ...(text ? { prompt: text } : {}),
+      ...(rawText ? { prompt: rawText } : {}),
       // 流式：模型不支持（如 xAI Grok）或场景不支持（多图/图生图）时强制关闭
       stream: capabilities?.supportsStream === false ? false : effectiveStream,
     };
@@ -1532,21 +1539,6 @@ export function DrawingPanelContent({
       setImportNotice({ kind: "error", text: requestError });
       return;
     }
-    // ComfyUI 工作流模式：工作流没有参考图输入时，不能静默丢图 —— 明确拒绝。
-    if (
-      capabilities?.workflowDriven === true &&
-      refImages.length > 0 &&
-      capabilities.supportsReference === false
-    ) {
-      setImportNotice({
-        kind: "error",
-        text: t("rightPanel.aiDrawing.refUnsupportedWorkflow", {
-          defaultValue:
-            "当前工作流没有参考图输入，参考图不会被提交；请移除参考图或换一张支持图生图的工作流",
-        }),
-      });
-      return;
-    }
     // 在第一个 await 前取得独占运行身份，包含读参考图和复核路由的准备阶段。
     const run = createDrawingRun((id) =>
       window.snow.abortToolExecution(id, "cancelled from drawing panel"),
@@ -1560,45 +1552,24 @@ export function DrawingPanelContent({
     const stale = () =>
       activeRun.current !== run ||
       run.cancelled ||
+      (workflowDriven && refImagesRef.current !== refImages) ||
       currentContext.current !== requestContext;
     try {
       if (refImages.length > 0 && capabilities?.supportsReference !== false) {
-        const images: Array<{
-          data?: string;
-          mimeType: string;
-          path?: string;
-        }> = [];
-        for (const ref of refImages) {
-          // 图库图片（image/...）不在 imagegen 相对路径白名单（仅 upload/ 或绝对路径），
-          // 先经 IPC 读为 data URL，再以内联 base64 传入。
-          // 恢复后使用与预览相同的已验证字节，不再次读取可能变动的缓存文件。
-          if (ref.snapshotSrc || ref.path.startsWith("image/")) {
-            const dataUrl =
-              ref.snapshotSrc ?? (await resolveLibraryDataUrl(ref.path));
-            if (stale()) return;
-            const match = dataUrl
-              ? /^data:([^;]+);base64,(.+)$/s.exec(dataUrl)
-              : null;
-            // 读不到就整单停止：跳过这张会让「第 2 张」变成第 1 张，参考图
-            // 与提示词里的 {{Image N}} 对不上，用户还以为它生效了。
-            if (!match) {
-              setImportNotice({
-                kind: "error",
-                text: t("rightPanel.aiDrawing.refUnreadable", {
-                  defaultValue:
-                    "有参考图读取失败，已取消本次提交；请重新选择该图片或移除后再试",
-                }),
-              });
-              return;
-            }
-            images.push({ data: match[2], mimeType: match[1] });
-          } else {
-            images.push({ path: ref.path, mimeType: ref.mimeType });
-          }
+        const images = await readDrawingReferences(
+          refImages,
+          resolveLibraryDataUrl,
+          stale,
+        );
+        if (stale()) return;
+        if (!images) {
+          setImportNotice({
+            kind: "error",
+            text: t("rightPanel.aiDrawing.refUnreadable"),
+          });
+          return;
         }
-        if (images.length > 0) {
-          args.images = images;
-        }
+        args.images = images;
       }
 
       // The drawing panel has local result state, not a conversation task
@@ -1722,15 +1693,13 @@ export function DrawingPanelContent({
       );
       if (activeRun.current !== run) return;
       const outcome = cancellationResult(result, run.cancelled);
-      if (outcome) {
+      const parsed = parseImageGenResult(result);
+      // 取消清理和已有产物可以同时成立，不能用清理提示替换已返回的图。
+      if (outcome) setCancelNote(describeCancelCleanup(outcome));
+      if (outcome && parsed.type !== "success") {
         setGen({ status: "idle" });
-        setCancelNote(describeCancelCleanup(outcome));
       } else {
-        setGen({
-          status: "done",
-          result: parseImageGenResult(result),
-          draftKey,
-        });
+        setGen({ status: "done", result: parsed, draftKey });
         setLastDurationMs(Date.now() - started);
       }
       void loadLibrary();
@@ -1752,7 +1721,11 @@ export function DrawingPanelContent({
       if (activeRun.current === run) {
         if (!submitted) {
           setGen({ status: "idle" });
-          if (run.cancelled || currentContext.current !== requestContext)
+          if (
+            run.cancelled ||
+            currentContext.current !== requestContext ||
+            (isComfyEntry && refImagesRef.current !== refImages)
+          )
             setCancelNote(describeCancelCleanup("notSubmitted"));
         }
         activeRun.current = null;
@@ -1781,11 +1754,9 @@ export function DrawingPanelContent({
     personGeneration,
     seed,
     refImages,
-    comfyControls,
     workflow,
     i18n,
     submit,
-    imageSyntax,
     describeCancelCleanup,
     locale,
     clearFrames,
@@ -1823,7 +1794,7 @@ export function DrawingPanelContent({
       const editor = promptEditorRef.current;
       if (!editor) return;
       const fragment = document.createDocumentFragment();
-      const pattern = new RegExp(IMAGE_PLACEHOLDER_RE.source, "gi");
+      const pattern = new RegExp(IMAGE_PLACEHOLDER_RE);
       let last = 0;
       let match: RegExpExecArray | null;
       while ((match = pattern.exec(value)) !== null) {
@@ -1831,7 +1802,7 @@ export function DrawingPanelContent({
           fragment.append(
             document.createTextNode(value.slice(last, match.index)),
           );
-        const n = Number.parseInt(match[1], 10);
+        const n = Number(match[1]);
         const ref = refImages[n - 1];
         const card = document.createElement("button");
         card.type = "button";
@@ -1845,7 +1816,7 @@ export function DrawingPanelContent({
               defaultValue: "Open reference image",
             })
           : t("rightPanel.aiDrawing.refPlaceholderOutOfRange", {
-              values: { refs: match[0], count: refImages.length },
+              values: { refs: match[0], count: references.length },
             });
         if (ref) {
           const image = document.createElement("img");
@@ -1882,7 +1853,7 @@ export function DrawingPanelContent({
         fragment.append(document.createTextNode(value.slice(last)));
       editor.replaceChildren(fragment);
     },
-    [refImages, t],
+    [refImages, references.length, t],
   );
 
   const refreshPromptPresentation = useCallback(
@@ -1904,29 +1875,38 @@ export function DrawingPanelContent({
   const [refPickerOpen, setRefPickerOpen] = useState(false);
   useLayoutEffect(() => {
     promptComposingRef.current = false;
-    promptPresentationRefreshPendingRef.current = false;
-
+    setComposing(false);
     setRefPickerOpen(false);
-    handleCancelOptimize();
-    setOptimizeUndoText(null);
-  }, [draftKey, handleCancelOptimize]);
+    markPromptEdit();
+  }, [draftKey, promptWritable, markPromptEdit]);
   useLayoutEffect(() => {
     const editor = promptEditorRef.current;
-    if (!editor) return;
-    const presentationChanged =
-      promptRendererRef.current !== renderPromptEditor;
-    const promptChanged = readPromptEditor(editor) !== prompt;
-    if (!presentationChanged && !promptChanged) return;
-    if (promptComposingRef.current) {
-      promptPresentationRefreshPendingRef.current = true;
-      return;
+    if (!editor || composing || promptComposingRef.current) return;
+    // 手输或粘贴完整 token 时，DOM 的纯文本可能已经等于草稿，仍需转成卡片。
+    if (
+      promptRendererRef.current === renderPromptEditor &&
+      readPromptEditor(editor) === prompt
+    ) {
+      const tokens = prompt.match(IMAGE_PLACEHOLDER_RE) ?? [];
+      const cards = editor.querySelectorAll<HTMLElement>(PROMPT_REF_SELECTOR);
+      if (
+        tokens.length === cards.length &&
+        tokens.every((token, i) => token === cards[i].dataset.refToken)
+      )
+        return;
     }
-    promptPresentationRefreshPendingRef.current = false;
     refreshPromptPresentation(prompt);
-  }, [prompt, draftKey, refreshPromptPresentation, renderPromptEditor]);
+  }, [
+    prompt,
+    draftKey,
+    composing,
+    refreshPromptPresentation,
+    renderPromptEditor,
+  ]);
 
   const insertRefPlaceholder = useCallback(
     (n: number): void => {
+      if (promptComposingRef.current) return;
       const editor = promptEditorRef.current;
       const token = `{{Image ${n}}}`;
       if (!editor) {
@@ -1949,14 +1929,8 @@ export function DrawingPanelContent({
       const next = readPromptEditor(editor);
       const caretOffset = getPromptSelectionOffset(editor) ?? next.length;
       setPrompt(next);
-      window.requestAnimationFrame(() => {
-        if (promptEditorRef.current !== editor) return;
-        renderPromptEditor(next);
-        const root = promptEditorRef.current;
-        if (!root) return;
-        root.focus();
-        setPromptSelectionOffset(root, caretOffset);
-      });
+      renderPromptEditor(next);
+      setPromptSelectionOffset(editor, caretOffset);
     },
     [renderPromptEditor, setPrompt],
   );
@@ -1964,12 +1938,12 @@ export function DrawingPanelContent({
   /** 参考图 → 灯箱 DrawingGalleryItem（chip 点击打开图片，复用 openLightbox）。 */
   const refGalleryItems = useMemo<DrawingGalleryItem[]>(
     () =>
-      refImages.map((ref, index) => ({
+      references.map(({ image: ref, index }) => ({
         key: `ref-${index}-${ref.path}`,
         src: ref.snapshotSrc ?? ref.path,
         path: ref.snapshotSrc ? undefined : ref.path,
       })),
-    [refImages],
+    [references],
   );
 
   const syncPromptFromEditor = useCallback((): void => {
@@ -1977,28 +1951,19 @@ export function DrawingPanelContent({
     if (!editor) return;
     const value = readPromptEditor(editor);
     setPrompt(value);
-    // 用户手动编辑后，放弃「还原到优化前」的入口：避免用旧文覆盖新输入。
-    setOptimizeUndoText((prev) => (prev === null ? prev : null));
+
     const pos = getPromptSelectionOffset(editor) ?? value.length;
     setRefPickerOpen(/@\s*$/.test(value.slice(0, pos)));
   }, [setPrompt]);
 
   const handlePromptCompositionEnd = useCallback((): void => {
     promptComposingRef.current = false;
-    const editor = promptEditorRef.current;
-    if (!editor) return;
-    const value = readPromptEditor(editor);
-    setPrompt(value);
-    const pos = getPromptSelectionOffset(editor) ?? value.length;
-    setRefPickerOpen(/@\s*$/.test(value.slice(0, pos)));
-    if (!promptPresentationRefreshPendingRef.current) return;
-    promptPresentationRefreshPendingRef.current = false;
-    window.requestAnimationFrame(() => {
-      if (editor === promptEditorRef.current) refreshPromptPresentation(value);
-    });
-  }, [refreshPromptPresentation, setPrompt]);
+    setComposing(false);
+    syncPromptFromEditor();
+  }, [syncPromptFromEditor]);
 
   const handlePickRefImage = (n: number): void => {
+    if (promptComposingRef.current) return;
     setRefPickerOpen(false);
     const editor = promptEditorRef.current;
     if (!editor) return;
@@ -2011,12 +1976,7 @@ export function DrawingPanelContent({
     const next = value.slice(0, start) + `{{Image ${n}}}` + value.slice(pos);
     setPrompt(next);
     renderPromptEditor(next);
-    window.requestAnimationFrame(() => {
-      const root = promptEditorRef.current;
-      if (!root || root !== editor) return;
-      root.focus();
-      setPromptSelectionOffset(root, start + `{{Image ${n}}}`.length);
-    });
+    setPromptSelectionOffset(editor, start + `{{Image ${n}}}`.length);
   };
 
   const handlePromptPaste = (
@@ -2043,6 +2003,7 @@ export function DrawingPanelContent({
 
   const handleKeyDownOnPrompt = useCallback(
     (event: React.KeyboardEvent<HTMLDivElement>): void => {
+      if (promptComposingRef.current || event.nativeEvent.isComposing) return;
       if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
         event.preventDefault();
         void handleGenerate();
@@ -2115,6 +2076,7 @@ export function DrawingPanelContent({
                 : null,
             profileLabel: record.profileLabel ?? null,
             profileRevision: record.profileRevision ?? null,
+            hasWorkflowSnapshot: record.hasWorkflowSnapshot,
           })),
       );
     } catch (error) {
@@ -2191,7 +2153,11 @@ export function DrawingPanelContent({
         uploadDataCache.delete(record.relativePath);
         // 被删图片若正作为参考图，一并清除。
         setRefImages((prev) =>
-          prev.filter((item) => item.path !== record.relativePath),
+          removeReferences(
+            prev,
+            isComfyEntry,
+            (item) => item.path === record.relativePath,
+          ),
         );
         void loadLibrary();
         setImportNotice({
@@ -2206,7 +2172,7 @@ export function DrawingPanelContent({
         });
       }
     },
-    [loadLibrary, t, setRefImages],
+    [loadLibrary, t, setRefImages, isComfyEntry],
   );
 
   /** 以图库历史图为参考（图生图）：追加到参考图列表并回填提示词。 */
@@ -2280,10 +2246,10 @@ export function DrawingPanelContent({
   } | null>(null);
   const { original, closeRun, readRun } = useDrawingHistoryRun(
     workflow,
-    isGenerating || optimizing || !isActive,
+    isGenerating || optimizing || composing || !isActive,
     setImportNotice,
     () => {
-      setOptimizeUndoText(null);
+      markPromptEdit();
       setRefPickerOpen(false);
       setShowAdvanced(true);
     },
@@ -2311,44 +2277,48 @@ export function DrawingPanelContent({
   }, [importNotice]);
 
   /** 上传本地图片作为参考图：多选全部追加（绝对路径，不进入图库），按当前契约控制槽数。 */
-  const handleUploadImages = useCallback(async (): Promise<void> => {
-    try {
-      const selected = await window.snow.selectImageFiles(
-        t("rightPanel.aiDrawing.uploadDialogTitle"),
-      );
-      if (!selected || selected.length === 0) {
-        return;
-      }
-      const { added, duplicate, overLimit } = appendRefImages(
-        selected.map((path) => ({ path, mimeType: inferMimeFromPath(path) })),
-      );
-      if (added > 0) {
+  const handleUploadImages = useCallback(
+    async (target?: number): Promise<void> => {
+      try {
+        const selected = await window.snow.selectImageFiles(
+          t("rightPanel.aiDrawing.uploadDialogTitle"),
+        );
+        if (!selected || selected.length === 0) {
+          return;
+        }
+        const { added, duplicate, overLimit } = appendRefImages(
+          selected.map((path) => ({ path, mimeType: inferMimeFromPath(path) })),
+          target,
+        );
+        if (added > 0) {
+          setImportNotice({
+            kind: "ok",
+            text: overLimit
+              ? t("rightPanel.aiDrawing.refLimit", {
+                  values: { count: maxRefLimit },
+                })
+              : t("rightPanel.aiDrawing.refAdded"),
+          });
+        } else if (duplicate || overLimit) {
+          setImportNotice({
+            kind: "ok",
+            text: overLimit
+              ? t("rightPanel.aiDrawing.refLimit", {
+                  values: { count: maxRefLimit },
+                })
+              : t("rightPanel.aiDrawing.refSkippedDuplicate"),
+          });
+        }
+      } catch (error) {
+        console.warn("[ai-drawing] pick reference image failed", error);
         setImportNotice({
-          kind: "ok",
-          text: overLimit
-            ? t("rightPanel.aiDrawing.refLimit", {
-                values: { count: maxRefLimit },
-              })
-            : t("rightPanel.aiDrawing.refAdded"),
-        });
-      } else if (duplicate || overLimit) {
-        setImportNotice({
-          kind: "ok",
-          text: overLimit
-            ? t("rightPanel.aiDrawing.refLimit", {
-                values: { count: maxRefLimit },
-              })
-            : t("rightPanel.aiDrawing.refSkippedDuplicate"),
+          kind: "error",
+          text: t("rightPanel.aiDrawing.importFailed"),
         });
       }
-    } catch (error) {
-      console.warn("[ai-drawing] pick reference image failed", error);
-      setImportNotice({
-        kind: "error",
-        text: t("rightPanel.aiDrawing.importFailed"),
-      });
-    }
-  }, [appendRefImages, t]);
+    },
+    [appendRefImages, maxRefLimit, t],
+  );
 
   // ----------------------------------------------------------------
   // 拖拽（图库 → 聊天框 / 工作台参考图；本地文件 → 参考图或导入图库）
@@ -2390,6 +2360,40 @@ export function DrawingPanelContent({
       const inLibrary =
         (event.target as HTMLElement).closest(".ai-drawing-history") !== null;
 
+      const slot = (event.target as HTMLElement).closest<HTMLElement>(
+        "[data-drawing-slot]",
+      )?.dataset.drawingSlot;
+      const target = slot === undefined ? undefined : Number(slot);
+      const receive = (images: DrawingRefImage[], expected: number) => {
+        if (currentContext.current !== requestContext) return;
+        if (isComfyEntry && !validReferenceBatch(images, expected)) {
+          setImportNotice({
+            kind: "error",
+            text: t("rightPanel.aiDrawing.refUnreadable"),
+          });
+          return;
+        }
+        const { added, duplicate, overLimit } = appendRefImages(images, target);
+        if (!added && !duplicate && !overLimit) return;
+        if (isComfyEntry && overLimit) {
+          setImportNotice({
+            kind: "error",
+            text: drawingText(locale, "referenceFull"),
+          });
+          return;
+        }
+        setImportNotice({
+          kind: "ok",
+          text: overLimit
+            ? t("rightPanel.aiDrawing.refLimit", {
+                values: { count: maxRefLimit },
+              })
+            : duplicate && added === 0
+              ? t("rightPanel.aiDrawing.refSkippedDuplicate")
+              : t("rightPanel.aiDrawing.refSetDone"),
+        });
+      };
+
       // 1) 应用内拖拽：图库图片 → 参考图（拖到图库区时保持原行为，仅导入）。
       //    协议：{ type: "library-image", path, mimeType? } 单张，
       //    或 { type: "library-images", images: [{ path, mimeType? }] } 批量。
@@ -2429,17 +2433,12 @@ export function DrawingPanelContent({
             }
           }
           if (images.length > 0 && !inLibrary) {
-            const { added, duplicate, overLimit } = appendRefImages(images);
-            setImportNotice({
-              kind: "ok",
-              text: overLimit
-                ? t("rightPanel.aiDrawing.refLimit", {
-                    values: { count: maxRefLimit },
-                  })
-                : duplicate && added === 0
-                  ? t("rightPanel.aiDrawing.refSkippedDuplicate")
-                  : t("rightPanel.aiDrawing.refSetDone"),
-            });
+            receive(
+              images,
+              parsed.type === "library-images" && Array.isArray(parsed.images)
+                ? parsed.images.length
+                : 1,
+            );
             return;
           }
         } catch {
@@ -2489,26 +2488,25 @@ export function DrawingPanelContent({
           });
         }
       } else {
-        // 拖入其他区域：全部追加为参考图（绝对路径，不进入图库），去重 + 上限。
-        const { added, duplicate, overLimit } = appendRefImages(
+        receive(
           imagePaths.map((entry) => ({
             path: entry.path,
             mimeType: inferMimeFromPath(entry.path),
           })),
+          files.length,
         );
-        setImportNotice({
-          kind: "ok",
-          text: overLimit
-            ? t("rightPanel.aiDrawing.refLimit", {
-                values: { count: maxRefLimit },
-              })
-            : duplicate && added === 0
-              ? t("rightPanel.aiDrawing.refSkippedDuplicate")
-              : t("rightPanel.aiDrawing.refSetDone"),
-        });
       }
     },
-    [loadLibrary, appendRefImages, t],
+    [
+      loadLibrary,
+      appendRefImages,
+      maxRefLimit,
+      t,
+      locale,
+      isComfyEntry,
+      currentContext,
+      requestContext,
+    ],
   );
 
   const saveItem = useCallback(
@@ -2579,6 +2577,12 @@ export function DrawingPanelContent({
     },
     [],
   );
+
+  // 灯箱是连续列表，不能直接把有缺口的角色编号用作灯箱下标。
+  const previewReference = (slot: number) => {
+    const index = references.findIndex((item) => item.index === slot);
+    if (index >= 0) openLightbox(refGalleryItems, index);
+  };
 
   const closeLightbox = useCallback(() => {
     setLightbox(null);
@@ -2700,13 +2704,19 @@ export function DrawingPanelContent({
   const resultRawText =
     gen.status === "done" && gen.result.type === "raw" ? gen.result.text : null;
 
-  /** 工作流结果里实际生效的 seed（大整数后端用字符串传，原样保留）。 */
+  const resultSummary = useMemo(
+    () =>
+      gen.status === "done" && gen.result.type === "success"
+        ? drawingResultSummary(locale, gen.result)
+        : undefined,
+    [gen, locale],
+  );
+  /** 工作流结果里实际生效的共同种子，不能把其他草稿或某个阶段的值用于复现。 */
   const lastResultSeed =
     gen.status === "done" &&
     gen.draftKey === draftKey &&
-    capabilities?.supportsSeed &&
-    gen.result.type === "success"
-      ? gen.result.effectiveParams?.seed
+    capabilities?.supportsSeed
+      ? resultSummary?.seed
       : undefined;
 
   const lastResultSeedPinnable =
@@ -2764,6 +2774,8 @@ export function DrawingPanelContent({
               onCopy={handlePromptCopy}
               onCompositionStart={() => {
                 promptComposingRef.current = true;
+                setComposing(true);
+                markPromptEdit();
               }}
               onCompositionEnd={handlePromptCompositionEnd}
               onKeyDown={handleKeyDownOnPrompt}
@@ -2780,7 +2792,7 @@ export function DrawingPanelContent({
                 );
                 const n = Number(card?.dataset.refIndex);
                 if (card && Number.isInteger(n) && refImages[n - 1]) {
-                  openLightbox(refGalleryItems, n - 1);
+                  previewReference(n - 1);
                 }
               }}
             />
@@ -2795,7 +2807,7 @@ export function DrawingPanelContent({
                     })}
                   </span>
                 </div>
-                {refImages.length === 0 ? (
+                {references.length === 0 ? (
                   <div className="ai-drawing-ref-picker-empty">
                     {t("rightPanel.aiDrawing.refPickerEmpty", {
                       defaultValue: "Add reference images first",
@@ -2803,7 +2815,7 @@ export function DrawingPanelContent({
                   </div>
                 ) : (
                   <div className="ai-drawing-ref-picker-grid">
-                    {refImages.map((ref, index) => (
+                    {references.map(({ image: ref, index }) => (
                       <button
                         type="button"
                         key={`${index}-${ref.path}`}
@@ -2888,7 +2900,7 @@ export function DrawingPanelContent({
                 <button
                   type="button"
                   className="ai-drawing-optimize-btn"
-                  disabled={!promptWritable || !prompt.trim()}
+                  disabled={composing || !promptWritable || !prompt.trim()}
                   title={t("rightPanel.aiDrawing.optimizeHint")}
                   onClick={() => void handleOptimizePrompt()}
                 >
@@ -2897,7 +2909,7 @@ export function DrawingPanelContent({
                 </button>
               )}
               {/* 优化后提供一键还原（回退到优化前原文） */}
-              {optimizeUndoText !== null && !optimizing ? (
+              {optimizeUndo && !optimizing ? (
                 <button
                   type="button"
                   className="ai-drawing-optimize-undo"
@@ -2937,6 +2949,7 @@ export function DrawingPanelContent({
                 className="ai-drawing-generate-btn"
                 disabled={
                   !selectedEntry ||
+                  composing ||
                   !!workflowWarning ||
                   (!promptOptional && !prompt.trim())
                 }
@@ -3504,11 +3517,13 @@ export function DrawingPanelContent({
             referenceUnsupported={
               !!capabilities && !capabilities.supportsReference
             }
-            onUpload={() => void handleUploadImages()}
+            onUpload={(target) => void handleUploadImages(target)}
             onInsert={insertRefPlaceholder}
-            onPreview={(index) => openLightbox(refGalleryItems, index)}
+            onPreview={previewReference}
             onRemove={(_path, index) =>
-              setRefImages((prev) => prev.filter((_, i) => i !== index))
+              setRefImages((prev) =>
+                removeReferences(prev, isComfyEntry, (_, i) => i === index),
+              )
             }
             renderImage={({ path, alt, className }) => (
               <LibraryImage path={path} alt={alt} className={className} />
@@ -3526,6 +3541,7 @@ export function DrawingPanelContent({
             onOpenImageGenSettings={onOpenImageGenSettings}
             resultRawText={resultRawText}
             resultItems={resultItems}
+            resultSummary={resultSummary}
             lastDurationMs={lastDurationMs}
             saving={saving}
             handleSaveAll={handleSaveAll}

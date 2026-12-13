@@ -62,6 +62,16 @@ const messages = {
   create: ["创建预设", "建立預設", "Create preset"],
   copy: ["复制为新预设", "複製為新預設", "Duplicate preset"],
   route: ["模型路由", "模型路由", "Model route"],
+  directoryError: [
+    "无法核对工作流目录，请刷新后再复制。",
+    "無法核對工作流程目錄，請重新整理再複製。",
+    "Cannot verify the workflow list. Refresh before copying.",
+  ],
+  rebindLocked: [
+    "此名称保留了锁定策略。先以锁定状态重绑，再单独修改授权。",
+    "此名稱保留鎖定策略。先以鎖定狀態重新綁定，再單獨修改授權。",
+    "This key has a retained lock. Rebind it while locked before changing permissions.",
+  ],
   duplicate: [
     "路由或内部 ID 重复，请先修正。",
     "路由或內部 ID 重複，請先修正。",
@@ -145,9 +155,30 @@ const messages = {
   parameters: ["自定义参数", "自訂參數", "Custom inputs"],
   add: ["添加参数", "新增參數", "Add input"],
   policy: [
-    "隐藏仅影响显示。工作台编辑权限与 AI 写入分开设置。采样器和调度器仅可在高级 JSON 的 agentControls 明确授权。",
-    "隱藏僅影響顯示。工作台編輯權限與 AI 寫入分開設定。取樣器和排程器僅可於進階 JSON 的 agentControls 明確授權。",
-    "Hiding only affects display. Workbench editing and AI writes are independent. Sampler and scheduler require explicit agentControls in advanced JSON.",
+    "隐藏仅影响显示。工作台编辑权限与 AI 写入分开设置。",
+    "隱藏僅影響顯示。工作台編輯權限與 AI 寫入分開設定。",
+    "Hiding only affects display. Workbench editing and AI writes are independent.",
+  ],
+  multiple: ["绑定多个目标", "綁定多個目標", "Bind multiple targets"],
+  sampling: [
+    "采样算法 · 仅此应用",
+    "取樣演算法 · 僅此應用",
+    "Sampling · this app only",
+  ],
+  authorize: [
+    "明确允许 AI 高级写入",
+    "明確允許 AI 進階寫入",
+    "Allow advanced AI writes",
+  ],
+  samplingHelp: [
+    "默认锁定。勾选后读取候选，再选择同名落点；复制时须重新授权。",
+    "預設鎖定。勾選後讀取候選，再選擇同名目標；複製時須重新授權。",
+    "Locked by default. Check to discover targets, then select the matching inputs. Copies need new permission.",
+  ],
+  samplingError: [
+    "请在当前应用明确授权并选择同名采样节点，不能使用别名。",
+    "請在目前應用明確授權並選擇同名取樣節點，不能使用別名。",
+    "Authorize sampling for this app and select matching inputs. Aliases are not allowed.",
   ],
   node: ["节点输入", "節點輸入", "Node input"],
   semantic: ["语义名", "語意名稱", "Semantic key"],
@@ -185,11 +216,43 @@ const messages = {
     "預覽 · 不執行工作流程",
     "Preview · no execution",
   ],
+  activeNodes: ["执行节点", "執行節點", "Active nodes"],
+  actualOutputs: ["实际输出", "實際輸出", "Active outputs"],
+  requestedOutputs: ["指定输出", "指定輸出", "Requested outputs"],
+  noPlan: ["未返回执行计划", "未回傳執行計畫", "Execution plan unavailable"],
+  preset: ["预设", "預設", "Preset"],
+  template: ["模板", "範本", "Template"],
+  actual: ["实际映射", "實際對應", "Resolved inputs"],
+  requested: ["声明映射", "宣告對應", "Requested mapping"],
+  workbench: [
+    "工作台预览（只读）",
+    "工作台預覽（唯讀）",
+    "Workbench preview (read-only)",
+  ],
   missing: ["已失效", "已失效", "Missing"],
-  advancedOnly: [
-    "结构化默认值请用高级 JSON。",
-    "結構化預設值請用進階 JSON。",
-    "Use advanced JSON for structured defaults.",
+  fromTemplate: ["从模板值开始", "從範本值開始", "Start from template"],
+  emptyValue: ["新建空值", "建立空值", "Start empty"],
+  noTemplate: [
+    "此落点没有完整可用的模板值。",
+    "此目標沒有完整可用的範本值。",
+    "No complete template value for this target.",
+  ],
+  addEntry: ["添加一项", "新增一項", "Add entry"],
+  key: ["字段名", "欄位名稱", "Key"],
+  invalidKey: [
+    "字段名不能为空、重复或使用原型保留名。",
+    "欄位名稱不可為空、重複或使用原型保留名。",
+    "Use unique, nonempty keys without prototype names.",
+  ],
+  largeValue: [
+    "结构过深或过大，请使用高级 JSON。",
+    "結構過深或過大，請使用進階 JSON。",
+    "This structure is too deep or large. Use advanced JSON.",
+  ],
+  unsafeNumber: [
+    "数值超出安全范围，整数须在 ±9007199254740991 内。",
+    "數值超出安全範圍，整數須在 ±9007199254740991 內。",
+    "Unsafe number. Integers must be within ±9007199254740991.",
   ],
 } satisfies Record<ProfileError, [string, string, string]> &
   Record<string, [string, string, string]>;

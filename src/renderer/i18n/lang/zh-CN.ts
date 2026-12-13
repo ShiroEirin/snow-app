@@ -730,10 +730,10 @@ export const zhCN = {
   "sidebar.chatDeleteConfirm": "确定要删除此会话吗？",
   "sidebar.chatDeleteConfirmTitle": "确认删除",
   "sidebar.chatDeleteImagesOption":
-    "同时删除该会话生成的 {{count}} 张图片（从图片库移除）",
+    "从图片库删除该会话独有的 {{count}} 张生成图（共享或归属不明的图片会保留）",
   "sidebar.chatDeleteImagesOptionBatch":
-    "同时删除所选会话生成的 {{count}} 张图片（从图片库移除）",
-  "sidebar.chatDeleteImagesNote": "不勾选则生成的图片保留在图片库中。",
+    "从图片库删除所选会话独有的 {{count}} 张生成图（共享或归属不明的图片会保留）",
+  "sidebar.chatDeleteImagesNote": "不勾选则保留图片库中的所有图片。",
   "sidebar.chatDeleteMemoriesOption":
     "同时删除该会话保存的 {{count}} 条项目记忆",
   "sidebar.chatDeleteMemoriesOptionBatch":
@@ -2595,7 +2595,7 @@ export const zhCN = {
     "确定删除这张图片吗？会话中的对应图片也会一并移除。",
   "settings.imageLibraryMigrateTitle": "迁移图片",
   "settings.imageLibraryMigrateConfirm":
-    "图片库中的图片将迁移到：{{dir}}。迁移完成前不会删除原图片，中途取消或失败会自动回滚。",
+    "复制图库到 {{dir}}，校验成功后切换目录。原件会保留并继续占用旧盘空间；不会覆盖内容不同的同名文件。取消或失败时仅回收能确认安全的新副本。",
   "settings.imageLibraryMigrateStart": "开始迁移",
   "settings.imageLibraryMigrateProgress": "正在迁移图片 {{current}}/{{total}}",
   "settings.imageLibraryMigrateRollingBack": "正在回滚…",

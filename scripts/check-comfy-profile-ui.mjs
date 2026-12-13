@@ -112,27 +112,42 @@ log.panel=()=>{
  const endpoint='http://offline.invalid';
  const channel={id:'local',provider:'comfyui',name:'Local',baseUrl:endpoint,model:'demo',defaultSize:'960x1440',models:[{...initial,workflow}]};
  const branches=[{id:'9',nodeType:'SaveImage'},{id:'10',nodeType:'SaveImage'}];
- const field=(name,path,type,editable=true,agent=true)=>({name,mapsTo:[path],valueType:type,workbenchEditable:editable,agentWritable:agent,exposure:agent?'advanced':'locked',exposed:agent,schema:{type}});
- const candidates=[{path:'1.brief',type:'string',nodeType:'TextEncodeQwenImageEditPlus'},...['4.steps','5.steps'].map(path=>({path,nodeType:'KSampler',type:'integer'})),{path:'4.image',type:'image',nodeType:'LoadImage'}];
+ const field=(name,path,type,editable=true,agent=true)=>({name,mapsTo:Array.isArray(path)?path:[path],valueType:type,workbenchEditable:editable,agentWritable:agent,exposure:agent?'advanced':'locked',exposed:agent,schema:{type}});
+ const candidates=[{path:'1.brief',type:'string',nodeType:'TextEncodeQwenImageEditPlus'},...['4.steps','5.steps'].map(path=>({path,nodeType:'KSampler',type:'integer'})),{path:'4.image',type:'image',nodeType:'LoadImage'},{path:'7.meta',nodeType:'Fixture',type:'object'},{path:'7.points',nodeType:'Fixture',type:'array'}];
  log.saved=[];
+ log.stagedCalls=[];
  window.snow={
  async getSystemSettingValue(){return JSON.stringify({channels:[channel]})},
  async setSystemSetting(_,code,raw){log.saved.push(JSON.parse(raw))},
  async checkComfyuiService(){return JSON.stringify({connected:true})},
- async listComfyuiWorkflows(){return JSON.stringify({canvas:['staged.json']})},
+ async listComfyuiWorkflows(){return JSON.stringify({canvas:['staged.json','Staged-2.json'],library:[{name:'staged-3.api.json',path:'staged-3.api.json'}]})},
  async convertComfyuiWorkflow(url,file){if(url!==endpoint||file!=='staged.json')throw Error('unexpected conversion');if(log.delay)await new Promise(resolve=>{log.resume=resolve});return JSON.stringify({savedName:file})},
  async describeComfyuiWorkflow(file,url,raw,policy,json){
  if(url!==endpoint)throw Error('Unexpected endpoint');
  if(file===workflow)return JSON.stringify({...graph,workflowHash:'graph-A'});
  if(file!=='staged.json')throw Error('Unexpected workflow '+file);
- const task=JSON.parse(json||'{}'),map=JSON.parse(raw||'{}');
+ const task=JSON.parse(json||'{}'),map=JSON.parse(raw||'{}'),controls=JSON.parse(policy||'{}');
+ log.stagedCalls.push({map,controls,task});
  const other=task.outputs?.nodeIds?.includes('10');
- const available=other?[{path:'12.image',nodeType:'LoadImageOther',type:'image'}]:candidates;
+ const available=other?[{path:'12.image',nodeType:'LoadImageOther',type:'image'}]:[...candidates];
  const inputs=other?[]:[field('image','4.image','image'),field('steps',map.steps||'4.steps','integer')];
  if(map.prompt&&!log.dropPrompt)inputs.push(field('prompt',map.prompt,'string'));
  if(map.refineSteps)inputs.push(field('refineSteps',map.refineSteps,'integer',task.profile?.ui?.refineSteps?.editable===true,false));
  if(other&&task.inputs?.image)inputs.push(field('image','12.image','image'));
- return JSON.stringify({workflowHash:'staged-A',candidates:available,outputNodes:branches,contractJson:JSON.stringify({inputs})});
+ for(const key of ['sampler_name','scheduler']){
+   if(controls[key]?.exposure==='advanced'){
+     available.push({path:'4.'+key,nodeType:'KSampler',type:'string'});
+     if(map[key]) inputs.push(field(key,map[key],'string'));
+   }
+ }
+ if(map.meta)inputs.push({...field('meta',map.meta,'object',true,false),templateValue:{items:[{count:log.unsafe?1e18:5,flag:true}],empty:''},example:{truncated:true}});
+ if(map.points)inputs.push({...field('points',map.points,'array',true,false),templateValue:[[1,2]]});
+ for (const i of inputs) {
+   const v=task.profile?.defaults?.[i.name];
+   if(v!==undefined)Object.assign(i,{defaultSource:'preset',presetValue:v,effectiveDefault:v});
+ }
+ const executionPlan={activeNodeCount:other?3:7,totalNodeCount:11,outputNodeIds:other?['10']:['9']};
+ return JSON.stringify({workflowHash:'staged-A',candidates:available,outputNodes:branches,executionPlan,contractJson:JSON.stringify({inputs})});
  }};
  root.render(<ImageGenSettingsPanel/>);
 };
@@ -510,6 +525,40 @@ async function smoke(page) {
       "graph-B",
     );
     pass("应用时图变化拦截，确认后才写回新版本");
+    await openProfile();
+    await wait('[data-review="enabled"]');
+    assert.match(
+      await page.$eval(".workflow-profile-review", (e) => e.innerText),
+      /未返回执行计划/,
+    );
+    assert.match(
+      await page.$eval('[data-review="enabled"]', (e) => e.innerText),
+      /7.enabled[\s\S]*AI: 允许[\s\S]*预设: false/,
+    );
+    assert.equal(
+      await page.$(
+        ".workflow-profile-preview :is(input,select,textarea):enabled",
+      ),
+      null,
+    );
+    await fill(label, "Display only");
+    await page.click(
+      ".workflow-role:has([data-role=prompt]) input[type=checkbox]",
+    );
+    await page.click(apply);
+    await closed();
+    assert.equal(
+      await page.evaluate(() => probe.item.taskContract.profile.revision),
+      5,
+    );
+    await openProfile();
+    await page.click(apply);
+    await closed();
+    assert.equal(
+      await page.evaluate(() => probe.item.taskContract.profile.revision),
+      5,
+    );
+    pass("旧版 exposed、无计划预览、只读控件与纯展示/重复应用不升版");
     await page.evaluate(() => probe.panel());
     const enter = ".api-settings-actions > button:first-child:enabled";
     const list = ".imagegen-editor-modal .workflow-app-list";
@@ -581,6 +630,27 @@ async function smoke(page) {
         .click(),
     );
     await wait(apply + ":enabled");
+    const branch =
+      form +
+      " > .workflow-profile-line .workflow-profile-check:last-child input";
+    const imageRole = form + " select:has(option[value=control])";
+    await page.select(imageRole, "control");
+    await page.click(branch);
+    await wait(imageRole);
+    assert.equal(await value(imageRole), "base");
+    await page.select(imageRole, "mask");
+    await page.click(branch);
+    await wait(imageRole);
+    assert.equal(await value(imageRole), "control");
+    await wait("[data-plan]");
+    assert.match(
+      await page.$eval("[data-plan]", (e) => e.innerText),
+      /3 \/ 11.*10 · SaveImage/,
+    );
+    await page.click(branch);
+    await wait(imageRole);
+    assert.equal(await value(imageRole), "mask");
+    pass("已确认和手动添加的图片角色按 nodePath 恢复，计划随输出重读");
     await page.keyboard.press("Escape");
     await page.waitForSelector(form, { hidden: true });
     assert.equal(await count(), 1);
@@ -589,6 +659,52 @@ async function smoke(page) {
     await wait(form + ":enabled [data-role=prompt]");
     await page.select("[data-role=prompt]", "1.brief");
     await page.select("[data-syntax]", "angle");
+    const reviewText = (selector) => page.$eval(selector, (e) => e.innerText);
+    await page.select("[data-role=steps]", "multiple");
+    await page.click('[data-targets=steps] input[value="5.steps"]');
+    await fill("[data-default=steps]", "21");
+    await wait("[data-review=steps]");
+    assert.match(
+      await reviewText("[data-review=steps]"),
+      /4.steps, 5.steps[\s\S]*预设: 21/,
+    );
+    await page.select("[data-role=width]", "5.steps");
+    await wait(apply + ":disabled");
+    await page.select("[data-role=width]", "");
+    await page.select("[data-role=steps]", "off");
+    assert.equal(await page.$("[data-default=steps]"), null);
+    await page.select("[data-role=steps]", "");
+    await wait("[data-default=steps]");
+    assert.equal(await value("[data-default=steps]"), "");
+    await page.select("[data-ai=steps]", "locked");
+    await page.select("[data-ai=steps]", "");
+    pass("标准字段多选、预览实际多落点、冲突、关闭及恢复自动和继承");
+    assert.ok(
+      await page.evaluate(() =>
+        probe.stagedCalls.every(
+          ({ controls }) => !controls.sampler_name && !controls.scheduler,
+        ),
+      ),
+    );
+    await page.click("[data-authorize=sampler_name]");
+    const sampler = '[data-targets=sampler_name] input[value="4.sampler_name"]';
+    await wait(sampler);
+    assert.ok(await page.$(apply + ":disabled"));
+    assert.equal(
+      await page.$('[data-role=prompt] option[value="4.sampler_name"]'),
+      null,
+    );
+    await page.click(sampler);
+    await wait("[data-review=sampler_name]");
+    assert.match(
+      await reviewText("[data-review=sampler_name]"),
+      /4.sampler_name[\s\S]*AI: 允许/,
+    );
+    assert.deepEqual(
+      await page.evaluate(() => probe.stagedCalls.at(-1).controls),
+      { sampler_name: { exposure: "advanced" } },
+    );
+    pass("采样候选只在该应用明确勾选后返回，不能代替提示词或放开调度器");
     await page.select("[data-role=steps]", "4.steps");
     await fill("[data-default=steps]", "18");
     await page.evaluate(() =>
@@ -607,6 +723,66 @@ async function smoke(page) {
       '.workflow-profile-preview .drawing-workflow-fields input[aria-label="refineSteps"]';
     await wait(preview);
     assert.equal(await page.$eval(preview, (e) => e.placeholder), "7");
+    assert.match(
+      await reviewText("[data-review=refineSteps]"),
+      /5.steps[\s\S]*工作台编辑: 允许 · AI: 禁止 · exposed: 禁止/,
+    );
+    assert.match(await reviewText("[data-plan]"), /7 \/ 11.*9 · SaveImage/);
+    const addStructured = async (key) => {
+      await page.evaluate(() =>
+        [...document.querySelectorAll(".workflow-profile-form button")]
+          .find((b) => b.innerText.includes("添加参数"))
+          .click(),
+      );
+      await page.select(
+        '.workflow-profile-row:has([data-ai=""]) .workflow-profile-wide select',
+        `7.${key}`,
+      );
+      const root = `[data-structured=${key}]`;
+      assert.ok(await page.$(`${root} [data-template]:disabled`));
+      await page.select(`[data-user=${key}]`, "true");
+      return root;
+    };
+    const meta = await addStructured("meta");
+    await page.evaluate(() => {
+      probe.unsafe = true;
+    });
+    await page.click(`${meta} [data-template]`);
+    await page.waitForFunction(() =>
+      document
+        .querySelector(".workflow-profile-modal [role=alert]")
+        ?.innerText.includes("安全范围"),
+    );
+    assert.equal(await page.$(`${meta} [data-key]`), null);
+    await page.evaluate(() => {
+      probe.unsafe = false;
+    });
+    await page.click(`${meta} [data-template]`);
+    const amountField = `${meta} input[aria-label=count]`;
+    await wait(amountField);
+    assert.equal(await value(amountField), "5");
+    await fill(amountField, "9007199254740993");
+    await wait(apply + ":disabled");
+    assert.match(await reviewText(`${meta} [role=alert]`), /安全范围/);
+    await fill(amountField, "0");
+    await page.select(`${meta} select[aria-label=flag]`, "false");
+    const points = await addStructured("points");
+    await page.click(`${points} [data-empty]`);
+    await page.click(`${points} [data-add]`);
+    await page.select(`${points} [data-type]`, "null");
+    await page.click(`${points} [data-inherit]`);
+    assert.equal(await page.$(`${points} [data-add]`), null);
+    await page.click(`${points} [data-template]`);
+    await wait(`${points} input[aria-label="[0]"]`);
+    await fill(`${points} input[aria-label="[0]"]`, "-2.5");
+    await wait("[data-review=meta]");
+    assert.match(
+      await reviewText("[data-review=meta]"),
+      /"count":0,"flag":false/,
+    );
+    pass(
+      "自定义模板按路径读取，拒绝不安全模板和输入，嵌套对象与数组可编辑和复位",
+    );
     await page.evaluate(() => {
       probe.dropPrompt = true;
     });
@@ -625,6 +801,14 @@ async function smoke(page) {
     assert.equal(await count(), 2);
     pass("陌生字段与双阶段绑定、工作台独立授权实时预览、最终契约缺词拦截");
     await page.click(list + " > :last-child button:nth-child(3)");
+    await wait("[data-authorize=sampler_name]");
+    assert.match(await reviewText(".workflow-profile-modal"), /staged-4/);
+    assert.equal(
+      await page.$eval("[data-authorize=sampler_name]", (el) => el.checked),
+      false,
+    );
+    assert.equal(await value(amountField), "0");
+    pass("复制避开画布和库目录，结构化值保留但采样授权不继承");
     await wait(form + ":enabled [data-role=prompt]");
     await page.click(apply);
     await page.waitForSelector(form, { hidden: true });
@@ -652,14 +836,23 @@ async function smoke(page) {
       prompt: "1.brief",
       steps: "4.steps",
       refineSteps: "5.steps",
+      sampler_name: "4.sampler_name",
+      meta: "7.meta",
+      points: "7.points",
     });
     assert.equal(created.taskContract.profile.revision, 1);
     assert.equal(created.taskContract.profile.imageSyntax, "angle");
     assert.deepEqual(created.taskContract.profile.defaults, {
       steps: 18,
       refineSteps: 7,
+      meta: { items: [{ count: 0, flag: false }], empty: "" },
+      points: [[-2.5, 2]],
     });
     assert.equal(created.agentControls.refineSteps.exposure, "locked");
+    assert.equal(created.agentControls.sampler_name.exposure, "advanced");
+    assert.equal(created.agentControls.steps, undefined);
+    assert.equal(created.agentControls.scheduler, undefined);
+    assert.equal(ch.models[0].agentControls.sampler_name, undefined);
     assert.equal(created.taskContract.profile.ui.refineSteps.editable, true);
     pass("独立入口：真实面板创建、复制、取消删除、确认删除、单渠道一次保存");
     await wait(enter);
@@ -671,6 +864,50 @@ async function smoke(page) {
     assert.equal(await value("[data-role=prompt]"), "1.brief");
     await page.keyboard.press("Escape");
     await page.waitForSelector(form, { hidden: true });
+    const expert = ".imagegen-comfy-expert";
+    const taskText = `${expert} textarea[placeholder*=taskFamily]`;
+    await page.$eval(taskText, (el) => {
+      el.closest("details").open = true;
+      el.closest(".imagegen-comfy-expert").open = true;
+    });
+    const previousTask = await value(taskText);
+    const unsafeTask =
+      '{"profile":{"defaults":{"meta":{"values":[9007199254740993]}}}}';
+    await fill(taskText, unsafeTask);
+    await page.click(".imagegen-editor-actions .primary");
+    assert.equal(await page.evaluate(() => probe.saved.length), 1);
+    assert.equal(await value(taskText), unsafeTask);
+    assert.match(await reviewText(expert), /安全范围/);
+    await fill(taskText, previousTask);
+    pass("高级 JSON 超安全整数保留原文并拦截渠道落盘");
+    const agentText = `${expert} textarea[placeholder*=exposure]`;
+    await page.$eval(agentText, (el) => {
+      el.closest("details").open = true;
+    });
+    const previousControls = await value(agentText);
+    await fill(
+      agentText,
+      JSON.stringify({
+        ...JSON.parse(previousControls),
+        scheduler: { exposure: "advanced" },
+      }),
+    );
+    await page.click(".imagegen-editor-actions .primary");
+    assert.equal(await page.evaluate(() => probe.saved.length), 1);
+    await page.click(list + " > :last-child button:nth-child(2)");
+    await wait(form + ":enabled [data-authorize=scheduler]");
+    assert.equal(
+      await page.$eval("[data-authorize=scheduler]", (el) => el.checked),
+      false,
+    );
+    assert.equal(
+      await page.$eval("[data-authorize=sampler_name]", (el) => el.checked),
+      true,
+    );
+    await page.keyboard.press("Escape");
+    await page.waitForSelector(form, { hidden: true });
+    await fill(agentText, previousControls);
+    pass("高级 JSON 不能为调度器自行授权，不影响已有采样器声明");
     await fill(".imagegen-size-input", "896x1152");
     await page.click(".imagegen-editor-actions .primary");
     assert.equal(await page.evaluate(() => probe.saved.length), 1);

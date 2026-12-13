@@ -654,15 +654,7 @@ pub fn ensure_reference_roles(
     if explicit_image_slots {
         return Ok(());
     }
-    let loaders = nodes
-        .values()
-        .filter(|node| {
-            node.get("class_type")
-                .and_then(Value::as_str)
-                .map(|class| class.contains("LoadImage"))
-                .unwrap_or(false)
-        })
-        .count();
+    let loaders = image_input_paths(graph, None).len();
     if loaders < 2 {
         return Ok(());
     }
@@ -700,6 +692,165 @@ pub fn merge_declared_image_slots(
     }
 }
 
+/// 内置文件名控件可离线验证。第三方节点不能仅靠类名包含 LoadImage 获得授权。
+pub(super) fn builtin_image_loader(class: &str) -> bool {
+    matches!(class, "LoadImage" | "LoadImageMask" | "LoadImageOutput")
+}
+
+pub(super) fn input_declaration<'a>(
+    info: Option<&'a Value>,
+    class: &str,
+    name: &str,
+) -> Option<&'a Value> {
+    let input = info?.get(class)?.get("input")?;
+    ["required", "optional"]
+        .into_iter()
+        .find_map(|section| input.get(section)?.get(name))
+}
+
+/// 只认普通字面量控件，不将强制连线、隐藏参数或损坏的声明降级为字符串。
+pub(super) fn literal_widget(decl: &Value) -> bool {
+    decl.as_array()
+        .is_some_and(|items| (1..=2).contains(&items.len()))
+        && decl.get(1).is_none_or(|opts| {
+            opts.is_object()
+                && ["forceInput", "rawLink", "hidden", "readOnly"]
+                    .iter()
+                    .all(|flag| opts.get(*flag).is_none_or(|v| v.as_bool() == Some(false)))
+        })
+}
+
+pub(super) fn upload_marker(decl: &Value) -> bool {
+    decl.get(1)
+        .and_then(|opts| opts.get("image_upload"))
+        .is_some()
+}
+
+fn filename_widget(decl: &Value) -> bool {
+    let strings = |v: &Value| v.as_array().is_some_and(|a| a.iter().all(Value::is_string));
+    literal_widget(decl)
+        && (matches!(decl[0].as_str(), Some("STRING" | "COMBO")) || strings(&decl[0]))
+        && decl[1].get("options").is_none_or(strings)
+}
+
+/// 发现的是可接收上传结果的控件，不是分配给它的角色。枚举快照不含新上传的文件。
+pub(super) fn image_input(node: &Value, name: &str, info: Option<&Value>) -> bool {
+    let Some(class) = node.get("class_type").and_then(Value::as_str) else {
+        return false;
+    };
+    if !node["inputs"][name].is_string() {
+        return false;
+    }
+    let declaration = input_declaration(info, class, name);
+    if builtin_image_loader(class) && name == "image" {
+        return declaration.is_none_or(filename_widget);
+    }
+    let Some(decl) = declaration else {
+        return false;
+    };
+    // 上传只能替换文件名控件，不授予改写路径、凭据、输出配置或专用语义的权限。
+    let field = name.rsplit('.').next().unwrap_or_default();
+    let upload_name = matches!(
+        name,
+        "image"
+            | "file"
+            | "filename"
+            | "image_file"
+            | "image_filename"
+            | "image_name"
+            | "source_file"
+            | "upload"
+            | "upload_image"
+    );
+    if !upload_name && (super::profile::unsafe_key(name) || super::profile::unsafe_key(field))
+        || matches!(
+            field,
+            "prompt"
+                | "text"
+                | "negative"
+                | "seed"
+                | "noise_seed"
+                | "width"
+                | "height"
+                | "size"
+                | "layout"
+        )
+    {
+        return false;
+    }
+    filename_widget(decl)
+        && decl[1].get("image_upload").and_then(Value::as_bool) == Some(true)
+        && info
+            .and_then(|i| i.get(class))
+            .and_then(|e| e.get("output"))
+            .and_then(Value::as_array)
+            .is_some_and(|outputs| outputs.iter().any(|v| v == "IMAGE"))
+}
+
+pub(super) fn input_path(id: &str, name: &str) -> String {
+    // 保留扁平键；真实键以 inputs 开头时需额外一层路径前缀。
+    if name
+        .split('.')
+        .next()
+        .is_some_and(|s| s.eq_ignore_ascii_case("inputs"))
+    {
+        format!("{id}.inputs.{name}")
+    } else {
+        format!("{id}.{name}")
+    }
+}
+
+pub fn image_input_paths(graph: &Value, info: Option<&Value>) -> Vec<String> {
+    let mut paths = Vec::new();
+    for (id, node) in graph.as_object().into_iter().flatten() {
+        if id.contains('.') || !super::profile::valid_segment(id) {
+            continue;
+        }
+        for (name, _) in node["inputs"].as_object().into_iter().flatten() {
+            if name.split('.').all(super::profile::valid_segment) && image_input(node, name, info) {
+                paths.push(input_path(id, name));
+            }
+        }
+    }
+    paths.sort();
+    paths
+}
+
+/// 旧版按槽位名定位图像连线；陌生上游还须确认实际输出索引和唯一上传控件。
+fn linked_image_target(
+    graph: &Value,
+    info: Option<&Value>,
+    class: &str,
+    input: &str,
+    value: &Value,
+) -> Option<String> {
+    let source = super::profile::link_source(value)?;
+    let index = usize::try_from(value.get(1)?.as_u64()?).ok()?;
+    let node = graph.get(source)?;
+    let upstream = node.get("class_type")?.as_str()?;
+    let image_link = input_declaration(info, class, input).map_or_else(
+        || input.to_ascii_lowercase().contains("image"),
+        |decl| decl[0] == "IMAGE",
+    );
+    if !image_link || source.contains('.') || !super::profile::valid_segment(source) {
+        return None;
+    }
+    if builtin_image_loader(upstream) {
+        return image_input(node, "image", info).then(|| format!("{source}.image"));
+    }
+    if info?.get(upstream)?.get("output")?.get(index)?.as_str()? != "IMAGE" {
+        return None;
+    }
+    let mut fields = node
+        .get("inputs")?
+        .as_object()?
+        .keys()
+        .filter(|name| image_input(node, name, info));
+    let name = fields.next()?;
+    (fields.next().is_none() && name.split('.').all(super::profile::valid_segment))
+        .then(|| input_path(source, name))
+}
+
 /// 把 `taskContract.inputs` 的显式 `nodePath` 变成真正的注入目标。
 ///
 /// 仅仅「声明了 role」不足以放行：如果执行侧仍按 LoadImage 节点 ID 排序，
@@ -708,17 +859,21 @@ pub fn declared_image_slot_map(
     declared: Option<&Value>,
     graph: &Value,
 ) -> std::result::Result<HashMap<String, Vec<String>>, String> {
+    declared_image_slot_map_with_info(declared, graph, None)
+}
+
+pub fn declared_image_slot_map_with_info(
+    declared: Option<&Value>,
+    graph: &Value,
+    info: Option<&Value>,
+) -> std::result::Result<HashMap<String, Vec<String>>, String> {
     let mut map: HashMap<String, Vec<String>> = HashMap::new();
     let Some(roles) = declared.and_then(Value::as_object) else {
         return Ok(map);
     };
     let mut used: HashMap<String, String> = HashMap::new();
     for (name, entry) in roles {
-        let is_image_name = name == "image"
-            || name
-                .strip_prefix("image")
-                .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()));
-        if !is_image_name {
+        if !super::policy::is_image_semantic(name) {
             continue;
         }
         let Some(path) = entry
@@ -736,71 +891,31 @@ pub fn declared_image_slot_map(
                 "taskContract.inputs.`{name}`.nodePath must be a dotted node input like \"9.image\""
             ));
         };
-        let Some(value_at_path) = read_path(graph, path) else {
-            let class = graph
-                .get(&node_id)
-                .and_then(|node| node.get("class_type"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if input_name.eq_ignore_ascii_case("image") && !class.contains("LoadImage") {
-                return Err(format!(
-                    "taskContract.inputs.`{name}`.nodePath points at node {node_id} ({class}), which is not a LoadImage node"
-                ));
-            }
+        if !path.split('.').all(super::profile::valid_segment) {
             return Err(format!(
-                "taskContract.inputs.`{name}`.nodePath `{path}` does not exist in the workflow"
+                "taskContract.inputs.`{name}` has an invalid nodePath `{path}`"
             ));
-        };
-        let class = graph
-            .get(&node_id)
-            .and_then(|node| node.get("class_type"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let lower_input = input_name.to_ascii_lowercase();
-        // 允许两种声明：
-        // 1. LoadImage 的 `image` 输入（直接写文件名）；
-        // 2. 任意图像输入的连线（如 MOSS 的 `reference_images.reference_0`），
-        //    解析到上游 LoadImage.image 后再注入。
-        let target_path = if class.contains("LoadImage") && lower_input == "image" {
-            path.to_string()
-        } else if lower_input.contains("image") {
-            let Some(pair) = value_at_path.as_array() else {
-                return Err(format!(
-                    "taskContract.inputs.`{name}`.nodePath `{path}` must point at a LoadImage.image input or an image link"
-                ));
-            };
-            if pair.len() != 2 || pair[1].as_u64().is_none() {
-                return Err(format!("taskContract.inputs.`{name}`.nodePath `{path}` is not an image link"));
-            }
-            let Some(upstream_id) = pair.first().and_then(Value::as_str) else {
-                return Err(format!(
-                    "taskContract.inputs.`{name}`.nodePath `{path}` is not a node link"
-                ));
-            };
-            let upstream_class = graph
-                .get(upstream_id)
-                .and_then(|node| node.get("class_type"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if !upstream_class.contains("LoadImage") {
-                return Err(format!(
-                    "taskContract.inputs.`{name}`.nodePath `{path}` links to node {upstream_id} ({upstream_class}), not a LoadImage node"
-                ));
-            }
-            let upstream_path = format!("{upstream_id}.image");
-            if read_path(graph, &upstream_path).is_none() {
-                return Err(format!(
-                    "taskContract.inputs.`{name}`.nodePath `{path}` resolves to `{upstream_path}`, which does not exist"
-                ));
-            }
-            upstream_path
+        }
+        let node = &graph[&node_id];
+        let class = node["class_type"].as_str().unwrap_or_default();
+        // 只解析真实扁平输入。read_path 的嵌套对象回退不用于授予上传权限。
+        let target_path = if image_input(node, &input_name, info) {
+            path.to_owned()
         } else {
-            return Err(format!(
-                "taskContract.inputs.`{name}`.nodePath must target an image input (LoadImage.image or the image link named by this slot)"
-            ));
+            linked_image_target(graph, info, class, &input_name, &node["inputs"][&input_name])
+                .ok_or_else(|| format!(
+                    "taskContract.inputs.`{name}`.nodePath `{path}` is not a LoadImage input or a confirmed image upload; check object_info and the selected outputs"
+                ))?
         };
-        if !read_path(graph, &target_path).is_some_and(Value::is_string) {
-            return Err(format!("taskContract.inputs.`{name}` must resolve to a writable image filename"));
+        let role = entry.get("role");
+        if (role.is_some() || !builtin_image_target(graph, &target_path))
+            && role
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            return Err(format!(
+                "taskContract.inputs.`{name}` requires an explicit image role"
+            ));
         }
         let canonical = normalize_path(&target_path);
         if let Some(previous) = used.insert(canonical, name.clone()) {
@@ -858,8 +973,87 @@ pub fn is_link_target(graph: &Value, path: &str) -> bool {
     read_path(graph, path).and_then(super::profile::link_source).is_some()
 }
 
+/// 旧模板仅对内置加载器保留无角色映射；新控件不能借用这个例外。
+pub fn builtin_image_target(graph: &Value, path: &str) -> bool {
+    split_node_input(path)
+        .is_some_and(|(id, name)| name == "image" && image_input(&graph[&id], &name, None))
+}
+
+/// 校验声明本身，供裁剪前的批量校验和裁剪后的实际执行共用。
+pub(crate) fn task_image_slots(
+    graph: &Value,
+    info: Option<&Value>,
+    task: Option<&Value>,
+) -> std::result::Result<HashMap<String, Vec<String>>, String> {
+    let inputs = task.and_then(|t| t.get("inputs"));
+    if inputs.is_some_and(|v| !v.is_object()) {
+        return Err("taskContract.inputs must be an object".into());
+    }
+    if inputs
+        .and_then(Value::as_object)
+        .is_some_and(|fields| fields.keys().any(|name| name.starts_with("image_")))
+    {
+        return Err("taskContract.inputs uses image, image2, ...; do not use image_N".into());
+    }
+    let slots = declared_image_slot_map_with_info(inputs, graph, info)?;
+    let profile = task.and_then(|t| t.get("profile")).is_some();
+    for index in 1..=slots.len() {
+        let name = if index == 1 {
+            "image".to_owned()
+        } else {
+            format!("image{index}")
+        };
+        if !slots.contains_key(&name)
+            || (profile
+                && inputs
+                    .and_then(|i| i.get(&name))
+                    .and_then(|entry| entry.get("role"))
+                    .and_then(Value::as_str)
+                    .is_none_or(|s| s.trim().is_empty()))
+        {
+            return Err(format!("taskContract.inputs requires contiguous image slots with role and nodePath; check `{name}`"));
+        }
+    }
+    if profile
+        && slots.is_empty()
+        && matches!(
+            task.and_then(|t| t.get("operation"))
+                .and_then(Value::as_str),
+            Some("upscale" | "process" | "edit" | "i2i")
+        )
+    {
+        return Err(
+            "image profiles require taskContract.inputs.image with role and nodePath".into(),
+        );
+    }
+    Ok(slots)
+}
+
+/// 新预设必须覆盖所有可达上传输入，不能留下模板图。此检查不得在完整原图上做。
+pub(super) fn scoped_image_slots(
+    graph: &Value,
+    info: Option<&Value>,
+    task: Option<&Value>,
+) -> std::result::Result<HashMap<String, Vec<String>>, String> {
+    let slots = task_image_slots(graph, info, task)?;
+    if task.and_then(|t| t.get("profile")).is_some() {
+        let bound: std::collections::HashSet<_> = slots
+            .values()
+            .flatten()
+            .map(|p| normalize_path(p))
+            .collect();
+        if image_input_paths(graph, info)
+            .iter()
+            .any(|path| !bound.contains(&normalize_path(path)))
+        {
+            return Err("taskContract.inputs requires an explicit role and nodePath for every reachable image".into());
+        }
+    }
+    Ok(slots)
+}
+
 /// 点号键 → `(节点 id, 输入名)`；`5.image` 与 `5.inputs.image` 归一为同一输入。
-fn split_node_input(path: &str) -> Option<(String, String)> {
+pub(super) fn split_node_input(path: &str) -> Option<(String, String)> {
     let parts: Vec<&str> = path
         .split('.')
         .filter(|part| !part.trim().is_empty())
@@ -1027,10 +1221,7 @@ pub fn input_bounds(object_info: Option<&Value>, graph: &Value, path: &str) -> O
         .get(&node_id)
         .and_then(|node| node.get("class_type"))
         .and_then(Value::as_str)?;
-    let input = info.get(class_type).and_then(|node| node.get("input"))?;
-    let declaration = ["required", "optional"]
-        .iter()
-        .find_map(|section| input.get(*section)?.get(&input_name))?;
+    let declaration = input_declaration(Some(info), class_type, &input_name)?;
     // ComfyUI 的声明是 `[<type-or-options>, {options}]`；旧式 COMBO 把选项放第一位。
     let declaration = declaration.as_array()?;
     let mut bounds = InputBounds {
@@ -1072,6 +1263,10 @@ pub fn input_bounds(object_info: Option<&Value>, graph: &Value, path: &str) -> O
         if bounds.options.is_none() && !bounds.options_unknown && config.contains_key("options") {
             apply_combo_parse(&mut bounds, config.get("options"));
         }
+    }
+    // 上传控件的旧式 COMBO 在技术上仍只接受文件名字符串。跳过过期枚举不跳过类型。
+    if image_input(&graph[&node_id], &input_name, Some(info)) {
+        bounds.scalar = Some(crate::comfyui::policy::ScalarKind::String);
     }
     // 声明明确是枚举，却一个选项也没解析出来：标记为 Unknown，
     // 不能伪装成本机「空清单」。
@@ -1304,7 +1499,7 @@ pub fn scan_model_files(graph: &Value, object_info: &Value) -> ModelFileScan {
             continue;
         };
         for (name, value) in inputs {
-            if skip_model_input_check(class, name) {
+            if skip_model_input_check(class, name) || image_input(node, name, Some(object_info)) {
                 continue;
             }
             let Some(text) = value.as_str() else {
@@ -1365,7 +1560,7 @@ pub fn invalid_option_values(graph: &Value, object_info: &Value) -> Vec<String> 
             continue;
         };
         for (name, value) in inputs {
-            if skip_model_input_check(class, name) {
+            if skip_model_input_check(class, name) || image_input(node, name, Some(object_info)) {
                 continue;
             }
             let Some(text) = value.as_str() else {

@@ -15,6 +15,7 @@ export type ImageLibraryRecord = {
   albumId: string | null;
   profileLabel?: string | null;
   profileRevision?: number | null;
+  hasWorkflowSnapshot?: boolean;
   /** 媒体类型：image | video | audio */
   mediaKind?: string;
   /** 来源类型：mcp_imagegen | native_imagegen | code_interpreter | imported | chat_upload */

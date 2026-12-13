@@ -256,9 +256,15 @@ export const DrawingHistorySection = memo(function DrawingHistorySection({
                         : undefined
                     }
                   >
-                    {record.profileRevision != null ||
-                    record.snapshotId ||
+                    {record.hasWorkflowSnapshot === false &&
                     record.provider?.toLowerCase() === "comfyui" ? (
+                      <small title={drawingText(locale, "noSnapshot")}>
+                        {drawingText(locale, "imageOnly")}
+                      </small>
+                    ) : record.hasWorkflowSnapshot ||
+                      record.profileRevision != null ||
+                      record.snapshotId ||
+                      record.provider?.toLowerCase() === "comfyui" ? (
                       <div className="drawing-run-actions">
                         <button
                           type="button"

@@ -57,6 +57,13 @@ import {
   ProfileModal,
 } from "./imagegenSettings/WorkflowProfileEditor";
 import { profileText } from "./imagegenSettings/profileMessages";
+import { profileExecutionKey } from "./imagegenSettings/profileRevision";
+import {
+  cloneAppSettings,
+  samplingConflict,
+  samplingFields,
+  grantsSampling,
+} from "./imagegenSettings/profileSampling";
 import {
   profileKey,
   readParamMap,
@@ -438,7 +445,10 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
   const profileMessage = profileText(locale);
   // 只记录本次编辑中明确应用过的版本。高级 JSON 不能为自身背书。
   const [reviewedProfiles, setReviewedProfiles] = useState(
-    new Map<string, { item: ImageGenModelItem; key: string }>(),
+    new Map<
+      string,
+      { item: ImageGenModelItem; key: string; execution: string }
+    >(),
   );
   const [observedHashes, setObservedHashes] = useState(
     new Map<string, string>(),
@@ -1893,6 +1903,7 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
               item.id,
               {
                 item,
+                execution: profileExecutionKey(item, channel),
                 key: profileKey(
                   item,
                   item.workflow?.trim() ||
@@ -2134,11 +2145,27 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
       comfyEndpointKey(draft?.baseUrl),
       draft ?? undefined,
     );
+  // 高级文本已写进当前草稿，不能拿它为自己授权。老应用从原渠道读取已有声明。
+  const reviewedItem = (item: ImageGenModelItem) =>
+    reviewedProfiles.get(item.id)?.item ??
+    channels
+      .find((c) => c.id === draft?.id)
+      ?.models?.find((m) => m.id === item.id);
   const profileProblem = (item: ImageGenModelItem) => {
     if (!validProfileShape(item.taskContract))
       return profileMessage("invalidJson");
     const profile = item.taskContract?.profile;
     const review = reviewedProfiles.get(item.id);
+    const map = readParamMap(comfyItemParamMap(item));
+    if (!map) return profileMessage("invalidJson");
+    const before = reviewedItem(item);
+    if (
+      samplingConflict(map, item.agentControls) !== undefined ||
+      samplingFields.some(
+        (name) => grantsSampling(item, name) && !grantsSampling(before, name),
+      )
+    )
+      return profileMessage("samplingError");
     if (!profile && !review) return "";
     const hash = observedHashes.get(comfyItemWorkflow(item));
     if (hash && hash !== profile?.workflowHash)
@@ -2180,7 +2207,11 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
     }
     setLaunch(null);
     setReviewedProfiles((prev) =>
-      new Map(prev).set(next.id, { item: next, key: reviewKey(next) }),
+      new Map(prev).set(next.id, {
+        item: next,
+        key: reviewKey(next),
+        execution: profileExecutionKey(next, draft),
+      }),
     );
     setObservedHashes((prev) =>
       new Map(prev).set(comfyItemWorkflow(next), graph.workflowHash),
@@ -2860,6 +2891,12 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
     );
     const cloned: ImageGenChannelValue = {
       ...channel,
+      ...(channel.provider === "comfyui" && channel.models?.length
+        ? {
+            models: channel.models.map(cloneAppSettings),
+            paramsSchema: undefined,
+          }
+        : {}),
       id: generateChannelId(channel.provider, channels.length),
       name: nextName,
       // 复制后默认未启用，避免多个渠道同时启用造成混淆。
@@ -4149,6 +4186,35 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
                       ])}
                       item={activeModelItem}
                       models={currentModelList}
+                      directory={
+                        comfyLoadedAt === comfyBaseUrl()
+                          ? [
+                              ...comfyModelChoices.map((choice) => choice.id),
+                              ...channels
+                                .filter((c) => c.id !== draft.id)
+                                .flatMap((c) =>
+                                  normalizeModelList(c).map((m) => m.model),
+                                ),
+                            ]
+                          : undefined
+                      }
+                      prepareDirectory={() => refreshComfyWorkflows()}
+                      reviewed={
+                        reviewedItem(activeModelItem) ?? {
+                          id: activeModelItem.id,
+                          model: activeModelItem.model,
+                        }
+                      }
+                      revisionContext={
+                        reviewedProfiles.has(activeModelItem.id)
+                          ? {
+                              baseline: reviewedProfiles.get(
+                                activeModelItem.id,
+                              )!.execution,
+                              channel: draft,
+                            }
+                          : undefined
+                      }
                       endpoint={comfyEndpointKey(draft.baseUrl)}
                       workflow={comfyItemWorkflow(activeModelItem)}
                       paramMap={comfyItemParamMap(activeModelItem)}

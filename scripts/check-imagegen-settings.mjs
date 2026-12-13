@@ -22,6 +22,9 @@ const modules = [
   "sidebar/imagegenSettings/workflowProfile",
   "sidebar/imagegenSettings/appDraft",
   "sidebar/imagegenSettings/profileBindings",
+  "sidebar/imagegenSettings/profileRevision",
+  "sidebar/imagegenSettings/profileSampling",
+  "sidebar/imagegenSettings/profileValues",
   "mainContent/chatMessages/hooks/toolCorrection",
   "rightPanel/modelCapabilities",
 ].map((name) => `../src/renderer/components/${name}.ts`);
@@ -85,6 +88,14 @@ const {
   recommendsAngle,
   copyProfileItem,
   profileKey,
+  profileExecutionKey,
+  samplingDiscovery,
+  samplingConflict,
+  samplingChoices,
+  safeNumbers,
+  valueTree,
+  treeValue,
+  templateAt,
   startProfile,
   readProfileGraph,
   readParamMap,
@@ -602,7 +613,9 @@ check("默认值必须通过最终实时契约的 exposure、落点和范围校�
   assert.equal(verify({}), undefined);
   for (const patch of [
     { exposed: false },
+    { exposed: false, agentWritable: true },
     { exposure: "locked" },
+    { exposure: "locked", agentWritable: true },
     { mapsTo: [] },
     { schema: { maximum: 0.3 } },
   ])
@@ -874,6 +887,382 @@ check("版本键按有效尺寸及能力，旧语法缺省与扩展字段保留�
     false,
   );
 });
+check(
+  "按物理路径保留当前草稿的角色与顺序，未知分支不借用，离开分支不落盘",
+  () => {
+    const mapping = readParamMap(configured.paramMap);
+    const d = startProfile(configured, mapping, graph);
+    d.references = [
+      { nodePath: "4.image", role: "control" },
+      { nodePath: "3.image", role: "mask" },
+    ];
+    const only3 = {
+      ...graph,
+      candidates: graph.candidates.filter((c) => c.path !== "4.image"),
+    };
+    const partial = scopeProfile(d, only3, mapping);
+    assert.deepEqual(partial.references, [d.references[1]]);
+    partial.references = [{ nodePath: "3.image", role: "reference" }];
+    const saved = buildProfile(
+      configured,
+      mapping,
+      partial,
+      only3,
+      configured.taskContract.profile,
+      "",
+    ).item;
+    assert.deepEqual(saved.taskContract.inputs, {
+      image: partial.references[0],
+    });
+    const other = scopeProfile(partial, staged, mapping);
+    assert.deepEqual(other.references, []);
+    assert.deepEqual(scopeProfile(other, graph, mapping).references, [
+      d.references[0],
+      partial.references[0],
+    ]);
+  },
+);
+check(
+  "删除保留锁与约束，原名可锁定重绑，不可顺手提权；恢复继承只移除 exposure",
+  () => {
+    const item = structuredClone(configured);
+    item.agentControls.strength.max = 10;
+    const compile = (source, patch) => {
+      const m = readParamMap(source.paramMap);
+      const d = startProfile(source, m, graph);
+      patch(d);
+      return buildProfile(source, m, d, graph, source.taskContract.profile, "");
+    };
+    const removed = compile(item, (d) => (d.rows = [])).item;
+    assert.deepEqual(removed.agentControls.strength, {
+      exposure: "locked",
+      max: 10,
+    });
+    const bind = (exposure) =>
+      compile(
+        removed,
+        (d) => (d.rows = [{ ...row, path: "2.count", value: "", exposure }]),
+      );
+    assert.ok(bind("advanced").error);
+    const rebound = bind("locked").item;
+    assert.deepEqual(
+      rebound.agentControls.strength,
+      removed.agentControls.strength,
+    );
+    const inherited = compile(rebound, (d) => {
+      d.standard.find((r) => r.name === "seed").exposure = "";
+      d.rows[0].exposure = "";
+    }).item;
+    assert.deepEqual(inherited.agentControls.strength, { max: 10 });
+    assert.deepEqual(inherited.agentControls.seed, { description: "keep" });
+  },
+);
+check(
+  "执行版本：无改动和纯展示不升，语义、外部参数或渠道回退变化升版，目录路由避让",
+  () => {
+    const profile = configured.taskContract.profile;
+    const m = readParamMap(configured.paramMap);
+    const revision = (patch, item = configured, context) => {
+      const d = startProfile(item, m, graph);
+      patch(d);
+      return buildProfile(item, m, d, graph, profile, "", false, context).item
+        .taskContract.profile.revision;
+    };
+    assert.equal(
+      revision(() => {}),
+      1,
+    );
+    assert.equal(
+      revision((d) => {
+        d.label = "Display";
+        d.rows[0].ui = {
+          label: "S",
+          hidden: false,
+          group: "G",
+          widget: "number",
+          step: 2,
+        };
+      }),
+      1,
+    );
+    for (const change of [
+      (d) => (d.rows[0].value = "0.6"),
+      (d) => (d.rows[0].ui.editable = true),
+      (d) => d.references.reverse(),
+      (d) => (d.outputs = []),
+      (d) => (d.imageSyntax = "angle"),
+      (d) => (d.operation = "i2i"),
+      (d) => (d.standard[0].path = "6.text"),
+    ])
+      assert.equal(revision(change), 2);
+    const baseline = profileExecutionKey(configured, { defaultSize: "1x1" });
+    assert.equal(
+      revision(() => {}, configured, {
+        baseline,
+        channel: { defaultSize: "2x2" },
+      }),
+      2,
+    );
+    const modified = structuredClone(configured);
+    modified.agentControls.strength.max = 3;
+    assert.equal(
+      revision(() => {}, modified, {
+        baseline,
+        channel: { defaultSize: "1x1" },
+      }),
+      2,
+    );
+    const copy = copyProfileItem(
+      configured,
+      [{ model: "WORKFLOW-2" }],
+      configured.workflow,
+      "id",
+      "Copy",
+      ["workflows/Workflow-3.json", "workflow-4.api.json", "workflow-5"],
+    );
+    assert.equal(copy.model, "workflow-6");
+  },
+);
+check(
+  "标准字段多目标按点击顺序保存，兼容旧关闭与自动，逐目标校验类型与冲突",
+  () => {
+    const d = stageDraft();
+    const steps = d.standard.find((r) => r.name === "steps");
+    steps.multiple = ["5.steps", "4.inputs.steps"];
+    steps.value = "25";
+    const saved = compileStage(d).item;
+    assert.deepEqual(readParamMap(saved.paramMap).steps, steps.multiple);
+    assert.equal(saved.taskContract.profile.defaults.steps, 25);
+    for (const paths of [
+      ["4.steps", "4.inputs.steps"],
+      ["4.steps", "4.scheduler"],
+      ["4.steps", "9.missing"],
+      ["4.steps", ""],
+    ]) {
+      steps.multiple = paths;
+      assert.equal(compileStage(d).error, "invalidPath");
+    }
+    steps.multiple = ["4.steps", "5.steps"];
+    d.standard.find((r) => r.name === "width").path = "5.steps";
+    assert.equal(compileStage(d).error, "invalidPath");
+    d.standard.find((r) => r.name === "width").path = "";
+    const raw = { legacy: ["5.inputs.steps"] };
+    assert.equal(
+      buildProfile(fresh, raw, d, staged, undefined, "").error,
+      "invalidPath",
+    );
+    steps.multiple = [];
+    steps.value = "";
+    assert.deepEqual(readParamMap(compileStage(d).item.paramMap).steps, []);
+    steps.multiple = undefined;
+    assert.equal(readParamMap(compileStage(d).item.paramMap).steps, undefined);
+  },
+);
+check(
+  "采样策略仅接受本应用明确勾选和同名落点，拒绝别名，撤回与复制保持锁定",
+  () => {
+    const d = stageDraft();
+    assert.equal(samplingDiscovery(d.sampling), undefined);
+    assert.equal(compileStage(d).item.agentControls, undefined);
+    d.sampling.scheduler.allowed = true;
+    assert.deepEqual(JSON.parse(samplingDiscovery(d.sampling)), {
+      scheduler: { exposure: "advanced" },
+    });
+    assert.equal(compileStage(d).error, "samplingError");
+    d.sampling.scheduler.paths = ["4.scheduler"];
+    const saved = compileStage(d).item;
+    assert.deepEqual(saved.agentControls, {
+      scheduler: { exposure: "advanced" },
+    });
+    const m = readParamMap(saved.paramMap);
+    assert.equal(m.scheduler, "4.scheduler");
+    assert.equal(samplingChoices(saved, m, fresh).scheduler.allowed, false);
+    const cloned = copyProfileItem(
+      saved,
+      [saved],
+      fresh.workflow,
+      "copy",
+      "Copy",
+    );
+    assert.equal(cloned.agentControls.scheduler.exposure, "locked");
+    assert.equal(saved.agentControls.scheduler.exposure, "advanced");
+    const edit = startProfile(saved, m, staged);
+    edit.sampling.scheduler.allowed = false;
+    assert.equal(
+      buildProfile(saved, m, edit, staged, saved.taskContract.profile, "").item
+        .agentControls.scheduler.exposure,
+      "locked",
+    );
+    for (const map of [
+      { alias: "4.inputs.scheduler" },
+      { scheduler: "4.sampler_name" },
+      { other: ["4.steps", "4.Sampler_Name"] },
+      { sampler: "4.scheduler" },
+    ])
+      assert.ok(samplingConflict(map));
+    assert.equal(
+      samplingConflict({ sampler_name: "4.inputs.sampler_name" }),
+      undefined,
+    );
+  },
+);
+check(
+  "结构化模板只取当前路径完整值；对象、嵌套数组、null、false、0、空串往返，拒绝重复和危险键",
+  () => {
+    const value = {
+      items: [{ count: 0, text: "", ok: false, box: [4, 5], other: null }],
+      extra: [],
+    };
+    const raw = contract([
+      input("meta", {
+        mapsTo: ["7.inputs.meta", "8.meta"],
+        templateValue: value,
+        example: { partial: true },
+        exampleTruncated: true,
+      }),
+    ]);
+    assert.deepEqual(templateAt(raw, "7.meta"), value);
+    assert.equal(templateAt(raw, "8.meta"), undefined);
+    assert.equal(
+      templateAt(contract([input("meta", { example: value })]), "1.value"),
+      undefined,
+    );
+    for (const v of [value, [value], {}, []]) {
+      const tree = valueTree(v);
+      assert.deepEqual(treeValue(tree), { value: v });
+      const g = {
+        ...staged,
+        candidates: [
+          ...staged.candidates,
+          {
+            nodeType: "Fixture",
+            path: "7.meta",
+            type: Array.isArray(v) ? "array" : "object",
+          },
+        ],
+      };
+      const d = stageDraft();
+      d.rows = [{ ...row, name: "meta", path: "7.meta", tree, value: "" }];
+      const saved = compileStage(d, g).item;
+      assert.deepEqual(saved.taskContract.profile.defaults.meta, v);
+      const m = readParamMap(saved.paramMap);
+      const reopened = startProfile(saved, m, g);
+      assert.deepEqual(JSON.parse(reopened.rows[0].value), v);
+      assert.equal(
+        buildProfile(saved, m, reopened, g, saved.taskContract.profile, "").item
+          .taskContract.profile.revision,
+        1,
+      );
+    }
+    const tree = valueTree({ a: 1, b: 2 });
+    for (const bad of ["a", "", "constructor", "prototype", "__proto__"]) {
+      tree.entries[1].key = bad;
+      assert.equal(treeValue(tree).error, "invalidKey");
+    }
+    assert.equal(valueTree(Array(513).fill(0)), undefined);
+  },
+);
+check(
+  "嵌套超安全整数拒绝视觉草稿、原文、模板、旧配置写回和高级 JSON，数字字符串不误判",
+  () => {
+    const g = {
+      ...staged,
+      candidates: [
+        ...staged.candidates,
+        { nodeType: "Fixture", path: "7.meta", type: "object" },
+      ],
+    };
+    const d = stageDraft();
+    for (const n of [
+      "9007199254740993",
+      "-9007199254740992",
+      "9.007199254740993e15",
+      "1e400",
+    ]) {
+      const raw = `{"nested":[${n}]}`;
+      const text = `{"profile":{"defaults":{"meta":${raw}}}}`;
+      const parsed = parseTaskContractJson(text);
+      assert.equal(parsed.ok, false);
+      assert.match(parsed.error, /安全/);
+      assert.equal(safeNumbers(JSON.parse(raw)), false);
+      assert.equal(safeNumbers({ nested: [n] }), true);
+      d.rows = [{ ...row, name: "meta", path: "7.meta", value: raw }];
+      assert.equal(compileStage(d, g).error, "unsafeNumber");
+      const tree = valueTree({ amount: 1 });
+      tree.entries[0].child.text = n;
+      assert.equal(treeValue(tree).error, "unsafeNumber");
+      d.rows[0].tree = tree;
+      assert.equal(compileStage(d, g).error, "unsafeNumber");
+      const model = { ...configured, taskContract: JSON.parse(text) };
+      assert.throws(
+        () =>
+          toImageGenSettingsJson({
+            ...form,
+            channels: [{ ...channel, models: [model] }],
+          }),
+        /安全/,
+      );
+    }
+    assert.ok(
+      parseTaskContractJson(
+        '{"profile":{"defaults":{"meta":[9007199254740991,"9007199254740993"]}}}',
+      ).ok,
+    );
+  },
+);
+check("执行计划仅认顶层有效数据，旧版、无效计数和错误输出类型可降级", () => {
+  const plan = { activeNodeCount: 5, totalNodeCount: 8, outputNodeIds: ["9"] };
+  const read = (executionPlan) =>
+    readProfileGraph(JSON.stringify({ ...graph, executionPlan }));
+  assert.deepEqual(read(plan).executionPlan, plan);
+  for (const invalid of [
+    undefined,
+    null,
+    {},
+    { ...plan, totalNodeCount: 2 },
+    { ...plan, activeNodeCount: -1 },
+    { ...plan, outputNodeIds: [9] },
+    { ...plan, activeNodeCount: 1.5 },
+  ])
+    assert.deepEqual(read(invalid), graph);
+});
+check(
+  "旧版显式采样授权与约束保留；新增授权须确认可用落点，快照不舍入 u64",
+  () => {
+    const legacy = structuredClone(configured);
+    legacy.agentControls.sampler_name = {
+      exposure: "advanced",
+      options: ["euler"],
+      description: "legacy",
+    };
+    const mapping = readParamMap(legacy.paramMap);
+    const draft = startProfile(legacy, mapping, graph);
+    const oldGraph = {
+      ...graph,
+      candidates: graph.candidates.filter((c) => c.path !== "5.sampler_name"),
+    };
+    const compile = () =>
+      buildProfile(
+        legacy,
+        mapping,
+        draft,
+        oldGraph,
+        legacy.taskContract.profile,
+        "",
+      );
+    assert.deepEqual(compile().item.agentControls, legacy.agentControls);
+    draft.sampling = samplingChoices(legacy, mapping, configured);
+    assert.equal(compile().item.agentControls.sampler_name.exposure, "locked");
+    draft.sampling.sampler_name.allowed = true;
+    assert.equal(compile().error, "samplingError");
+    const snapshot = withContractReadiness(
+      '{"inputs":[{"templateValue":[18446744073709551615]}]}',
+      { ready: true },
+    );
+    assert.match(snapshot, /18446744073709551615/);
+    assert.equal(JSON.parse(snapshot).readiness.ready, true);
+  },
+);
 // 失败的创建请求不能被纠错自动改成替换全部渠道，读请求也不能升级为写入。
 let proposals = 0;
 const correction = (action) =>

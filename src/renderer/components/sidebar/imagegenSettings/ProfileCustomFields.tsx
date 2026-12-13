@@ -2,6 +2,7 @@ import { useI18n } from "../../../i18n";
 import { profileText } from "./profileMessages";
 import { FieldPermissions, type ProfileSectionProps } from "./ProfileRoles";
 import { stage } from "./profileBindings";
+import { StructuredDefault } from "./StructuredDefault";
 import {
   acceptsDefault,
   isSpecial,
@@ -31,7 +32,8 @@ export function ProfileCustomFields({
   form,
   graph,
   update,
-}: ProfileSectionProps) {
+  loadTemplate,
+}: ProfileSectionProps & { loadTemplate: (row: ProfileRow) => void }) {
   const t = profileText(useI18n().locale);
   const options = useCandidateOptions();
   const inputs = graph.candidates.filter(
@@ -114,6 +116,7 @@ export function ProfileCustomFields({
                     exposure: "locked",
                     value: "",
                     explicitEmpty: false,
+                    tree: undefined,
                     ui: {
                       ...row.ui,
                       editable: undefined,
@@ -183,7 +186,13 @@ export function ProfileCustomFields({
               </label>
             )}
             {structured ? (
-              <small>{t("advancedOnly")}</small>
+              <StructuredDefault
+                row={row}
+                type={c?.type === "array" ? "array" : "object"}
+                disabled={!allowed}
+                load={() => loadTemplate(row)}
+                change={change}
+              />
             ) : (
               <label>
                 {t("value")}

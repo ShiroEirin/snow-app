@@ -19,6 +19,8 @@ use crate::comfyui::validate::{format_problems, validate_graph, Problem};
 use crate::comfyui::workflow;
 use tokio_util::sync::CancellationToken;
 
+#[path = "comfy_outputs.rs"]
+mod outputs;
 #[path = "comfy_receipt.rs"]
 mod receipt;
 #[path = "comfy_write_guard.rs"]
@@ -199,6 +201,12 @@ impl ImageGenService {
             object_info_text.as_deref(),
         )
         .await?;
+        // 本地库解析器返回绝对路径，不可投影到参数或预览。
+        let workflow_source = match workflow_source.as_str() {
+            "inline JSON" => "inline JSON",
+            other if other.starts_with("ComfyUI canvas workflows/") => "ComfyUI canvas",
+            _ => "ComfyUI workflow library",
+        };
 
         let requests = n.max(1);
         if args
@@ -212,11 +220,15 @@ impl ImageGenService {
         if seed.is_some_and(|s| s.checked_add((requests - 1) as u64).is_none()) {
             return Err(profile_runtime::invalid("batch seed would overflow"));
         }
-        let mut execution = profile_runtime::Execution::resolve(
+        let info = object_info_text
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<Value>(text).ok());
+        let mut execution = profile_runtime::Execution::resolve_with_info(
             args,
             model_item.as_ref(),
             &template,
             (0..requests).map(|index| images.get(index).map_or(0, |group| group.len())),
+            info.as_ref(),
         )?;
 
         // --- 2. 语义名映射：显式配置优先；留空则由工作流图运行时推导 ---
@@ -233,9 +245,6 @@ impl ImageGenService {
         // 自动推导打底 + 用户显式覆盖逐项合并：只写 `{"negative": []}` 的渠道
         // 不该因此丢掉 prompt / seed / width / height 的自动映射。
         let derived = {
-            let info = object_info_text
-                .as_deref()
-                .and_then(|text| serde_json::from_str::<Value>(text).ok());
             let scope = execution.scope(&template, info.as_ref())?;
             crate::comfyui::convert::scoped_param_map(&scope)
         };
@@ -273,16 +282,27 @@ impl ImageGenService {
         let derived_for_locks = derived.clone();
         let agent = model_item.as_ref().and_then(|m| m.agent_controls.as_ref());
         let task = model_item.as_ref().and_then(|m| m.task_contract.as_ref());
-        // 权限来源只取宿主分派；MCP 参数不能选择人类策略。
-        let workbench_policy = if workbench {
+        // 工作台、快照指纹和固定默认值复用同一份在线推断；Agent 执行绝不借用人类授权。
+        let has_profile = task.and_then(|t| t.get("profile")).is_some();
+        let workbench_policy = if workbench || has_profile {
             Some(
-                crate::comfyui::effective::workbench_controls(&template, &overrides, agent, task)
-                    .map_err(profile_runtime::invalid)?,
+                crate::comfyui::effective::workbench_controls_with_info(
+                    &template,
+                    &overrides,
+                    agent,
+                    task,
+                    info.as_ref(),
+                )
+                .map_err(profile_runtime::invalid)?,
             )
         } else {
             None
         };
-        let controls = workbench_policy.as_ref().or(agent);
+        let controls = if workbench {
+            workbench_policy.as_ref()
+        } else {
+            agent
+        };
         let policy = ControlPolicy::from_json(controls).map_err(profile_runtime::invalid)?;
         let param_map = workflow::merge_param_map(derived, overrides.clone());
         // 有效尺寸来源：请求 / 模型默认 / 渠道默认 > 模板自带尺寸 > 1024 兜底。
@@ -505,13 +525,10 @@ impl ImageGenService {
         };
         let execution_hash = conditions.check(args)?;
         // 本地快照另存同一配置在工作台入口的指纹，不向工具开放切换执行来源的能力。
-        let workbench_hash = if !workbench && task.and_then(|t| t.get("profile")).is_some() {
-            let local =
-                crate::comfyui::effective::workbench_controls(&template, &overrides, agent, task)
-                    .map_err(profile_runtime::invalid)?;
+        let workbench_hash = if !workbench && has_profile {
             receipt::Conditions {
                 workbench: true,
-                controls: Some(&local),
+                controls: workbench_policy.as_ref(),
                 ..conditions
             }
             .fingerprint()?
@@ -520,18 +537,16 @@ impl ImageGenService {
         };
         let sources = execution.params(args, &param_map, &derived_for_locks)?;
         let mut visible_params = sources.explicit;
+        let effective =
+            crate::comfyui::effective::resolve(&template, info.as_ref(), &overrides, agent, task);
+        // 元数据解析失败时保守隐藏变体动作，不额外阻断旧版工作流执行。
+        let history_controls = effective
+            .as_ref()
+            .ok()
+            .map(receipt::HistoryControls::from_agent)
+            .unwrap_or_default();
         if !sources.defaults.is_empty() {
-            let info = object_info_text
-                .as_deref()
-                .and_then(|text| serde_json::from_str::<Value>(text).ok());
-            let effective = crate::comfyui::effective::resolve(
-                &template,
-                info.as_ref(),
-                &overrides,
-                agent,
-                task,
-            )
-            .map_err(profile_runtime::invalid)?;
+            let effective = effective.map_err(profile_runtime::invalid)?;
             for (name, value) in sources.defaults {
                 let field = effective
                     .contract
@@ -559,15 +574,10 @@ impl ImageGenService {
             }
             if !execution.fixed_defaults.is_empty() {
                 // 另一端的策略只校验配置里保存且没有被覆盖的值，绝不交给调用方。
-                let local;
                 let alternate = if workbench {
                     agent
                 } else {
-                    local = crate::comfyui::effective::workbench_controls(
-                        &template, &overrides, agent, task,
-                    )
-                    .map_err(profile_runtime::invalid)?;
-                    Some(&local)
+                    workbench_policy.as_ref()
                 };
                 let author =
                     ControlPolicy::from_json(alternate).map_err(profile_runtime::invalid)?;
@@ -602,6 +612,7 @@ impl ImageGenService {
                 .map_err(|_| profile_runtime::invalid("invalid profile defaults"))?;
             }
         }
+        drop(info);
         let extra_params = (!visible_params.is_empty()).then_some(&visible_params);
         // 用户停止时由调用层注册的取消令牌 id（见 call.rs）。
         let cancel_id = args
@@ -621,7 +632,7 @@ impl ImageGenService {
             .as_deref()
             .and_then(crate::api::cancel::get_tool_execution_token);
         let mut content: Vec<Value> = Vec::new();
-        let mut last_error: Option<String> = None;
+        let mut validation_error = None;
         let mut cancelled = false;
         let mut receipt = RunReceipt::default();
         // Agent 显式传入的值（只记录显式项）：结果卡片用它和提交图做对照。
@@ -644,23 +655,20 @@ impl ImageGenService {
         // 旧顶层摘要保留首个成功请求，全批次在 requestSummaries。
         let mut summary: Option<ComfyRequestSummary> = None;
         // 请求索引不能随失败项压缩；只保存成功且已入库的应用预设，不触碰旧渠道。
-        let snapshot_enabled = model_item
-            .as_ref()
-            .and_then(|m| m.task_contract.as_ref())
-            .and_then(|t| t.get("profile"))
-            .is_some();
+        let snapshot_enabled = has_profile;
         let mut snapshot_requests = vec![Value::Null; requests];
         let mut snapshot_available = snapshot_enabled;
         let mut remaining = 86 * 1024 * 1024usize; // 约 64 MiB 图片转为 base64 的上限
 
         for index in 0..requests {
             receipt.request_index = index;
-            receipt.cleanup = CleanupOutcome::NotSubmitted;
-            // 已取消：不要继续提交剩余的 n 个请求。
+            // 不覆盖上一条取消清理的真实结果，也不再提交剩余请求。
             if user_cancelled(cancel_token.as_ref(), runtime_cancel_token.as_ref()) {
                 cancelled = true;
-                break;
+                receipt.missing(None, None, "cancelled before submission");
+                continue;
             }
+            receipt.cleanup = CleanupOutcome::NotSubmitted;
             let prompt = prompts
                 .get(index)
                 .copied()
@@ -704,7 +712,18 @@ impl ImageGenService {
             .await
             {
                 Ok((mut blocks, mut request_notes, request_summary)) => {
-                    receipt.record_outputs(index, &request_summary.outputs);
+                    // 同一请求只入库一次，缺项不能改变后续图片的原始 outputIndex。
+                    let before = content.len();
+                    let _ = crate::storage::persist_generated_images(
+                        prompt,
+                        model,
+                        "comfyui",
+                        &mut blocks,
+                    );
+                    receipt.append_stored(&mut content, blocks, &request_summary.outputs);
+                    if content.len() == before {
+                        continue;
+                    }
                     if snapshot_available {
                         let bytes: usize =
                             request_images.iter().map(|image| image.data.len()).sum();
@@ -732,69 +751,67 @@ impl ImageGenService {
                             snapshot_requests.clear();
                         }
                     }
-                    // 一次请求可能有多个输出。入库必须用本次提示词，而非整个批次的第一条。
-                    let _ = crate::storage::persist_generated_images(
-                        prompt,
-                        model,
-                        "comfyui",
-                        &mut blocks,
-                    );
-                    content.extend(blocks);
                     notes.append(&mut request_notes);
                     if summary.is_none() {
                         summary = Some(request_summary);
                     }
                 }
                 Err(error) => {
-                    if error.status == Status::InvalidArg
-                        && content.is_empty()
-                        && !user_cancelled(cancel_token.as_ref(), runtime_cancel_token.as_ref())
-                    {
-                        return Err(error);
-                    }
-                    // reason 而非 Display，避免把 "GenericFailure, " 状态前缀拼进用户可见文本。
-                    let message = error.reason.clone();
-                    eprintln!(
-                        "[imagegen] ComfyUI request {}/{requests} failed: {message}",
-                        index + 1
-                    );
-                    last_error = Some(message.clone());
-                    // 只有「取消导致的失败」才把 cleanup 归属到本次取消；
-                    // 普通错误不能留下可能被后续取消误用的详情。
-                    if user_cancelled(cancel_token.as_ref(), runtime_cancel_token.as_ref()) {
-                        cancelled = true;
-                        break;
-                    }
+                    let stopped =
+                        user_cancelled(cancel_token.as_ref(), runtime_cancel_token.as_ref());
+                    cancelled |= stopped;
+                    let reason = if stopped {
+                        "request cancelled"
+                    } else if error.status == Status::InvalidArg {
+                        validation_error.get_or_insert(error);
+                        "request validation failed"
+                    } else if receipt.cleanup == CleanupOutcome::NotSubmitted {
+                        "request failed before submission"
+                    } else {
+                        "ComfyUI request failed"
+                    };
+                    receipt.request_failed(reason);
                 }
             }
         }
         cancelled |= user_cancelled(cancel_token.as_ref(), runtime_cancel_token.as_ref());
 
-        // --- 3. 汇总：至少一张图才算成功（取消是例外） ---
-        let generated = content.len();
-        if generated == 0 && !cancelled {
-            return Err(generic_error(format!(
-                "ComfyUI generation returned no images.{}",
-                last_error
-                    .map(|error| format!(" Last error: {error}"))
-                    .unwrap_or_default()
-            )));
+        // 保留提交前的参数校验语义；已提交的任务不能丢失回执。
+        if !cancelled && receipt.requests.is_empty() {
+            if let Some(error) = validation_error {
+                return Err(error);
+            }
         }
-        let mut result = finish_image_result(
-            prompts.first().copied().unwrap_or_default(),
-            model,
-            "comfyui",
-            generated,
-            content,
-            Vec::new(),
-        );
-        result["channelId"] = json!(channel_config.id.trim());
+        let generated = content.len();
+        let mut result = json!({
+            "model":model, "provider":"comfyui", "channelId":channel_config.id.trim(),
+            "imageCount":generated, "executionHash":execution_hash,
+        });
+        result["content"] = Value::Array(content);
         execution.annotate(&mut result);
-        result["executionHash"] = json!(execution_hash);
-        result["promptIds"] = json!(receipt.prompt_ids);
-        result["artifacts"] = Value::Array(receipt.artifacts);
-        result["requestSummaries"] = Value::Array(receipt.requests);
-        if snapshot_enabled && generated > 0 {
+        // 参考图按单组角色计数，复用同一组生成多张图不能重复累加。
+        history_controls.annotate(
+            &mut result,
+            execution.slots.len().max(image_count),
+            summary
+                .as_mut()
+                .map(|s| std::mem::take(&mut s.stage_values))
+                .unwrap_or_default(),
+        );
+        receipt.finish(&mut result, generated, cancelled);
+        if generated == 0 {
+            return Ok(result);
+        }
+        // 首项可能失败，顶层提示词与参数均取第一张实际入库的图片。
+        let first = result["artifacts"][0]["requestIndex"]
+            .as_u64()
+            .unwrap_or_default() as usize;
+        result["prompt"] = json!(prompts
+            .get(first)
+            .or_else(|| prompts.first())
+            .copied()
+            .unwrap_or_default());
+        if snapshot_enabled {
             // 只投影版本、图和输入。切勿将原图、参考资产或渠道配置混入工具回执。
             let mut snapshot = json!({
                 "channelId":result["channelId"],"model":result["model"],
@@ -820,20 +837,12 @@ impl ImageGenService {
                 "could not save the workflow profile metadata to the image library".to_owned(),
             );
         }
-        if cancelled {
-            result["status"] = json!("cancelled");
-            result["cleanupOutcome"] = json!(receipt.cleanup.code());
-            let detail = receipt.cleanup.as_str();
-            result["contentPreview"] = json!(format!(
-                "Image generation cancelled after {generated} image(s). {detail}"
-            ));
-        }
         // 请求 vs 提交：effective / applied 全部从注入后的图读取，requested 只
         // 记录显式传入的值；不一致项由 paramDiff 并排展示。
         if let Some(summary) = summary {
             let mut effective = summary.effective;
             if let Some(map) = effective.as_object_mut() {
-                map.insert("workflow".to_string(), json!(workflow_source.clone()));
+                map.insert("workflow".to_string(), json!(workflow_source));
             }
             result["effectiveParams"] = effective;
             result["requestedParams"] = summary.requested;
@@ -1156,12 +1165,13 @@ fn ensure_explicit_write_applied(
 /// 只记录调用方**显式**给出的值。两者不一致时由 `diff` 并排呈现，而不是把
 /// 没写进图的参数标成「生效」。
 struct ComfyRequestSummary {
+    stage_values: serde_json::Map<String, Value>,
     effective: Value,
     requested: Value,
     applied: Vec<Value>,
     diff: Vec<Value>,
     reference_slots: Vec<Value>,
-    outputs: Vec<workflow::OutputImage>,
+    outputs: Vec<outputs::IndexedOutput>,
 }
 
 /// 单个请求：构建图 → 预检 → 上传参考图 → 提交 → 轮询 → 取图。
@@ -1320,7 +1330,13 @@ async fn run_comfyui_request(
     // 提交前识别输出家族：只有确认是图片输出才允许走 imagegen 结果管线。
     // `taskContract` 只能为「完全无法识别」放行；已知视频/音频/混合输出绝不能
     // 因为声明 adapter=image 而绕过（结构化状态，不靠错误文本判断）。
-    let node_ids = execution.map(|e| e.node_ids.as_slice()).unwrap_or_default();
+    // 提交、预检和收图都认同一组终点。旧模板未显式选择时仍执行原图、按原规则回退预览。
+    let explicit_nodes = execution.map(|e| e.node_ids.as_slice()).unwrap_or_default();
+    let node_ids = if explicit_nodes.is_empty() && scope.has_profile {
+        scope.output_node_ids.as_slice()
+    } else {
+        explicit_nodes
+    };
     let output_graph = if node_ids.is_empty() {
         template
     } else {
@@ -1338,14 +1354,25 @@ async fn run_comfyui_request(
             return Err(Error::new(napi::Status::InvalidArg, issue.message()));
         }
     }
-    // 多参考图角色不明时拒绝：不能按节点 ID 顺序猜 base / mask / control。
-    workflow::ensure_reference_roles(
-        &scope.graph,
-        explicit_image_slots,
-        request_images.len(),
-        execution.and_then(|e| e.inputs),
-    )
-    .map_err(|message| Error::new(napi::Status::InvalidArg, message))?;
+    // 新预设在上传前按同一作用域核对在线加载器和角色。旧绑定沿用原角色约定。
+    if scope.has_profile {
+        scope
+            .ensure_image_targets(
+                param_map,
+                object_info.as_ref(),
+                explicit_image_slots,
+                request_images.len(),
+            )
+            .map_err(profile_runtime::invalid)?;
+    } else {
+        workflow::ensure_reference_roles(
+            &scope.graph,
+            explicit_image_slots,
+            request_images.len(),
+            execution.and_then(|e| e.inputs),
+        )
+        .map_err(profile_runtime::invalid)?;
+    }
     // 预检、注入和 /prompt 使用同一张图；显式选择输出时不执行其他终点分支。
     // 调用方所有显式写入已通过原策略。仅构图时合入已单独验证的固定值；
     // 它们不属于 requested/applied/diff，也不能影响上传和后续权限判定。
@@ -1609,6 +1636,7 @@ async fn run_comfyui_request(
         requested["seed"] = receipt::js_seed(seed);
     }
     let mut summary = ComfyRequestSummary {
+        stage_values: receipt::stage_values(&graph, read_param_map, locked_paths),
         effective,
         requested,
         applied,
@@ -1644,7 +1672,7 @@ async fn run_comfyui_request(
     cleanup_guard.set_prompt_id(&prompt_id);
     receipt.submitted(&prompt_id, &summary);
     // --- d. 轮询 history（可被用户取消） ---
-    let media = match wait_comfyui_history(
+    let (media, engine_failed) = match wait_comfyui_history(
         client,
         &prompt_id,
         client_id,
@@ -1657,22 +1685,26 @@ async fn run_comfyui_request(
     {
         Ok(result) => result,
         Err(error) => {
-            // 只清理自己提交的 prompt：排队中删队列，运行中定向取消。
-            // 查询失败不构成全局中断的理由（那会误伤别人的任务）。
-            let cleanup = cleanup_comfyui_task(client, Some(&prompt_id), client_id).await;
-            receipt.cleanup = cleanup;
+            let mut completed = None;
+            receipt.cleanup =
+                cleanup_with_outputs(client, Some(&prompt_id), client_id, &mut completed).await;
             cleanup_guard.disarm();
-            return Err(generic_error(format!(
-                // 用 reason 而不是 Display：后者是 "{status:?}, {reason}"，层层包装后
-                // 用户会看到 "GenericFailure, GenericFailure, ..."。
-                "{} (cleanup: {})",
-                error.reason,
-                cleanup.as_str()
-            )));
+            let Some(outputs) = completed else {
+                if !user_cancelled(cancel_token.as_ref(), runtime_cancel) {
+                    receipt.request_failed("engine history unavailable or timed out");
+                }
+                return Err(error);
+            };
+            (
+                workflow::collect_selected_media(Some(&outputs), node_ids),
+                false,
+            )
         }
     };
     cleanup_guard.disarm();
-    receipt.cleanup = CleanupOutcome::AlreadyFinished;
+    if !engine_failed {
+        receipt.cleanup = CleanupOutcome::AlreadyFinished;
+    }
     if media.used_preview {
         warnings.push("returned selected PreviewImage (temp) files".to_string());
     }
@@ -1682,47 +1714,39 @@ async fn run_comfyui_request(
             media.videos.len()
         ));
     }
-    if media.images.is_empty() {
-        return Err(generic_error(format!("ComfyUI workflow finished without image output (prompt_id={prompt_id}); this provider does not download video")));
-    }
-    let references = &media.images;
-
-    // --- e. 取图 ---
-    let mut blocks = Vec::with_capacity(references.len());
-    for (reference, node) in references.iter().zip(&media.image_nodes) {
-        if user_cancelled(cancel_token.as_ref(), runtime_cancel) {
-            return Err(generic_error(
-                "ComfyUI cancelled during download".to_string(),
-            ));
+    // 缺失终点没有文件序号；错误终态仍要尝试取回其他已完成分支的图片。
+    for id in node_ids {
+        if !media.image_nodes.contains(id) {
+            let reason = if engine_failed {
+                "workflow failed before selected output"
+            } else {
+                "selected output returned no image"
+            };
+            receipt.missing(Some(id), None, reason);
         }
-        let filename = reference
-            .get("filename")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        let subfolder = reference
-            .get("subfolder")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        let kind = reference
-            .get("type")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .unwrap_or("output");
-        let bytes = client.view_image(filename, subfolder, kind).await?;
-        let preview = kind == "temp"
-            || graph[node.as_str()]["class_type"]
-                .as_str()
-                .is_some_and(|class| class.to_ascii_lowercase().contains("preview"));
-        let Some((output, block)) = workflow::OutputImage::decode(&bytes, node, preview) else {
-            warnings.push("ignored non-image or unsupported ComfyUI output".into());
-            continue;
-        };
-        summary.outputs.push(output);
-        blocks.push(block);
     }
+    if node_ids.is_empty() && media.images.is_empty() {
+        receipt.request_failed(if engine_failed {
+            "workflow execution failed"
+        } else {
+            "workflow returned no image"
+        });
+    }
+    let (blocks, outputs) = outputs::download(
+        client,
+        &graph,
+        &media,
+        cancel_token.as_ref(),
+        runtime_cancel,
+        receipt,
+    )
+    .await;
+    if engine_failed {
+        receipt.request_failed("workflow execution failed");
+        warnings
+            .push("ComfyUI reported an execution error; available images were preserved".into());
+    }
+    summary.outputs = outputs;
     if blocks.is_empty() {
         return Err(generic_error(
             "ComfyUI returned no recognized image data".to_string(),
@@ -2115,6 +2139,16 @@ async fn cleanup_comfyui_task(
     prompt_id: Option<&str>,
     client_id: &str,
 ) -> CleanupOutcome {
+    cleanup_with_outputs(client, prompt_id, client_id, &mut None).await
+}
+
+/// 清理时若引擎恰已完成，将同一 prompt 的输出引用交还下载层，不重新排队或再读 history。
+async fn cleanup_with_outputs(
+    client: &ComfyUiClient,
+    prompt_id: Option<&str>,
+    client_id: &str,
+    completed_outputs: &mut Option<Value>,
+) -> CleanupOutcome {
     let Ok(queue) = client.queue().await else {
         return CleanupOutcome::Unknown;
     };
@@ -2168,10 +2202,11 @@ async fn cleanup_comfyui_task(
                             .any(|item| queue_prompt_id(item) == Some(actual_id))
                     })
                     .unwrap_or(false);
-                if still_pending {
+                if now_running {
+                    // 认准删除前的 prompt_id，不能再用 client_id 匹配另一条任务。
+                    cancel_running(client, actual_id, completed_outputs).await
+                } else if still_pending {
                     CleanupOutcome::Failed
-                } else if now_running {
-                    CleanupOutcome::LeftRunning
                 } else {
                     CleanupOutcome::RemovedFromQueue
                 }
@@ -2181,26 +2216,30 @@ async fn cleanup_comfyui_task(
     }
 
     if let Some(entry) = running.iter().find(|entry| is_mine(entry)) {
-        // 定向取消：只解决「这条任务」，不会动引擎里其它人的工作。
         let Some(actual_id) = queue_prompt_id(entry).or(prompt_id) else {
-            return CleanupOutcome::LeftRunning;
+            return CleanupOutcome::Failed;
         };
-        return match client.cancel_job(actual_id).await {
-            Ok(crate::comfyui::client::CancelJobOutcome::Cancelled) => CleanupOutcome::Interrupted,
-            // no-op 不能单独证明完成；必须有该 prompt 的终态 history。
-            Ok(crate::comfyui::client::CancelJobOutcome::NoOp) => {
-                check_finished(client, actual_id).await
-            }
-            // 老引擎没有单任务取消路由：如实报告仍在运行，不升级成全局中断。
-            Ok(crate::comfyui::client::CancelJobOutcome::Unsupported) => {
-                CleanupOutcome::LeftRunning
-            }
-            Err(_) => CleanupOutcome::Failed,
-        };
+        return cancel_running(client, actual_id, completed_outputs).await;
     }
     match prompt_id {
-        Some(id) => check_finished(client, id).await,
+        Some(id) => check_finished(client, id, completed_outputs).await,
         None => CleanupOutcome::Absent,
+    }
+}
+
+/// 初查和删除后复查共用一次定向取消。只有引擎明确不支持时才报告仍在运行。
+async fn cancel_running(
+    client: &ComfyUiClient,
+    prompt_id: &str,
+    completed_outputs: &mut Option<Value>,
+) -> CleanupOutcome {
+    use crate::comfyui::client::CancelJobOutcome;
+    match client.cancel_job(prompt_id).await {
+        Ok(CancelJobOutcome::Cancelled) => CleanupOutcome::Interrupted,
+        // no-op 不能单独证明完成；必须有该 prompt 的终态 history。
+        Ok(CancelJobOutcome::NoOp) => check_finished(client, prompt_id, completed_outputs).await,
+        Ok(CancelJobOutcome::Unsupported) => CleanupOutcome::LeftRunning,
+        Err(_) => CleanupOutcome::Failed,
     }
 }
 
@@ -2232,13 +2271,21 @@ fn history_finished(entry: &Value) -> bool {
         })
 }
 
-async fn check_finished(client: &ComfyUiClient, prompt_id: &str) -> CleanupOutcome {
-    match client.history(prompt_id).await {
-        Ok(history) if history.get(prompt_id).is_some_and(history_finished) => {
-            CleanupOutcome::AlreadyFinished
+async fn check_finished(
+    client: &ComfyUiClient,
+    prompt_id: &str,
+    completed_outputs: &mut Option<Value>,
+) -> CleanupOutcome {
+    if let Ok(mut history) = client.history(prompt_id).await {
+        if let Some(entry) = history
+            .get_mut(prompt_id)
+            .filter(|entry| history_finished(entry))
+        {
+            *completed_outputs = entry.get_mut("outputs").map(Value::take);
+            return CleanupOutcome::AlreadyFinished;
         }
-        _ => CleanupOutcome::Absent,
     }
+    CleanupOutcome::Absent
 }
 
 /// `/queue` 条目是 `[number, prompt_id, prompt, extra_data, outputs_to_execute]`。
@@ -2281,7 +2328,7 @@ async fn wait_comfyui_history(
     cancel_token: Option<&CancellationToken>,
     runtime_token: Option<&CancellationToken>,
     node_ids: &[String],
-) -> napi::Result<workflow::OutputMedia> {
+) -> napi::Result<(workflow::OutputMedia, bool)> {
     let total = Duration::from_secs(
         timeout_secs
             .unwrap_or(REQUEST_TIMEOUT_SECS)
@@ -2325,13 +2372,11 @@ async fn wait_comfyui_history(
         // 完成后的 entry 形如 {outputs: {...}, status: {status_str: "success", completed: true}}；
         // 未完成时 /history 里根本看不到该 prompt_id。
         if let Some(entry) = body.get(prompt_id) {
-            if history_finished(entry) || workflow::entry_error(entry).is_some() {
-                if let Some(error) = workflow::entry_error(entry) {
-                    return Err(generic_error(format!("ComfyUI workflow failed: {error}")));
-                }
-                return Ok(workflow::collect_selected_media(
-                    entry.get("outputs"),
-                    node_ids,
+            let failed = workflow::entry_error(entry).is_some();
+            if failed || history_finished(entry) {
+                return Ok((
+                    workflow::collect_selected_media(entry.get("outputs"), node_ids),
+                    failed,
                 ));
             }
         }
@@ -2440,10 +2485,16 @@ mod tests {
                 .unwrap()
                 .0
         };
-        receipt.prompt_ids.push("p1".into());
-        receipt.record_outputs(0, &[output("8", true), output("9", false)]);
-        receipt.prompt_ids.push("p3".into());
-        receipt.record_outputs(2, &[output("private/name", false)]);
+        receipt
+            .requests
+            .push(json!({"requestIndex":0,"promptId":"p1"}));
+        receipt.record_output(0, &output("8", true));
+        receipt.record_output(1, &output("9", false));
+        receipt.request_index = 2;
+        receipt
+            .requests
+            .push(json!({"requestIndex":2,"promptId":"p3"}));
+        receipt.record_output(0, &output("private/name", false));
         assert_eq!(receipt.artifacts[0]["role"], "preview");
         assert_eq!(
             receipt.artifacts[1],
@@ -3249,6 +3300,15 @@ mod tests {
         }
 
         pub(super) fn with_outputs(object_info: Value, outputs: Value) -> Self {
+            Self::scripted(object_info, outputs, |_, _, _| None)
+        }
+
+        /// 按请求覆盖队列、history 或失败响应；None 继续使用默认处理。
+        pub(super) fn scripted(
+            object_info: Value,
+            outputs: Value,
+            mut reply: impl FnMut(&str, &str, &str) -> Option<(u16, Value)> + Send + 'static,
+        ) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock comfy");
             let addr = listener.local_addr().expect("mock addr").to_string();
             let base_url = format!("http://{addr}");
@@ -3263,14 +3323,28 @@ mod tests {
                     }
                     let Ok(mut stream) = stream else { continue };
                     let (method, path, body) = read_http_request(&mut stream);
+                    if let Some((status, value)) = reply(&method, &path, &body) {
+                        if path == "/prompt" && method == "POST" {
+                            posts_for_thread.lock().unwrap().push(body);
+                        }
+                        let data = value.to_string();
+                        let _ = write!(stream, "HTTP/1.1 {status} Mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}", data.len());
+                        continue;
+                    }
                     // 二进制端点单独处理，避免按 JSON 回。
                     if path.starts_with("/view") {
+                        let mut png = std::io::Cursor::new(Vec::new());
                         let bytes: &[u8] = if path.contains("spoof.png") {
                             b"....ftypmp42"
+                        } else if path.contains("truncated.png") {
+                            b"\x89PNG\r\n\x1a\n"
                         } else if path.contains("animated.png") {
                             b"RIFF\x16\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00"
                         } else {
-                            b"\x89PNG\r\n\x1a\n"
+                            image::DynamicImage::new_rgba8(1, 1)
+                                .write_to(&mut png, image::ImageFormat::Png)
+                                .unwrap();
+                            png.get_ref()
                         };
                         let head = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",

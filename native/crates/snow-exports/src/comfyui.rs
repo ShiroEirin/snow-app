@@ -217,18 +217,9 @@ fn readiness_for_contract(
     use serde_json::json;
     let mut issues: Vec<serde_json::Value> = Vec::new();
     let nodes = graph.as_object();
-    let loaders = nodes
-        .map(|map| {
-            map.values()
-                .filter(|node| {
-                    node.get("class_type")
-                        .and_then(|value| value.as_str())
-                        .map(|class| class.contains("LoadImage"))
-                        .unwrap_or(false)
-                })
-                .count()
-        })
-        .unwrap_or(0);
+    // 一个陌生节点可能有多个独立上传控件，不能按类名或节点个数推测。
+    let image_paths = workflow::image_input_paths(graph, object_info);
+    let loaders = image_paths.len();
     let has_autogrow = nodes
         .map(|map| {
             map.values().any(|node| {
@@ -258,18 +249,20 @@ fn readiness_for_contract(
         .unwrap_or(false);
     let mut declared_roles_invalid = false;
     let declared_slots = match declared_input_roles {
-        Some(roles) => match workflow::declared_image_slot_map(Some(roles), graph) {
-            Ok(map) => map,
-            Err(message) => {
-                declared_roles_invalid = true;
-                issues.push(json!({
-                    "code": "reference_roles_invalid",
-                    "severity": "error",
-                    "message": message,
-                }));
-                std::collections::HashMap::new()
+        Some(roles) => {
+            match workflow::declared_image_slot_map_with_info(Some(roles), graph, object_info) {
+                Ok(map) => map,
+                Err(message) => {
+                    declared_roles_invalid = true;
+                    issues.push(json!({
+                        "code": "reference_roles_invalid",
+                        "severity": "error",
+                        "message": message,
+                    }));
+                    std::collections::HashMap::new()
+                }
             }
-        },
+        }
         None => std::collections::HashMap::new(),
     };
     // 声明的槽位必须全部提供，但显式关闭的槽位在执行时禁止上传。
@@ -278,8 +271,25 @@ fn readiness_for_contract(
             .and_then(|map| map.get(name))
             .is_some_and(Vec::is_empty)
     };
-    let slot_conflict = declared_slots.keys().any(|name| disabled(name));
-    if slot_conflict {
+    let disabled_slot = declared_slots.keys().any(|name| disabled(name));
+    let declared_paths: std::collections::HashSet<_> = declared_slots
+        .values()
+        .flatten()
+        .map(|p| workflow::normalize_path(p))
+        .collect();
+    let missing_role = image_paths.iter().any(|path| {
+        !workflow::builtin_image_target(graph, path)
+            && !declared_paths.contains(&workflow::normalize_path(path))
+    });
+    let slot_conflict = declared_roles_invalid || disabled_slot || missing_role;
+    if missing_role && !declared_roles_invalid {
+        issues.push(json!({
+            "code": "reference_roles_invalid",
+            "severity": "error",
+            "message": "自定义图片上传控件需要在 taskContract.inputs 中确认角色和 nodePath",
+        }));
+    }
+    if disabled_slot {
         issues.push(json!({
             "code": "reference_roles_invalid",
             "severity": "error",
@@ -577,8 +587,11 @@ pub async fn describe_comfyui_workflow(
     let candidates = &resolved_contract.candidates;
     let param_map = &resolved_contract.param_map;
     // 旧版提示带有当前值，不能从这里重新列出候选已排除的路径、凭证或输出配置。
-    let allowed: std::collections::HashSet<_> =
-        candidates.iter().map(|c| c.path.as_str()).collect();
+    let allowed: std::collections::HashSet<_> = candidates
+        .iter()
+        .filter(|c| c.value_type != "image")
+        .map(|c| c.path.as_str())
+        .collect();
     let mut params = convert::derive_workflow_params(&scope.graph);
     params.retain(|param| allowed.contains(param.key.as_str()));
     let hint = convert::format_workflow_params(&params, 12);
@@ -591,6 +604,22 @@ pub async fn describe_comfyui_workflow(
         declared_image_output,
         contract,
     );
+    if let Some(message) = &resolved_contract.slot_error {
+        readiness["status"] = serde_json::json!("blocked");
+        readiness["ready"] = serde_json::json!(false);
+        readiness["referenceRolesConfirmed"] = serde_json::json!(false);
+        readiness["maxReferenceImages"] = serde_json::json!(0);
+        if let Some(issues) = readiness["issues"].as_array_mut() {
+            if !issues
+                .iter()
+                .any(|issue| issue["code"] == "reference_roles_invalid")
+            {
+                issues.push(serde_json::json!({
+                    "code": "reference_roles_invalid", "severity": "error", "message": message,
+                }));
+            }
+        }
+    }
     let max_images = readiness["maxReferenceImages"].as_u64().unwrap_or_default();
     let writable = (1..=max_images)
         .take_while(|index| {
@@ -615,6 +644,12 @@ pub async fn describe_comfyui_workflow(
         "warnings": contract.warnings,
         "candidates": candidates,
         "outputNodes": scope.output_nodes,
+        // outputNodes 供改选；计划只列选中的根，不把上游依赖或旁路预览算成目标。
+        "executionPlan": {
+            "activeNodeCount": scope.graph.as_object().map_or(0, |nodes| nodes.len()),
+            "totalNodeCount": node_count,
+            "outputNodeIds": scope.output_node_ids,
+        },
         "identifier": path,
         "resolvedPath": resolved,
         "paramMap": param_map,
@@ -720,6 +755,10 @@ fn append_warning(payload: &mut serde_json::Value, message: String) {
         _ => payload["warnings"] = serde_json::json!([message]),
     }
 }
+
+#[cfg(test)]
+#[path = "comfyui_plan_cases.rs"]
+mod comfyui_plan_cases;
 
 #[cfg(test)]
 mod tests {

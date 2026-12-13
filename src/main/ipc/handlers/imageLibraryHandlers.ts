@@ -3,8 +3,6 @@ import { copyFile, realpath, writeFile } from "fs/promises";
 import { basename, join, resolve, sep } from "path";
 import type { NativeBridge } from "../../native/types";
 import { readImageSource } from "../../app/imageProxyProtocol";
-import { safeSend } from "../../utils/safeSend";
-import { CONVERSATION_DELETE_PROGRESS_CHANNEL } from "../deleteProgressChannel";
 
 /** 按图片 MIME 推断保存扩展名，未知类型回退为 png。 */
 const extensionForMime = (mimeType: string): string => {
@@ -193,42 +191,6 @@ export const registerImageLibraryHandlers = (native: NativeBridge): void => {
   );
 
   ipcMain.handle(
-    "images:delete-conversation-images",
-    async (
-      event,
-      conversationIds: unknown,
-      progressStreamId: unknown,
-    ): Promise<number> => {
-      if (!Array.isArray(conversationIds)) {
-        return 0;
-      }
-      const safeIds = conversationIds.filter(
-        (id): id is string => typeof id === "string" && id.trim() !== "",
-      );
-      if (safeIds.length === 0) {
-        return 0;
-      }
-      const streamId =
-        typeof progressStreamId === "string" ? progressStreamId.trim() : "";
-      return native.deleteConversationImages(
-        safeIds,
-        streamId
-          ? (progress) => {
-              safeSend(event.sender, CONVERSATION_DELETE_PROGRESS_CHANNEL, {
-                streamId,
-                progress: {
-                  phase: "images",
-                  done: progress.done,
-                  total: progress.total,
-                },
-              });
-            }
-          : undefined,
-      );
-    },
-  );
-
-  ipcMain.handle(
     "images:library-migrate-prepare",
     async (_event, targetDir: unknown): Promise<number> => {
       if (typeof targetDir !== "string") {
@@ -386,7 +348,16 @@ export const registerImageLibraryHandlers = (native: NativeBridge): void => {
           },
           {
             name: "Audio",
-            extensions: ["mp3", "m4a", "aac", "ogg", "oga", "opus", "wav", "flac"],
+            extensions: [
+              "mp3",
+              "m4a",
+              "aac",
+              "ogg",
+              "oga",
+              "opus",
+              "wav",
+              "flac",
+            ],
           },
         ],
       };

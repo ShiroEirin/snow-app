@@ -38,6 +38,7 @@ mod providers;
 mod providers_comfyui;
 pub(crate) mod reference_image;
 mod result_privacy;
+mod retry_route;
 mod runtime;
 
 use reference_image::ReferenceImage;
@@ -425,6 +426,9 @@ impl ImageGenChannel {
         if requested.is_empty() {
             return Ok(items.into_iter().next());
         }
+        if items.is_empty() && !self.models.is_empty() {
+            return Err("No enabled ComfyUI model is available for this channel".into());
+        }
         if items.is_empty() {
             // 单模型渠道：顶层 model 就是唯一项
             return Ok(self.get_model_items().into_iter().next().or_else(|| {
@@ -486,7 +490,7 @@ impl ImageGenService {
         ImageGenService
     }
 
-    /// `image-describe`：读取磁盘图片（绝对路径或 upload/ 相对路径）并用
+    /// `image-describe`：读取磁盘图片（绝对路径、upload/ 或已入库的 image/ 生成图）并用
     /// 视觉模型生成描述。用于「读取项目中的 UI 设计稿 → 理解设计 →
     /// 编码还原前端页面」的工作流。主模型支持视觉时直接用主通道，否则
     /// 复用主 API 的 vision 通道。
@@ -503,8 +507,19 @@ impl ImageGenService {
             .filter(|text| !text.is_empty())
             .unwrap_or(DEFAULT_DESCRIBE_PROMPT);
 
+        // 只在本机解析生成图的逻辑路径，仍保留原来的上传/绝对路径处理和视觉校验。
+        let library_path = if path.starts_with("image/") {
+            let db = crate::storage::ensure_database_file()?;
+            Some(snow_storage_services::services::image_library::generated_image_path(&db, path)?)
+        } else {
+            None
+        };
+        let resolved = match library_path.as_ref() {
+            Some(file) => file.to_str().ok_or_else(|| profile_runtime::invalid("Invalid library path"))?,
+            None => path,
+        };
         let description =
-            crate::api::vision::describe_image_file(path, user_prompt, conversation_id).await?;
+            crate::api::vision::describe_image_file(resolved, user_prompt, conversation_id).await?;
 
         Ok(json!({
             "path": path,
@@ -1007,7 +1022,7 @@ impl McpService for ImageGenService {
                             "type": "object",
                             "properties": {
                                 "data": { "type": "string", "description": "Base64-encoded image data (without the data: prefix)" },
-                                "path": { "type": "string", "description": "Absolute disk path (e.g. C:/path/to/photo.png) or a path relative to the conversation's upload/ directory (e.g. upload/2026-07-25/hash.png, from [Reference image #N for imagegen-generate: ...] blocks)" },
+                                "path": { "type": "string", "description": "Absolute disk path, an upload/ reference from the conversation, or the image/ path of an indexed generated image from a previous result" },
                                 "mimeType": { "type": "string", "description": "Image MIME type, e.g. image/png, image/jpeg, image/webp" }
                             },
                             "required": ["data", "mimeType"]
@@ -1029,7 +1044,7 @@ impl McpService for ImageGenService {
                                 "type": "object",
                                 "properties": {
                                     "data": { "type": "string", "description": "Base64-encoded image data (without the data: prefix)" },
-                                    "path": { "type": "string", "description": "Absolute disk path (e.g. C:/path/to/photo.png) or a path relative to the conversation's upload/ directory (e.g. upload/2026-07-25/hash.png, from [Reference image #N for imagegen-generate: ...] blocks)" },
+                                    "path": { "type": "string", "description": "Absolute disk path, an upload/ reference from the conversation, or the image/ path of an indexed generated image from a previous result" },
                                     "mimeType": { "type": "string", "description": "Image MIME type, e.g. image/png, image/jpeg, image/webp" }
                                 },
                                 "required": ["data", "mimeType"]
@@ -1119,7 +1134,7 @@ impl McpService for ImageGenService {
                         "description": "OpenAI image edits only: inpainting mask image {data, mimeType} or {path, mimeType} (same shape as one `images` entry), sent as the multipart `mask` part. Mutually exclusive with `markup` (passing both is an explicit error); requires at least one reference image.",
                         "properties": {
                             "data": { "type": "string", "description": "Base64-encoded image data (without the data: prefix)" },
-                            "path": { "type": "string", "description": "Absolute disk path or upload/ relative path" },
+                            "path": { "type": "string", "description": "Absolute disk path or upload/ or indexed generated image/ relative path" },
                             "mimeType": { "type": "string", "description": "Image MIME type, e.g. image/png" }
                         }
                     },
@@ -1173,7 +1188,7 @@ impl McpService for ImageGenService {
                 "properties": {
                     "path": {
                         "type": "string",
-                        "description": "Path of the image to analyze: absolute disk path (e.g. C:/Users/xx/project/design/home.png) or upload/ relative path."
+                        "description": "Path of the image to analyze: absolute disk path (e.g. C:/Users/xx/project/design/home.png), a conversation upload/ reference, or the image/ path from an indexed generation result."
                     },
                     "prompt": {
                         "type": "string",
@@ -1480,9 +1495,16 @@ fn comfyui_effective_controls(
         item.and_then(|item| item.agent_controls.as_ref()),
     )
     .ok();
-    let declared_slots = crate::comfyui::workflow::declared_image_slot_map(
+    // 旧绑定未指定终点时仍提交完整模板；预设和显式输出只展示实际执行分支。
+    let slot_graph = if scope.has_profile || task.and_then(|t| t.pointer("/outputs/nodeIds")).is_some() {
+        scope.graph.as_ref()
+    } else {
+        &graph
+    };
+    let declared_slots = crate::comfyui::workflow::declared_image_slot_map_with_info(
         task.and_then(|t| t.get("inputs")),
-        &graph,
+        slot_graph,
+        cached_info.as_ref(),
     )
     .ok()?;
     for (name, paths) in &declared_slots {
@@ -2125,7 +2147,12 @@ fn resolve_channel<'a>(
     args: &Value,
     settings: &'a ImageGenSettings,
 ) -> napi::Result<(&'a str, &'a ImageGenChannel)> {
-    let (provider, channel) = resolve_channel_candidate(args, settings)?;
+    let (provider, channel) = if args.get("retryChannelId").is_some() || args.get("retryProvider").is_some() {
+        let channel = retry_route::cloud_channel(args, settings)?;
+        (channel.provider.as_str(), channel)
+    } else {
+        resolve_channel_candidate(args, settings)?
+    };
     profile_runtime::check_route(args, channel)?;
     Ok((provider, channel))
 }

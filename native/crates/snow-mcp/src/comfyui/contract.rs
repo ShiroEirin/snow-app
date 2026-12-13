@@ -463,30 +463,9 @@ fn object_info_declaration<'a>(
     graph: &Value,
     path: &str,
 ) -> Option<&'a Value> {
-    let parts: Vec<&str> = path.split('.').collect();
-    let node_id = parts.first()?;
-    let class_type = graph
-        .get(*node_id)
-        .and_then(|node| node.get("class_type"))
-        .and_then(Value::as_str)?;
-    let input_name = if parts
-        .get(1)
-        .map(|part| part.eq_ignore_ascii_case("inputs"))
-        .unwrap_or(false)
-    {
-        parts.get(2..)?.join(".")
-    } else {
-        parts.get(1..)?.join(".")
-    };
-    let input = object_info.get(class_type)?.get("input")?;
-    input
-        .get("required")
-        .and_then(|required| required.get(&input_name))
-        .or_else(|| {
-            input
-                .get("optional")
-                .and_then(|optional| optional.get(&input_name))
-        })
+    let (node_id, name) = super::workflow::split_node_input(path)?;
+    let class = graph.get(&node_id)?.get("class_type")?.as_str()?;
+    super::workflow::input_declaration(Some(object_info), class, &name)
 }
 
 /// 把 `/object_info` 里的数值范围 / 枚举并入契约 schema。
@@ -508,7 +487,8 @@ fn with_node_bounds(
     // image 输入的 COMBO 是 ComfyUI input 目录里的文件名清单：不进契约。它既是
     // 本机文件列表（含用户私有图片名），也没有可操作价值 —— 参考图由 `images`
     // 参数注入，用户不需要从枚举里挑一个服务器上已有的文件。
-    if value_type == "image" {
+    if value_type == "image" || super::workflow::upload_marker(declaration) {
+        // 被拒绝的字符串别名也不能取得上传控件的文件枚举。
         return schema;
     }
     // COMBO：`[["euler", "dpmpp_2m"]]`

@@ -23,6 +23,7 @@ pub(super) struct Binding {
     aliases: HashMap<String, HashSet<String>>,
     unsafe_names: HashSet<String>,
     scoped: bool,
+    legacy_images: HashSet<String>,
     disabled_targets: HashSet<String>,
 }
 
@@ -55,8 +56,20 @@ impl Binding {
             }
         }
         let paths = workflow::merge_param_map(derived, overrides.clone());
+        let scoped =
+            scope.has_profile || !scope.output_nodes.is_empty() || scope.ensure_valid().is_err();
         let mut unsafe_names = HashSet::new();
+        let mut legacy_images = HashSet::new();
         for (name, targets) in &paths {
+            if !scoped
+                && is_image_semantic(name)
+                && targets.iter().all(|target| {
+                    workflow::builtin_image_target(&scope.graph, target)
+                        && scope.image_target_confirmed(name, &workflow::normalize_path(target))
+                })
+            {
+                legacy_images.insert(name.clone());
+            }
             let invalid = targets.is_empty()
                 || name.trim().is_empty()
                 || name.contains('.')
@@ -68,14 +81,15 @@ impl Binding {
                         return true;
                     };
                     if is_image_semantic(name) || candidate.value_type == "image" {
-                        return !is_image_semantic(name) || candidate.value_type != "image";
+                        return !is_image_semantic(name)
+                            || candidate.value_type != "image"
+                            || !scope.image_target_confirmed(name, &path);
                     }
                     let field = path.rsplit('.').next().unwrap_or_default();
                     // 顶层种子和图片不接受 params 别名；采样算法不得借普通语义开锁。
                     if matches!(field, "seed" | "noise_seed") && name != "seed"
                         || matches!(field, "sampler_name" | "scheduler")
-                            && (policy.exposure_for(name) == Exposure::Locked
-                                || policy.control(name).is_none())
+                            && (name != field || !policy.allows_sampler_field(field))
                     {
                         return true;
                     }
@@ -97,7 +111,8 @@ impl Binding {
             candidates,
             aliases,
             unsafe_names,
-            scoped: !scope.output_nodes.is_empty(),
+            scoped,
+            legacy_images,
             disabled_targets,
         }
     }
@@ -119,6 +134,8 @@ impl Binding {
         let paths = &self.paths[name];
         // 无终点的旧图片段只保留原 Agent 校验能力，不以此授予工作台权限。
         if (self.scoped && !self.safe(name))
+            // 无终点旧片段的兼容例外也不允许把任意文本作为上传目标。
+            || (!self.scoped && is_image_semantic(name) && !self.legacy_images.contains(name))
             || paths.is_empty()
             || paths
                 .iter()
@@ -208,21 +225,27 @@ pub fn workbench_controls(
     agent: Option<&Value>,
     task: Option<&Value>,
 ) -> Result<Value, String> {
-    let scope = WorkflowScope::new(graph, None, task);
-    let overrides = with_slots(&scope, overrides, task)?;
-    let policy = ControlPolicy::from_json(agent)?;
-    Binding::new(&scope, None, &overrides, &policy).controls(agent, &policy, task)
+    workbench_controls_with_info(graph, overrides, agent, task, None)
 }
 
-fn with_slots(
-    scope: &WorkflowScope<'_>,
-    overrides: &Paths,
+/// 在线入口与 describe 使用相同的终点、输入声明和角色校验，不另建离线图。
+pub fn workbench_controls_with_info(
+    graph: &Value,
+    overrides: &HashMap<String, Vec<String>>,
+    agent: Option<&Value>,
     task: Option<&Value>,
-) -> Result<Paths, String> {
+    info: Option<&Value>,
+) -> Result<Value, String> {
+    let scope = WorkflowScope::new(graph, info, task);
+    scope.ensure_valid()?;
+    let overrides = with_slots(&scope, overrides)?;
+    let policy = ControlPolicy::from_json(agent)?;
+    Binding::new(&scope, info, &overrides, &policy).controls(agent, &policy, task)
+}
+
+fn with_slots(scope: &WorkflowScope<'_>, overrides: &Paths) -> Result<Paths, String> {
     let mut overrides = overrides.clone();
-    let slots =
-        workflow::declared_image_slot_map(task.and_then(|t| t.get("inputs")), &scope.graph)?;
-    workflow::merge_declared_image_slots(&mut overrides, slots);
+    workflow::merge_declared_image_slots(&mut overrides, scope.image_slots.clone()?);
     Ok(overrides)
 }
 
@@ -245,23 +268,19 @@ pub fn resolve<'a>(
     task: Option<&Value>,
 ) -> Result<Effective<'a>, String> {
     let scope = WorkflowScope::new(graph, info, task);
-    let (overrides, slot_error) = match with_slots(&scope, overrides, task) {
+    scope.ensure_valid()?;
+    let (overrides, slot_error) = match with_slots(&scope, overrides) {
         Ok(map) => (map, None),
         Err(message) => (overrides.clone(), Some(message)),
     };
     let policy = ControlPolicy::from_json(agent)?;
     let binding = Binding::new(&scope, info, &overrides, &policy);
     let mut contract = contract::derive_bound(graph, &scope, info, &overrides, &policy, &binding);
-    // 执行侧的工作台策略没有 object_info，在线文档不能额外授予权限。
+    // 同一份绑定同时决定两端的目标；工作台只调整权限，不再丢弃在线声明。
     let local = if slot_error.is_some() {
         None
     } else {
-        let controls = if info.is_some() {
-            let offline = WorkflowScope::new(graph, None, task);
-            Binding::new(&offline, None, &overrides, &policy).controls(agent, &policy, task)?
-        } else {
-            binding.controls(agent, &policy, task)?
-        };
+        let controls = binding.controls(agent, &policy, task)?;
         Some(ControlPolicy::from_json(Some(&controls))?)
     };
     let active =
@@ -271,7 +290,8 @@ pub fn resolve<'a>(
         .keys()
         .filter(|n| is_image_semantic(n) && active(n))
         .count();
-    let recommended_operation = if image_count == 0 {
+    // 已有上传证据即可推荐操作，但没有明确角色不能推导顺序或授予写权限。
+    let recommended_operation = if !binding.candidates.iter().any(|c| c.value_type == "image") {
         "t2i"
     } else if active("prompt")
         || scope
@@ -318,7 +338,7 @@ pub fn resolve<'a>(
             .map(str::to_owned);
         if input.value_type == "image" {
             // 角色缺失不能把普通多图误标为已消歧。
-            if input.role.is_none() && (image_count == 1 || autogrow) {
+            if input.role.is_none() && binding.safe(name) && (image_count == 1 || autogrow) {
                 input.role = Some(if name == "image" { "base" } else { "reference" }.into());
             }
             input.agent_required = input.agent_writable

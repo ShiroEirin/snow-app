@@ -41,14 +41,15 @@ pub(super) fn link_source(value: &Value) -> Option<&str> {
     source.as_str()
 }
 
-fn is_output(class: &str, info: Option<&Value>) -> bool {
-    if info
+fn is_output(class: &str, info: Option<&Value>, profile: bool) -> bool {
+    if let Some(marker) = info
         .and_then(|info| info.get(class))
         .and_then(|entry| entry.get("output_node"))
-        .and_then(Value::as_bool)
-        == Some(true)
     {
-        return true;
+        // 在线明确否定或声明损坏时，新预设不能靠类名重新获得终点身份。
+        if profile || marker.as_bool() == Some(true) {
+            return marker.as_bool() == Some(true);
+        }
     }
     // 离线时只认明确的终止节点，不能把任意无下游的孤立节点当输出。
     let key = class
@@ -72,29 +73,155 @@ fn is_output(class: &str, info: Option<&Value>) -> bool {
         "savewebp",
     ]
     .iter()
-    .any(|kind| key.contains(kind))
+    .any(|kind| {
+        if profile {
+            key == *kind
+        } else {
+            key.contains(*kind)
+        }
+    }) || matches!(
+        key.as_str(),
+        "imagesaver"
+            | "imagesaversimple"
+            | "saveanimatedwebp"
+            | "saveanimatedpng"
+            | "vhsvideocombine"
+    )
 }
 
-/// `output_nodes` 保留可供改选的全部终点，`graph` 只用于分析，绝不替换提交模板。
+/// `output_nodes` 是可供改选的全部终点，`output_node_ids` 是执行根；
+/// `graph` 是这些根的上游闭包。旧版无选择的图片段仍可离线推导。
 pub struct WorkflowScope<'a> {
     pub graph: Cow<'a, Value>,
     pub output_nodes: Vec<OutputNode>,
+    pub output_node_ids: Vec<String>,
+    pub has_profile: bool,
+    // 绑定与直接 derive_scoped_contract 都必须校验同一份角色，不信任 paramMap 自证。
+    pub(crate) image_slots: Result<std::collections::HashMap<String, Vec<String>>, String>,
+    error: Option<&'static str>,
+}
+
+fn select_outputs(
+    outputs: &[OutputNode],
+    task: Option<&Value>,
+    profile: bool,
+) -> Result<Vec<String>, &'static str> {
+    if profile
+        && task
+            .and_then(|t| t.get("outputs"))
+            .is_some_and(|o| !o.is_object())
+    {
+        return Err("taskContract.outputs must be an object");
+    }
+    if let Some(raw) = task.and_then(|t| t.pointer("/outputs/nodeIds")) {
+        let ids = raw
+            .as_array()
+            .filter(|ids| !ids.is_empty())
+            .ok_or("outputs.nodeIds must be a non-empty string array")?;
+        let known: HashSet<_> = outputs.iter().map(|n| n.id.as_str()).collect();
+        let mut seen = HashSet::new();
+        return ids
+            .iter()
+            .map(|id| {
+                let id = id.as_str().map(str::trim).unwrap_or_default();
+                if id.is_empty() || !known.contains(id) || !seen.insert(id) {
+                    return Err("outputs.nodeIds must select distinct terminal workflow outputs");
+                }
+                Ok(id.to_owned())
+            })
+            .collect();
+    }
+    let mut selected: Vec<_> = outputs
+        .iter()
+        .filter(|n| !n.node_type.to_ascii_lowercase().contains("preview"))
+        .map(|n| n.id.clone())
+        .collect();
+    if selected.is_empty() {
+        if profile {
+            return Err("No confirmed non-preview workflow output; check object_info or explicitly select outputs.nodeIds");
+        }
+        selected.extend(outputs.iter().map(|n| n.id.clone()));
+    }
+    Ok(selected)
+}
+
+/// 只检查可达分支。迭代遍历避免深图递归；共享上游不是环。
+fn active_graph<'a>(
+    graph: &'a Value,
+    roots: &[String],
+    profile: bool,
+) -> Result<Cow<'a, Value>, &'static str> {
+    if roots.is_empty() {
+        return Ok(Cow::Borrowed(graph));
+    }
+    let nodes = graph.as_object().ok_or("Invalid API workflow")?;
+    let mut stack: Vec<_> = roots.iter().map(|id| (id.as_str(), false)).collect();
+    let mut active = HashSet::new();
+    let mut visiting = HashSet::new();
+    while let Some((id, done)) = stack.pop() {
+        if done {
+            visiting.remove(id);
+            continue;
+        }
+        if profile && visiting.contains(id) {
+            return Err("Cycle in selected workflow graph");
+        }
+        if !active.insert(id) {
+            continue;
+        }
+        let Some(node) = nodes.get(id) else {
+            if profile {
+                return Err("Missing upstream node in selected workflow graph");
+            }
+            active.remove(id);
+            continue;
+        };
+        let inputs = node.get("inputs").and_then(Value::as_object);
+        if profile {
+            if id.trim().is_empty()
+                || node["class_type"]
+                    .as_str()
+                    .is_none_or(|s| s.trim().is_empty())
+                || inputs.is_none()
+            {
+                return Err("Malformed node in selected workflow graph");
+            }
+            visiting.insert(id);
+            stack.push((id, true));
+        }
+        if let Some(inputs) = inputs {
+            for value in inputs.values() {
+                if let Some(source) = link_source(value) {
+                    if profile && value[1].as_u64().is_none() {
+                        return Err("Invalid output index in selected workflow graph");
+                    }
+                    stack.push((source, false));
+                }
+            }
+        }
+    }
+    if active.len() == nodes.len() {
+        Ok(Cow::Borrowed(graph))
+    } else {
+        Ok(Cow::Owned(Value::Object(
+            nodes
+                .iter()
+                .filter(|(id, _)| active.contains(id.as_str()))
+                .map(|(id, node)| (id.clone(), node.clone()))
+                .collect(),
+        )))
+    }
 }
 
 impl<'a> WorkflowScope<'a> {
     pub fn new(graph: &'a Value, info: Option<&Value>, task: Option<&Value>) -> Self {
+        let has_profile = task.and_then(|t| t.get("profile")).is_some();
         let mut output_nodes = Vec::new();
-        let Some(nodes) = graph.as_object() else {
-            return Self {
-                graph: Cow::Borrowed(graph),
-                output_nodes,
-            };
-        };
-        for (id, node) in nodes {
+        for (id, node) in graph.as_object().into_iter().flatten() {
             let Some(class) = node.get("class_type").and_then(Value::as_str) else {
                 continue;
             };
-            if is_output(class, info) {
+            if is_output(class, info, has_profile) {
                 output_nodes.push(OutputNode {
                     id: id.clone(),
                     node_type: class.to_owned(),
@@ -102,57 +229,99 @@ impl<'a> WorkflowScope<'a> {
             }
         }
         output_nodes.sort_by(|a, b| a.id.cmp(&b.id));
-        let selected = task
-            .and_then(|task| task.pointer("/outputs/nodeIds"))
-            .map(|ids| {
-                ids.as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .map(str::trim)
-                    .collect::<HashSet<_>>()
-            });
-        // 老版无输出的片段仍可推导语义；失效的显式选择则不能退回全图。
-        if output_nodes.is_empty() && selected.is_none() {
-            return Self {
-                graph: Cow::Borrowed(graph),
-                output_nodes,
-            };
-        }
-        let preview = |node: &OutputNode| node.node_type.to_ascii_lowercase().contains("preview");
-        let only_previews = output_nodes.iter().all(preview);
-        let mut stack: Vec<&str> = output_nodes
-            .iter()
-            .filter(|node| match &selected {
-                Some(ids) => ids.contains(node.id.as_str()),
-                None => only_previews || !preview(node),
-            })
-            .map(|node| node.id.as_str())
-            .collect();
-        let mut active = HashSet::new();
-        while let Some(id) = stack.pop() {
-            if !nodes.contains_key(id) || !active.insert(id) {
-                continue;
-            }
-            if let Some(inputs) = nodes[id].get("inputs").and_then(Value::as_object) {
-                stack.extend(inputs.values().filter_map(link_source));
-            }
-        }
-        let graph = if active.len() == nodes.len() {
-            Cow::Borrowed(graph)
-        } else {
-            Cow::Owned(Value::Object(
-                nodes
-                    .iter()
-                    .filter(|(id, _)| active.contains(id.as_str()))
-                    .map(|(id, node)| (id.clone(), node.clone()))
-                    .collect(),
-            ))
+        let plan = select_outputs(&output_nodes, task, has_profile)
+            .and_then(|ids| active_graph(graph, &ids, has_profile).map(|graph| (graph, ids)));
+        let (graph, output_node_ids, error) = match plan {
+            Ok((graph, ids)) => (graph, ids, None),
+            // 保持发现 API 不抛错，但未确认的图绝不退回整个模板或部分选择。
+            Err(message) => (
+                Cow::Owned(Value::Object(Default::default())),
+                Vec::new(),
+                Some(message),
+            ),
         };
+        let image_slots = super::workflow::scoped_image_slots(&graph, info, task);
         Self {
             graph,
             output_nodes,
+            output_node_ids,
+            has_profile,
+            image_slots,
+            error,
         }
+    }
+
+    pub fn ensure_valid(&self) -> Result<(), String> {
+        self.error.map_or(Ok(()), |message| Err(message.to_owned()))
+    }
+
+    /// 一个节点声明了上传能力不代表任意 imageN 都能用；必须精确命中已确认的角色。
+    pub(super) fn image_target_confirmed(&self, name: &str, path: &str) -> bool {
+        let Ok(slots) = &self.image_slots else {
+            return false;
+        };
+        if slots.is_empty() && !self.has_profile {
+            return super::workflow::builtin_image_target(&self.graph, path);
+        }
+        slots.get(name).is_some_and(|targets| {
+            targets
+                .iter()
+                .any(|p| super::workflow::normalize_path(p) == path)
+        })
+    }
+
+    /// 在首张上传之前整组核验最终映射。路径必须可达、可写，且与已确认槽位完全一致。
+    /// 不能仅凭 paramMap 有一个名为 image 的字符串输入就向该输入写入上传结果。
+    pub fn ensure_image_targets(
+        &self,
+        paths: &std::collections::HashMap<String, Vec<String>>,
+        info: Option<&Value>,
+        explicit_image_slots: bool,
+        count: usize,
+    ) -> Result<(), String> {
+        use super::workflow;
+        self.ensure_valid()?;
+        let slots = self.image_slots.as_ref().map_err(Clone::clone)?;
+        if !slots.is_empty() && slots.len() != count {
+            return Err("Every declared image role must be supplied exactly once".into());
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        let mut used = HashSet::new();
+        for index in 1..=count {
+            let name = if index == 1 {
+                "image".to_owned()
+            } else {
+                format!("image{index}")
+            };
+            let targets = paths
+                .get(&name)
+                .or_else(|| {
+                    if index == 1 {
+                        None
+                    } else {
+                        paths.get(&format!("image_{index}"))
+                    }
+                })
+                .filter(|p| !p.is_empty())
+                .ok_or_else(|| format!("No `{name}` image upload target"))?;
+            for target in targets {
+                let path = workflow::normalize_path(target);
+                let writable = workflow::split_node_input(target).is_some_and(|(id, field)| {
+                    workflow::image_input(&self.graph[&id], &field, info)
+                });
+                if !writable || !self.image_target_confirmed(&name, &path) || !used.insert(path) {
+                    return Err(format!("Unconfirmed, unreachable or duplicate image target `{target}` for `{name}`"));
+                }
+            }
+        }
+        workflow::ensure_reference_roles(
+            &self.graph,
+            explicit_image_slots || !slots.is_empty(),
+            count,
+            None,
+        )
     }
 
     pub fn candidates(&self, info: Option<&Value>) -> Vec<Candidate> {
@@ -179,9 +348,13 @@ impl<'a> WorkflowScope<'a> {
             let Some(class) = node.get("class_type").and_then(Value::as_str) else {
                 continue;
             };
-            if id.contains('.') || !valid_segment(id) || is_output(class, info) {
+            if id.contains('.') || !valid_segment(id) {
                 continue;
             }
+            let terminal = self
+                .output_nodes
+                .binary_search_by(|output| output.id.cmp(id))
+                .is_ok();
             let Some(inputs) = node.get("inputs").and_then(Value::as_object) else {
                 continue;
             };
@@ -192,17 +365,16 @@ impl<'a> WorkflowScope<'a> {
                 {
                     continue;
                 }
-                // 保留 Autogrow 的整个扁平键；真实键以 inputs 开头时需额外一层路径前缀。
-                let path = if name
-                    .split('.')
-                    .next()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("inputs"))
+                let path = super::workflow::input_path(id, name);
+                let image = super::workflow::image_input(node, name, info);
+                // 无法证明上传声明时也不能把文件名作为普通字符串供别名写入。
+                if !image
+                    && (super::workflow::input_declaration(info, class, name)
+                        .is_some_and(super::workflow::upload_marker)
+                        || terminal && !terminal_scalar(class, name, value, info, policy))
                 {
-                    format!("{id}.inputs.{name}")
-                } else {
-                    format!("{id}.{name}")
-                };
-                let image = class.contains("LoadImage") && name == "image" && value.is_string();
+                    continue;
+                }
                 // 文字内容（例如 MOSS 的 3/4 构图）不是字段身份。Agent 仍独立过滤示例值。
                 let literal_prompt = matches!(
                     name.as_str(),
@@ -243,11 +415,89 @@ impl<'a> WorkflowScope<'a> {
     }
 }
 
-fn valid_segment(s: &str) -> bool {
+/// 输出节点上的写入可能影响存盘和路由。只接纳明确声明的数值、布尔和提示词，
+/// 不将任意 STRING、路径选择器、组合框或结构化配置当作生成参数。
+fn terminal_scalar(
+    class: &str,
+    name: &str,
+    value: &Value,
+    info: Option<&Value>,
+    policy: &super::policy::ControlPolicy,
+) -> bool {
+    let Some(entry) = info.and_then(|info| info.get(class)) else {
+        return false;
+    };
+    if entry.get("output_node").and_then(Value::as_bool) != Some(true) {
+        return false;
+    }
+    let Some(decl) = super::workflow::input_declaration(info, class, name) else {
+        return false;
+    };
+    let key = name.to_ascii_lowercase();
+    if !super::workflow::literal_widget(decl)
+        || name.starts_with('_')
+        || name
+            .split('.')
+            .any(|part| unsafe_key(part) && !policy.allows_sampler_field(part))
+        || [
+            "internal",
+            "metadata",
+            "overwrite",
+            "subfolder",
+            "extension",
+            "prefix",
+            "suffix",
+            "compression",
+            "encrypt",
+            "port",
+            "debug",
+        ]
+        .iter()
+        .any(|word| key.contains(*word))
+    {
+        return false;
+    }
+    let kind = decl.get(0);
+    if policy.allows_sampler_field(name) {
+        return value.is_string()
+            && (kind.is_some_and(Value::is_array)
+                || matches!(kind.and_then(Value::as_str), Some("STRING" | "COMBO")));
+    }
+    if decl.get(1).and_then(|opts| opts.get("options")).is_some() {
+        return false;
+    }
+    match kind.and_then(Value::as_str) {
+        Some("INT") => value.is_i64() || value.is_u64(),
+        Some("FLOAT") => value.is_number(),
+        Some("BOOLEAN") => value.is_boolean(),
+        Some("STRING") => {
+            matches!(
+                name,
+                "prompt"
+                    | "text"
+                    | "text_l"
+                    | "text_g"
+                    | "brief"
+                    | "caption"
+                    | "instruction"
+                    | "positive"
+                    | "positive_prompt"
+                    | "negative"
+                    | "negative_prompt"
+                    | "negative_text"
+            ) && value
+                .as_str()
+                .is_some_and(|s| !s.trim_start().starts_with(['{', '[']))
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn valid_segment(s: &str) -> bool {
     !s.is_empty() && s.trim() == s && !s.contains(['/', '\\']) && !s.chars().any(char::is_control)
 }
 
-fn unsafe_key(name: &str) -> bool {
+pub(super) fn unsafe_key(name: &str) -> bool {
     let key = name
         .chars()
         .filter(char::is_ascii_alphanumeric)
@@ -353,6 +603,10 @@ pub(super) fn unsafe_value(value: &Value) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+#[path = "scope_cases.rs"]
+mod scope_cases;
 
 #[cfg(test)]
 mod tests {

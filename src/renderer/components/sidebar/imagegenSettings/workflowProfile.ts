@@ -13,6 +13,19 @@ import {
   standardRows,
   targets,
 } from "./profileBindings";
+import {
+  applySampling,
+  cloneAppSettings,
+  samplingChoices,
+  type SamplingChoices,
+} from "./profileSampling";
+import { comfyModelIdFromWorkflow } from "./panelLogic";
+import { safeNumbers, treeValue, type ValueTree } from "./profileValues";
+import {
+  effectiveCapabilities,
+  profileExecutionKey,
+  type RevisionContext,
+} from "./profileRevision";
 import type {
   ImageGenChannelValue,
   ImageGenAgentControls,
@@ -43,6 +56,11 @@ export type ProfileGraph = {
   recommendedOperation?: ImageGenTaskOperation;
   candidates: Candidate[];
   outputNodes: { id: string; nodeType: string }[];
+  executionPlan?: {
+    activeNodeCount: number;
+    totalNodeCount: number;
+    outputNodeIds: string[];
+  };
   contractJson?: string;
   readiness?: unknown;
 };
@@ -54,6 +72,8 @@ export type ProfileRow = {
   exposure: "advanced" | "locked" | "basic" | "";
   ui: Ui;
   value: string;
+  /** 只存编辑中的树；原有 JSON 未编辑时走原文校验，继承与空容器不同。 */
+  tree?: ValueTree;
   /** 文本框留空通常表示继承；显式空串是独立的默认值。 */
   explicitEmpty?: boolean;
 };
@@ -61,10 +81,16 @@ export type ProfileDraft = {
   label: string;
   operation: ImageGenTaskOperation;
   standard: ProfileRow[];
+  sampling: SamplingChoices;
   autoOperation: boolean;
   imageSyntax?: Profile["imageSyntax"];
   rows: ProfileRow[];
   references: { role: string; nodePath?: string }[];
+  /** 仅弹窗内保存被输出范围暂时遮住的角色；构建契约只读 references。 */
+  referenceScope?: {
+    visible: string[];
+    ordered: { role: string; nodePath: string }[];
+  };
   outputs: string[];
 };
 export type ProfileError =
@@ -73,9 +99,14 @@ export type ProfileError =
   | "invalidJson"
   | "graphError"
   | "version"
+  | "samplingError"
+  | "rebindLocked"
   | "invalidName"
   | "invalidPath"
   | "invalidDefault"
+  | "invalidKey"
+  | "largeValue"
+  | "unsafeNumber"
   | "invalidReference"
   | "invalidOutput"
   | "invalidLabel"
@@ -112,6 +143,20 @@ export function readProfileGraph(raw: string): ProfileGraph | null {
       )
     )
       return null;
+    // 计划是只读增强；旧原生、部分字段或无效计数不会破坏整个编辑器。
+    const plan = value.executionPlan;
+    if (
+      !record(plan) ||
+      typeof plan.activeNodeCount !== "number" ||
+      typeof plan.totalNodeCount !== "number" ||
+      !Number.isSafeInteger(plan.activeNodeCount) ||
+      !Number.isSafeInteger(plan.totalNodeCount) ||
+      plan.activeNodeCount < 0 ||
+      plan.activeNodeCount > plan.totalNodeCount ||
+      !Array.isArray(plan.outputNodeIds) ||
+      !plan.outputNodeIds.every(text)
+    )
+      delete value.executionPlan;
     return value as ProfileGraph;
   } catch {
     return null;
@@ -136,11 +181,11 @@ export function readParamMap(raw?: string): ParamMap | null {
 
 /** 与原生 reserved keys 和单独写入的内置参数隔离；禁止以点号键或别名绕过。 */
 const reserved = new Set(
-  "model prompt n size quality response_format images stream partial_images output_format outputformat output_compression outputcompression background moderation seed noise_seed input_fidelity inputfidelity aspect_ratio resolution style width height negative negativeprompt negative_prompt steps cfg layout params mask provider workflowhash profilerevision".split(
+  "model prompt n size quality response_format images stream partial_images output_format outputformat output_compression outputcompression background moderation seed noise_seed input_fidelity inputfidelity aspect_ratio resolution style width height negative negativeprompt negative_prompt steps cfg layout params mask provider workflowhash executionhash profilerevision".split(
     " ",
   ),
 );
-const special = /^(sampler|sampler_name|scheduler)$/i;
+
 const custom = (name: string) =>
   /^[a-zA-Z][a-zA-Z0-9_]*$/.test(name) &&
   !reserved.has(name.toLowerCase()) &&
@@ -167,6 +212,7 @@ export function acceptsDefault(
 
 export function validProfileShape(task?: ImageGenTaskContract): boolean {
   const p = task?.profile;
+  if (!safeNumbers(task)) return false;
   const ids = task?.outputs?.nodeIds;
   if (ids !== undefined && (!Array.isArray(ids) || !ids.every(text)))
     return false;
@@ -201,13 +247,20 @@ export function copyProfileItem(
   workflow: string,
   id: string,
   label: string,
+  directory: readonly string[] = [],
 ): ImageGenModelItem {
   const used = new Set(models.map((m) => m.model.trim().toLowerCase()));
+  for (const route of directory) {
+    used.add(route.trim().toLowerCase());
+    used.add(
+      comfyModelIdFromWorkflow(route.replaceAll("\\", "/")).toLowerCase(),
+    );
+  }
   let index = 2;
   const base = source.model.trim();
   while (used.has(`${base}-${index}`.toLowerCase())) index++;
   return {
-    ...structuredClone(source),
+    ...cloneAppSettings(source),
     id,
     model: `${base}-${index}`,
     name: label,
@@ -223,19 +276,8 @@ export function profileKey(
   endpoint: string,
   channel?: Partial<ImageGenChannelValue>,
 ) {
-  const effective = (
-    [
-      "defaultSize",
-      "supportedResolutions",
-      "supportedRatios",
-      "supportedQualities",
-      "supportedThinking",
-      "defaultQuality",
-      "customPrompt",
-    ] as const
-  ).map((key) => item[key]?.trim() || channel?.[key]?.trim() || "");
   return JSON.stringify([
-    effective,
+    effectiveCapabilities(item, channel),
     item.id,
     item.model,
     endpoint,
@@ -260,7 +302,7 @@ export function startProfile(
       !custom(name) ||
       typeof path !== "string" ||
       !path.trim() ||
-      special.test(name) ||
+      advancedOnly(name) ||
       isSpecial(path)
     )
       continue;
@@ -286,6 +328,7 @@ export function startProfile(
     .map(([, v]) => ({ ...v }));
   const form: ProfileDraft = {
     standard: standardRows(item, map),
+    sampling: samplingChoices(item, map),
     autoOperation: !task?.operation,
     imageSyntax: p ? p.imageSyntax : "none",
     label: p?.label || item.name?.trim() || item.model,
@@ -313,10 +356,15 @@ export function rejectedDefault(
       const schema = input?.schema;
       if (
         !input ||
+        !safeNumbers(value) ||
         !(
           input.workbenchEditable === true ||
-          (input.agentWritable ??
-            (input.exposed && input.exposure === "advanced"))
+          (input.exposed !== false &&
+            input.exposure !== "locked" &&
+            (input.agentWritable === true ||
+              (input.agentWritable === undefined &&
+                input.exposed === true &&
+                input.exposure === "advanced")))
         ) ||
         !Array.isArray(input.mapsTo) ||
         !input.mapsTo.length ||
@@ -380,6 +428,24 @@ function validValue(
   return c.type !== "image" && typeof value === c.type;
 }
 
+/** 只撤销本项的 exposure 覆盖，不改动 options、范围及未知扩展字段。 */
+function setExposure(
+  controls: ImageGenAgentControls,
+  name: string,
+  exposure: ProfileRow["exposure"],
+) {
+  const previous = controls[name];
+  if (exposure === "basic" && previous?.exposure !== "basic") return false;
+  if (exposure) controls[name] = { ...previous, exposure };
+  else if (previous?.exposure !== undefined) {
+    const inherited = { ...previous };
+    delete inherited.exposure;
+    if (Object.keys(inherited).length) controls[name] = inherited;
+    else delete controls[name];
+  }
+  return true;
+}
+
 /** 同一校验用于预览和提交。保留未知字段及继承映射；确认只对眼前这一版图有效。 */
 export function buildProfile(
   item: ImageGenModelItem,
@@ -389,6 +455,7 @@ export function buildProfile(
   previous: Profile | undefined,
   confirmedHash: string,
   copy = false,
+  revisionContext?: RevisionContext,
 ): { error: ProfileError; detail?: string } | { item: ImageGenModelItem } {
   if (!text(graph.workflowHash)) return { error: "graphError" };
   if (
@@ -398,6 +465,8 @@ export function buildProfile(
   )
     return { error: "version" };
   if (!form.label.trim()) return { error: "invalidLabel" };
+  if (!safeNumbers(item.taskContract) || !safeNumbers(item.agentControls))
+    return { error: "unsafeNumber" };
   const task = item.taskContract;
   const p = task?.profile;
   const nextMap = { ...map };
@@ -406,6 +475,9 @@ export function buildProfile(
   const defaults = { ...p?.defaults };
   const candidates = new Map(graph.candidates.map((c) => [c.path, c]));
   const original = startProfile(item, map);
+  const conflict = applySampling(form.sampling, graph, nextMap, controls, copy);
+  if (conflict !== undefined)
+    return { error: "samplingError", detail: conflict };
   for (const r of original.rows) {
     if (form.rows.some((row) => row.original === r.name)) continue;
     delete nextMap[r.name];
@@ -416,10 +488,14 @@ export function buildProfile(
   }
   const auto = automaticMap(graph);
   const claimed = new Map<string, string>();
+  const standardNames = new Set<string>();
   for (const row of form.standard) {
     const { name, path, multiple, exposure } = row;
-    if (!roles.some((k) => k === name))
+    if (!roles.some((k) => k === name) || standardNames.has(name))
       return { error: "invalidName", detail: name };
+    standardNames.add(name);
+    if ((multiple && path) || multiple?.some((p) => !p.trim()))
+      return { error: "invalidPath", detail: name };
     if (multiple)
       nextMap[name] = !multiple.length && map[name] === "" ? "" : multiple;
     else if (path) nextMap[name] = path;
@@ -434,19 +510,19 @@ export function buildProfile(
         (name === "prompt" || path || multiple)
       )
         return { error: "invalidPath", detail: dest };
-      if (claimed.has(canonical(dest)) && claimed.get(canonical(dest)) !== name)
+      if (claimed.has(canonical(dest)) || advancedOnly(dest))
         return { error: "invalidPath", detail: dest };
       claimed.set(canonical(dest), name);
     }
-    if (exposure && exposure !== item.agentControls?.[name]?.exposure) {
-      if (exposure === "basic") return { error: "denied", detail: name };
-      controls[name] = { ...controls[name], exposure };
-    }
+    if (!setExposure(controls, name, exposure))
+      return { error: "denied", detail: name };
     if (Object.keys(row.ui).length) ui[name] = row.ui;
     if (stage(name)) {
       if (!row.value) delete defaults[name];
-      else if (paths.length === 1) {
-        const c = candidates.get(paths[0]);
+      else if (paths.length) {
+        const c = graph.candidates.find(
+          (c) => canonical(c.path) === canonical(paths[0]),
+        );
         if (!c) return { error: "invalidPath", detail: name };
         defaults[name] = readDefault(row.value, c.type);
       } else return { error: "invalidDefault", detail: name };
@@ -462,10 +538,16 @@ export function buildProfile(
       !custom(name) ||
       used.has(name) ||
       (row.original
-        ? name !== row.original
-        : [map, controls, ui, defaults].some((m) => Object.hasOwn(m, name)))
+        ? name !== row.original || !original.rows.some((r) => r.name === name)
+        : [nextMap, ui, defaults].some((m) => Object.hasOwn(m, name)))
     )
       return { error: "invalidName", detail: name };
+    if (!row.original && Object.hasOwn(controls, name)) {
+      if (controls[name].exposure !== "locked")
+        return { error: "invalidName", detail: name };
+      if (exposure !== "locked" || row.ui.editable === true)
+        return { error: "rebindLocked", detail: name };
+    }
     used.add(name);
     if (
       !c ||
@@ -480,16 +562,13 @@ export function buildProfile(
     )
       return { error: "invalidPath", detail: path };
     if (
-      special.test(name) ||
+      advancedOnly(name) ||
       isSpecial(path) ||
       protectedSet.has(canonical(path)) ||
       claimed.has(canonical(path))
     )
       return { error: "denied", detail: name };
-    if (
-      exposure === "basic" &&
-      item.agentControls?.[name]?.exposure !== "basic"
-    )
+    if (!setExposure(controls, name, exposure))
       return { error: "denied", detail: name };
     if (
       row.ui.step !== undefined &&
@@ -497,27 +576,44 @@ export function buildProfile(
     )
       return { error: "invalidStep", detail: name };
     nextMap[name] = path;
-    if (exposure) controls[name] = { ...controls[name], exposure };
     if (Object.keys(row.ui).length) ui[name] = row.ui;
-    if (row.value === "" && !row.explicitEmpty) delete defaults[name];
+    if (row.tree) {
+      const result = treeValue(row.tree);
+      if ("error" in result) return { error: result.error, detail: name };
+      defaults[name] = result.value;
+    } else if (row.value === "" && !row.explicitEmpty) delete defaults[name];
     else defaults[name] = readDefault(row.value, c.type);
+  }
+  // 高级 JSON 中的多目标和自动语义也占用物理落点，不能借 inputs. 或大小写重绑。
+  for (const [name, value] of Object.entries({ ...auto, ...nextMap })) {
+    if (standardNames.has(name)) continue;
+    for (const path of targets(value)) {
+      if (claimed.has(canonical(path)))
+        return { error: "invalidPath", detail: path };
+    }
   }
   // 也校验来自高级 JSON 的默认值，不能仅凭 ui.hidden 或节点 schema 授权。
   for (const [name, value] of Object.entries(defaults)) {
-    const path = targets(nextMap[name] ?? auto[name]);
-    const c = path.length === 1 ? candidates.get(path[0]) : undefined;
-    if (
-      !c ||
-      protectedSet.has(canonical(c.path)) ||
-      !acceptsDefault(
-        name,
-        c.path,
-        controls[name]?.exposure ?? "",
-        ui[name]?.editable,
-      ) ||
-      !validValue(value, c, controls[name] ?? {})
-    )
-      return { error: "invalidDefault", detail: name };
+    if (!safeNumbers(value)) return { error: "unsafeNumber", detail: name };
+    const paths = targets(nextMap[name] ?? auto[name]);
+    if (!paths.length) return { error: "invalidDefault", detail: name };
+    for (const path of paths) {
+      const c = graph.candidates.find(
+        (c) => canonical(c.path) === canonical(path),
+      );
+      if (
+        !c ||
+        protectedSet.has(canonical(c.path)) ||
+        !acceptsDefault(
+          name,
+          c.path,
+          controls[name]?.exposure ?? "",
+          ui[name]?.editable,
+        ) ||
+        !validValue(value, c, controls[name] ?? {})
+      )
+        return { error: "invalidDefault", detail: name };
+    }
   }
   const inputs = { ...task?.inputs };
   const paths = new Set<string>();
@@ -555,7 +651,7 @@ export function buildProfile(
     label,
     ...(form.imageSyntax ? { imageSyntax: form.imageSyntax } : {}),
     workflowHash: graph.workflowHash,
-    revision: copy ? 1 : (previous?.revision ?? 0) + 1,
+    revision: 1,
     ui,
     defaults: Object.keys(defaults).length ? defaults : undefined,
   };
@@ -572,16 +668,31 @@ export function buildProfile(
       adapter: "image",
       nodeIds: form.outputs.length ? form.outputs : undefined,
     };
-  return {
-    item: {
-      ...item,
-      name: label,
-      paramMap:
-        JSON.stringify(map) === JSON.stringify(nextMap)
-          ? item.paramMap
-          : JSON.stringify(nextMap, null, 2),
-      agentControls: Object.keys(controls).length ? controls : undefined,
-      taskContract: nextTask,
-    },
+  const next = {
+    ...item,
+    name: label,
+    paramMap:
+      JSON.stringify(map) === JSON.stringify(nextMap)
+        ? item.paramMap
+        : JSON.stringify(nextMap, null, 2),
+    agentControls: Object.keys(controls).length ? controls : undefined,
+    taskContract: nextTask,
   };
+  if (previous && !copy) {
+    // 不能使用已被高级编辑器改动的草稿作为面板基线。独立调用时回退到输入项。
+    const channel = revisionContext?.channel ?? {
+      paramMap: JSON.stringify(map),
+    };
+    const before =
+      revisionContext?.baseline ??
+      profileExecutionKey(
+        { ...item, taskContract: { ...task, profile: previous } },
+        channel,
+      );
+    profile.revision =
+      previous.revision + Number(before !== profileExecutionKey(next, channel));
+    if (!Number.isSafeInteger(profile.revision))
+      return { error: "invalidJson" };
+  }
+  return { item: next };
 }

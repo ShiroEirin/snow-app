@@ -23,6 +23,8 @@ import { imageGenerationStatusKey } from "../utils/imageGenerationState";
 import { ImageGenPromptParams } from "./ImageGenPromptParams";
 import { ImageGenToolbar } from "./ImageGenToolbar";
 import {
+  imageGenRetryHistory,
+  imageGenRunOptions,
   runImageGenCall,
   type ImageGenOutput,
   type ImageGenVersionMode,
@@ -33,6 +35,7 @@ import {
   classifyImageGenError,
   columnsForCount,
   formatParamValue,
+  gallerySlotParams,
   generatedImageSrc,
   imageGenErrorTitleKey,
   IMG_TALL_RATIO,
@@ -59,7 +62,12 @@ type RetryState =
       status: "running";
       streamingImages: NonNullable<ToolCallInfo["streamingImages"]>;
     }
-  | { status: "failed"; error: string; argsJson: string };
+  | {
+      status: "failed";
+      error: string;
+      argsJson: string;
+      history: ReturnType<typeof imageGenRetryHistory>;
+    };
 
 export const ImageGenToolCall = ({
   toolCall,
@@ -74,18 +82,31 @@ export const ImageGenToolCall = ({
   // 复用 mcp:call-tool 以指定参数执行，流式 partial_image 实时预览，
   // 结果覆盖展示（组件内 state，不写回会话）。
   // ------------------------------------------------------------------
+  /** 以某张结果图为参考重生成（轻量图生图工作台） */
+  const [refEdit, setRefEdit] = useState<{
+    item: GalleryItem;
+    prompt: string;
+    error?: string;
+  } | null>(null);
+
   const [retry, setRetry] = useState<RetryState>({ status: "idle" });
   const [output, setOutput] = useState<ImageGenOutput>();
   const currentArgs = output?.argsJson ?? toolCall.arguments;
-  const currentResult = useMemo(
-    () => output?.parsed ?? parseImageGenResult(toolCall.result),
-    [output, toolCall.result],
+  const failedHistory = retry.status === "failed" ? retry.history : undefined;
+  const currentResult = useMemo(() => {
+    const source = output?.parsed ?? parseImageGenResult(toolCall.result);
+    return failedHistory ? { ...source, history: failedHistory } : source;
+  }, [output, toolCall.result, failedHistory]);
+  const options = useMemo(
+    () => imageGenRunOptions(currentArgs, currentResult),
+    [currentArgs, currentResult],
   );
   const handleGenerate = useCallback(
     async (
       argsJson: string,
       version: ImageGenVersionMode = "checked",
     ): Promise<void> => {
+      if (!options.canRun || retry.status === "running") return;
       setRetry({ status: "running", streamingImages: [] });
       try {
         const next = await runImageGenCall(
@@ -101,16 +122,23 @@ export const ImageGenToolCall = ({
             );
           },
         );
+        setRefEdit(null);
         setOutput(next);
         setRetry({ status: "idle" });
       } catch (error) {
-        setRetry({ status: "failed", error: getErrorMessage(error), argsJson });
+        setRetry({
+          status: "failed",
+          error: getErrorMessage(error),
+          argsJson,
+          history: imageGenRetryHistory(error, currentResult.history),
+        });
       }
     },
-    [toolCall, currentResult.history],
+    [toolCall, currentResult.history, options.canRun, retry.status],
   );
 
   const handleVariant = useCallback((): void => {
+    if (!options.canVary) return;
     try {
       void handleGenerate(withVariantSeed(currentArgs, randomVariantSeed()));
     } catch (error) {
@@ -118,19 +146,18 @@ export const ImageGenToolCall = ({
         status: "failed",
         error: getErrorMessage(error),
         argsJson: currentArgs,
+        history: imageGenRetryHistory(error, currentResult.history),
       });
     }
-  }, [handleGenerate, currentArgs]);
-
-  /** 以某张结果图为参考重生成（轻量图生图工作台） */
-  const [refEdit, setRefEdit] = useState<{
-    item: GalleryItem;
-    prompt: string;
-    error?: string;
-  } | null>(null);
+  }, [handleGenerate, currentArgs, options.canVary, currentResult.history]);
 
   const handleRegenerateWithRef = useCallback(async (): Promise<void> => {
-    if (!refEdit?.item.image || retry.status === "running") return;
+    if (
+      !options.canReference ||
+      !refEdit?.item.image ||
+      retry.status === "running"
+    )
+      return;
     setRetry({ status: "running", streamingImages: [] });
     try {
       const next = await withReferenceImage(
@@ -138,15 +165,23 @@ export const ImageGenToolCall = ({
         refEdit.item.image,
         refEdit.prompt,
         window.snow.resolveLibraryImage,
+        currentResult,
       );
       setRefEdit(null);
       await handleGenerate(next);
     } catch (error) {
-      // 尚未构造出参考图请求，不能让重试误发原始文生图请求。
-      setRetry({ status: "idle" });
+      // 尚未构造出参考图请求，恢复原状态及其路由，不把原始文生图当换图重发。
+      setRetry(retry);
       setRefEdit({ ...refEdit, error: getErrorMessage(error) });
     }
-  }, [refEdit, retry.status, currentArgs, handleGenerate]);
+  }, [
+    refEdit,
+    retry,
+    currentArgs,
+    handleGenerate,
+    currentResult,
+    options.canReference,
+  ]);
 
   // 图片真实宽高比探测：index → width/height，加载完成后驱动卡片比例
   const [ratios, setRatios] = useState<Record<number, number>>({});
@@ -198,7 +233,7 @@ export const ImageGenToolCall = ({
   const historyPanel = (
     <ImageGenHistoryPanel
       result={currentResult}
-      workflowRequest={!!parsedArgs?.hasVersionConstraint}
+      options={options}
       failed={retry.status === "failed" ? retry.error : undefined}
       onRun={(version) =>
         void handleGenerate(
@@ -401,20 +436,6 @@ export const ImageGenToolCall = ({
     </>
   );
 
-  // Rust 端部分失败时会在 contentPreview 末尾追加 "X/Y parallel requests
-  // failed: <原因>"；该字段默认只给模型看，这里仅在部分失败时向用户
-  // 展示失败摘要，正常 summary 不展示。
-  const partialFailureNote = useMemo(() => {
-    if (parsedResult.type !== "success") {
-      return "";
-    }
-    const preview = parsedResult.contentPreview ?? "";
-    const failedMatch = preview.match(
-      /(\d+\/\d+ parallel requests failed: [\s\S]*)$/,
-    );
-    return failedMatch ? failedMatch[1] : "";
-  }, [parsedResult]);
-
   // 失败原因分类：本地化标题（i18n）+ 原始英文详情（后端完整消息）。
   const classifiedError = useMemo(
     () =>
@@ -612,10 +633,10 @@ export const ImageGenToolCall = ({
       <div className="tool-call-imagegen tool-call-imagegen-result">
         <ImageGenToolbar
           imageCount={resultImageCount}
-          seed={effectiveParams?.seed ?? parsedArgs?.seed}
+          seed={gallerySlotParams(parsedArgs, effectiveParams).seed}
           seedSource={effectiveParams?.seedSource}
           variantRunning={retry.status === "running"}
-          onVariant={handleVariant}
+          onVariant={options.canVary ? handleVariant : undefined}
           onCopyArgs={() => void handleCopyArgs()}
           copiedArgs={copiedArgs}
           onCopyImage={() => void handleCopyImage()}
@@ -687,7 +708,7 @@ export const ImageGenToolCall = ({
                     </span>
                   ) : null}
                 </button>
-                {item.image ? (
+                {item.image && options.canReference ? (
                   <button
                     type="button"
                     className="tool-call-imagegen-figure-edit"
@@ -735,22 +756,8 @@ export const ImageGenToolCall = ({
           </div>
         ) : null}
 
-        {/* 部分失败：n 张中有失败时展示失败摘要（正常 summary 不展示） */}
-        {partialFailureNote ? (
-          <div
-            className="tool-call-imagegen-partial-warning"
-            role="alert"
-            title={partialFailureNote}
-          >
-            <AlertCircle size={12} aria-hidden="true" />
-            <span>
-              {t("toolCall.imagegen.partialFailed")} {partialFailureNote}
-            </span>
-          </div>
-        ) : null}
-
         {/* 以图为参考重生成（轻量图生图工作台） */}
-        {refEdit ? (
+        {refEdit && options.canReference ? (
           <div className="tool-call-imagegen-edit-panel">
             <span className="tool-call-imagegen-edit-title">
               {t("toolCall.imagegen.refEditTitle")}

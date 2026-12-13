@@ -4,10 +4,77 @@ import {
   layoutErrorI18nKey,
   resolveRequestSeed,
   workflowRequestAllowedKeys,
+  workflowInputIssue,
+  presetReferenceCount,
+  type ComfyWorkbenchControls,
 } from "./comfyContract.ts";
 import type { useI18n } from "../../i18n";
 import { drawingText } from "./drawingWorkbenchText.ts";
+import {
+  occupiedReferences,
+  resolveImagePlaceholders,
+  type DrawingReferenceSlots,
+} from "./drawingReferences.ts";
+import type { ImageGenTaskContract } from "../sidebar/imagegenSettings/types";
 import type { DrawingWorkflow } from "./useDrawingWorkflow";
+
+/** 表单提示与提交复核共用同一个门禁。不能把有缺口的角色列表压紧后交给后端。 */
+export function workflowInputWarning(
+  {
+    binding,
+    task,
+    comfyControls,
+    promptWritable,
+    refImages,
+    contract,
+  }: {
+    binding: { blocked: boolean };
+    task?: ImageGenTaskContract;
+    comfyControls: ComfyWorkbenchControls | null;
+    promptWritable: boolean;
+    refImages: DrawingReferenceSlots;
+    contract: { workflowHash?: string } | null;
+  },
+  { t, locale }: Pick<ReturnType<typeof useI18n>, "t" | "locale">,
+): string | null {
+  const count = occupiedReferences(refImages).length;
+  const issue = workflowInputIssue({
+    blocked: binding.blocked,
+    upscale: task?.operation === "upscale",
+    imageSlots: comfyControls?.imageSlots,
+    promptWritable,
+    referenceCount: count,
+    referenceSpan: refImages.length,
+    ready: !!comfyControls,
+    task,
+    writableRoles: comfyControls?.roles,
+  });
+  if (issue === "referenceGap")
+    return drawingText(locale, issue).replace(
+      "{slot}",
+      String(refImages.findIndex((image) => !image) + 1),
+    );
+  if (issue === "exactReferences")
+    return drawingText(locale, issue)
+      .replace("{count}", String(presetReferenceCount(task)))
+      .replace("{current}", String(count));
+  if (
+    issue === "unavailable" &&
+    contract?.workflowHash &&
+    task?.profile &&
+    contract.workflowHash !== task.profile.workflowHash
+  )
+    return drawingText(locale, "changed");
+  if (issue) return drawingText(locale, issue);
+  if (!count) return null;
+  if (!comfyControls)
+    return t("rightPanel.aiDrawing.workflowContractRefBlocked");
+  const limit = comfyControls.roles.length;
+  if (!limit) return t("rightPanel.aiDrawing.refUnsupportedWorkflow");
+  return count > limit
+    ? t("rightPanel.aiDrawing.refLimitExceeded", { values: { count: limit } })
+    : null;
+}
 
 /** 从通用生成参数中剥离云端配置。失败时调用方必须丢弃整个请求。 */
 export function prepareDrawingRequest(
@@ -31,6 +98,31 @@ export function prepareDrawingRequest(
     comfyLayout,
     comfyLayoutCanvasSize,
   } = workflow;
+  if (workflowDriven) {
+    // 图片由调用方在通过门禁后从本次草稿逐槽读取，不允许复用旧请求的 images。
+    delete args.images;
+    const warning = workflowInputWarning(workflow, { t, locale });
+    if (warning) return warning;
+  }
+  // 展开后再校验工作流 prompt 的 schema；none 模式也不能忽略失效的编号。
+  if (typeof args.prompt === "string") {
+    const { expanded, unresolved } = resolveImagePlaceholders(
+      args.prompt,
+      workflow.refImages,
+      workflow.imageSyntax,
+    );
+    if (unresolved.length) {
+      return t("rightPanel.aiDrawing.refPlaceholderOutOfRange", {
+        values: {
+          refs: unresolved.map((n) => `{{Image ${n}}}`).join("、"),
+          count: occupiedReferences(workflow.refImages).length,
+        },
+      });
+    }
+    if (expanded.trim()) args.prompt = expanded.trim();
+    else if (workflow.promptOptional) delete args.prompt;
+    else return `${drawingText(locale, "invalid")}: prompt`;
+  }
   // 只认当前草稿的历史约束。契约未就绪时不能降级成无指纹请求。
   delete args.executionHash;
   if (executionHash !== undefined) {

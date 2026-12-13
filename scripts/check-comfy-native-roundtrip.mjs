@@ -245,6 +245,8 @@ async function loadFormLogic() {
     export * from './rightPanel/drawingWorkflowRequest';
     export * from './rightPanel/drawingSnapshot';
     export * from './rightPanel/drawingJson';
+    export {runImageGenCall, imageGenRunArgs} from './mainContent/chatMessages/toolCalls/imagegenRun';
+    export {parseImageGenResult} from './mainContent/chatMessages/toolCalls/imagegenUtils';
   `,
       resolveDir: fileURLToPath(
         new URL("../src/renderer/components/", import.meta.url),
@@ -267,8 +269,23 @@ async function roundtrip(native) {
     "base64",
   );
   const posts = [];
+  const views = [];
   const api = await loadFormLogic();
   const types = {
+    QaUpload: {
+      input: { required: { source: ["STRING", { image_upload: true }] } },
+      output: ["IMAGE"],
+    },
+    QaRender: {
+      input: { required: { pixels: ["IMAGE"], prompt: ["STRING", {}] } },
+      output: ["IMAGE"],
+      output_node: true,
+    },
+    PreviewImage: {
+      input: { required: { images: ["IMAGE"] } },
+      output: [],
+      output_node: true,
+    },
     LoadImage: {
       input: { required: { image: ["STRING"] } },
       output: ["IMAGE"],
@@ -315,21 +332,35 @@ async function roundtrip(native) {
       posts.push(api.parseDrawingJson(Buffer.concat(chunks).toString()).prompt);
       return reply({ prompt_id: "qa-" + posts.length, number: posts.length });
     }
-    if (path.startsWith("/history/"))
+    if (path.startsWith("/history/")) {
+      const job = Number(path.slice(12));
+      const batch = posts[job - 1]?.[3]?.inputs?.prompt === "partial fixture";
       return reply({
         [path.slice(9)]: {
           status: { completed: true, status_str: "success" },
           outputs: {
             3: {
-              images: [
-                { filename: "pixel.png", subfolder: "", type: "output" },
-              ],
+              images: (batch
+                ? ["first.png", "missing.png", "last.png"]
+                : ["pixel.png"]
+              ).map((filename) => ({
+                filename,
+                subfolder: "",
+                type: "output",
+              })),
             },
           },
         },
       });
-    if (path === "/view")
+    }
+    if (path === "/view") {
+      const filename = new URL(req.url, "http://127.0.0.1").searchParams.get(
+        "filename",
+      );
+      views.push(filename);
+      if (filename === "missing.png") return res.writeHead(503).end();
       return res.writeHead(200, { "content-type": "image/png" }).end(png);
+    }
     if (path === "/queue")
       return reply({ queue_running: [], queue_pending: [] });
     res.writeHead(404).end();
@@ -455,6 +486,9 @@ async function roundtrip(native) {
     assert.equal(image.sourceKind, "mcp_imagegen");
     assert.equal(image.profileLabel, "Tint");
     assert.equal(image.profileRevision, 1);
+    assert.equal(image.hasWorkflowSnapshot, true);
+    assert.equal(out.canVarySeed, false);
+    assert.equal(out.inputImageCount, 1);
     assert.equal(image.workflowHash, undefined);
     assert.equal(out.content[0]._snowInsertedImageId, undefined);
     console.log(
@@ -593,6 +627,11 @@ async function roundtrip(native) {
         local: true,
         selectedEntry: { channelId: provider, item: app },
         comfyControls: controls,
+        refImages: [],
+        promptWritable: controls.visible.has("prompt"),
+        imageSyntax: "none",
+        contract,
+        task: app.taskContract,
         profile: app.taskContract.profile,
         comfySize: "",
         comfySizeOptions: [],
@@ -786,6 +825,9 @@ async function roundtrip(native) {
       local: true,
       isComfyEntry: true,
       selectedEntry: { id: stages.model, channelId: provider, item: stages },
+      refImages: [],
+      promptWritable: true,
+      imageSyntax: "none",
       task,
       profile: task.profile,
       contract: c,
@@ -1023,6 +1065,19 @@ async function roundtrip(native) {
         }
       },
     );
+    const { verifyLifecycle } = await import("./comfy-qa-lifecycle.mjs");
+    await verifyLifecycle({
+      native,
+      api,
+      verify,
+      png,
+      channel,
+      provider,
+      views,
+      posts,
+      stages,
+      baseUrl,
+    });
     if (failures.length)
       throw new AggregateError(failures, "isolated regression");
   } finally {

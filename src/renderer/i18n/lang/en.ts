@@ -776,11 +776,11 @@ export const en = {
     "Are you sure you want to delete this conversation?",
   "sidebar.chatDeleteConfirmTitle": "Confirm deletion",
   "sidebar.chatDeleteImagesOption":
-    "Also delete the {{count}} image(s) generated in this conversation (removed from the image library)",
+    "Delete {{count}} generated image(s) unique to this conversation from the library. Shared images and those with unknown ownership are kept.",
   "sidebar.chatDeleteImagesOptionBatch":
-    "Also delete the {{count}} image(s) generated in the selected conversations (removed from the image library)",
+    "Delete {{count}} generated image(s) unique to the selected conversations from the library. Shared images and those with unknown ownership are kept.",
   "sidebar.chatDeleteImagesNote":
-    "Uncheck to keep generated images in the image library.",
+    "Leave unchecked to keep all images in the library.",
   "sidebar.chatDeleteMemoriesOption":
     "Also delete the {{count}} project memories saved from this conversation",
   "sidebar.chatDeleteMemoriesOptionBatch":
@@ -2743,7 +2743,7 @@ export const en = {
     "Delete this image? It will also be removed from the conversation.",
   "settings.imageLibraryMigrateTitle": "Migrate images",
   "settings.imageLibraryMigrateConfirm":
-    "Images in the library will be moved to: {{dir}}. Original images are kept until the migration completes; cancelling or failing rolls back automatically.",
+    "Copy the library to {{dir}} and switch after verification. Originals stay on the old disk and still use space. Conflicting files are never overwritten. Cancellation or failure removes only verified new copies.",
   "settings.imageLibraryMigrateStart": "Start migration",
   "settings.imageLibraryMigrateProgress":
     "Migrating images {{current}}/{{total}}",

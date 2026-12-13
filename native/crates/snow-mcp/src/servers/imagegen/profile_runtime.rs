@@ -156,11 +156,23 @@ pub(super) struct Execution<'a> {
 }
 
 impl<'a> Execution<'a> {
+    #[cfg(test)]
     pub(super) fn resolve(
         args: &Value,
         item: Option<&'a ImageGenModelItem>,
         graph: &Value,
         image_counts: impl Iterator<Item = usize>,
+    ) -> Result<Self> {
+        Self::resolve_with_info(args, item, graph, image_counts, None)
+    }
+
+    /// 角色在上传前落到真实的文件名控件；未知加载器不能仅凭 nodePath 授权。
+    pub(super) fn resolve_with_info(
+        args: &Value,
+        item: Option<&'a ImageGenModelItem>,
+        graph: &Value,
+        image_counts: impl Iterator<Item = usize>,
+        info: Option<&Value>,
     ) -> Result<Self> {
         // 同图、同版本也可属于不同预设。以 annotate 返回的模型项 ID 为准。
         check_identity(args, "workflowProfileId", item.map(|m| m.id.as_str()))?;
@@ -213,43 +225,7 @@ impl<'a> Execution<'a> {
             }
         };
         let inputs = task.and_then(|t| t.get("inputs"));
-        if inputs.is_some_and(|v| !v.is_object()) {
-            return Err(invalid("taskContract.inputs must be an object"));
-        }
-        if inputs.and_then(Value::as_object).is_some_and(|fields| {
-            fields
-                .keys()
-                .any(|name| name.starts_with("image_") && !is_image_semantic(name))
-        }) {
-            return Err(invalid(
-                "taskContract.inputs uses image, image2, ...; do not use image_N",
-            ));
-        }
-        let slots = workflow::declared_image_slot_map(inputs, graph).map_err(invalid)?;
-        if profile.is_some() && needs_image && slots.is_empty() {
-            return Err(invalid(
-                "image profiles require taskContract.inputs.image with role and nodePath",
-            ));
-        }
-        for i in 1..=slots.len() {
-            let name = if i == 1 {
-                "image".to_string()
-            } else {
-                format!("image{i}")
-            };
-            // 旧版契约可能只有 nodePath；新预设必须同时给出非空角色。
-            let role = inputs
-                .and_then(|v| v.get(&name))
-                .and_then(|v| v.get("role"));
-            if !slots.contains_key(&name)
-                || ((profile.is_some() || role.is_some())
-                    && role
-                        .and_then(Value::as_str)
-                        .is_none_or(|s| s.trim().is_empty()))
-            {
-                return Err(invalid(format!("taskContract.inputs requires contiguous image slots with role and nodePath; check `{name}`")));
-            }
-        }
+        let slots = workflow::task_image_slots(graph, info, task).map_err(invalid)?;
         // 在上传第一张前检查整批，不能按最大组的长度放过较短的组。
         for count in image_counts {
             if needs_image && count == 0 {
@@ -308,40 +284,23 @@ impl<'a> Execution<'a> {
     ) -> Result<crate::comfyui::profile::WorkflowScope<'g>> {
         let task = self.item.and_then(|m| m.task_contract.as_ref());
         let scope = crate::comfyui::profile::WorkflowScope::new(graph, info, task);
-        if self
-            .node_ids
-            .iter()
-            .any(|id| !scope.output_nodes.iter().any(|n| &n.id == id))
-        {
-            return Err(invalid(
-                "outputs.nodeIds must select terminal workflow outputs",
-            ));
-        }
+        scope.ensure_valid().map_err(invalid)?;
         if self.profile.is_some() || !self.slots.is_empty() {
-            let active =
-                workflow::declared_image_slot_map(self.inputs, &scope.graph).map_err(invalid)?;
+            let active = scope
+                .image_slots
+                .as_ref()
+                .map_err(|message| invalid(message.clone()))?;
+            // 清单缺失、输出改选或插件声明改变时，绝不能继续使用上一次解析的上传目标。
+            if active != &self.slots {
+                return Err(invalid(
+                    "image slots changed; refresh the workflow contract",
+                ));
+            }
             let bound: HashSet<_> = active
                 .values()
                 .flatten()
                 .map(|p| workflow::normalize_path(p))
                 .collect();
-            // Autogrow 只推导已挂到槽位的 LoadImage；新预设要覆盖其余可达的控制图等输入。
-            if self.profile.is_some()
-                && scope
-                    .graph
-                    .as_object()
-                    .into_iter()
-                    .flatten()
-                    .any(|(id, node)| {
-                        node["class_type"]
-                            .as_str()
-                            .is_some_and(|class| class.contains("LoadImage"))
-                            && node["inputs"]["image"].is_string()
-                            && !bound.contains(&workflow::normalize_path(&format!("{id}.image")))
-                    })
-            {
-                return Err(invalid("taskContract.inputs requires an explicit role and nodePath for every reachable image"));
-            }
             let derived = crate::comfyui::convert::scoped_param_map(&scope);
             if derived
                 .iter()
@@ -501,6 +460,10 @@ pub(super) fn validate_params(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "profile_slot_cases.rs"]
+mod profile_slot_cases;
 
 #[cfg(test)]
 mod tests {

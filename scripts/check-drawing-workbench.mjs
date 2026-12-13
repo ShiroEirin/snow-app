@@ -27,6 +27,7 @@ import {
   cancellationResult,
   createDrawingRun,
   createPromptOptimizationRun,
+  promptUnchanged,
   workflowBinding,
   workflowInputIssue,
   presetReferenceCount,
@@ -1138,6 +1139,12 @@ check("[取消] 先取消后收到 ID 仍定向中止，独立运行互不影响
 });
 
 import {
+  addReferences,
+  occupiedReferences,
+  removeReferences,
+  readDrawingReferences,
+  validReferenceBatch,
+  IMAGE_PLACEHOLDER_RE,
   drawingImageSyntax,
   resolveImagePlaceholders,
 } from "../src/renderer/components/rightPanel/drawingReferences.ts";
@@ -1148,6 +1155,7 @@ import {
 import {
   parseDrawingSnapshot,
   restoreDrawingDraft,
+  snapshotPreviews,
 } from "../src/renderer/components/rightPanel/drawingSnapshot.ts";
 
 check("区分人工授权与 Agent，显式禁写优先，hidden 只管展示", () => {
@@ -1400,7 +1408,10 @@ check(
     assert.throws(() => parseDrawingSnapshot("{}"), /noSnapshot/);
   },
 );
-import { prepareDrawingRequest } from "../src/renderer/components/rightPanel/drawingWorkflowRequest.ts";
+import {
+  prepareDrawingRequest,
+  workflowInputWarning,
+} from "../src/renderer/components/rightPanel/drawingWorkflowRequest.ts";
 
 check(
   "[历史] describe 无执行哈希：恢复后真实提交白名单保留工作台指纹，旧快照回退原指纹",
@@ -1425,6 +1436,8 @@ check(
       contract,
       binding: workflowBinding(contract, profile),
       comfyControls: deriveComfyWorkbenchControls(contract, task),
+      promptWritable: true,
+      refImages: [],
       comfySizeOptions: [],
     };
     const restore = (hashes) =>
@@ -1522,6 +1535,396 @@ check(
     const unlocked = prepare({ ...draft, executionHash: undefined });
     assert.ok(!("executionHash" in unlocked));
     assert.deepEqual(unlocked.params, request.params);
+  },
+);
+
+// 编辑 → 恢复 → 真正的请求装配。只用内存里的快照字节和假图库读取器。
+import { drawingResultSummary } from "../src/renderer/components/rightPanel/drawingWorkbenchText.ts";
+import { registerHooks } from "node:module";
+
+const baseImage = { path: "image/base.png", mimeType: "image/png" };
+const maskImage = { path: "image/mask.png", mimeType: "image/png" };
+const replacement = { path: "upload/new.png", mimeType: "image/png" };
+const rolesTask = {
+  operation: "edit",
+  profile: { ...profile, imageSyntax: "angle" },
+  inputs: {
+    image: { role: "base", nodePath: "1.image" },
+    image2: { role: "mask", nodePath: "2.image" },
+  },
+};
+const rolesContract = {
+  workflowHash: profile.workflowHash,
+  inputs: [input("image2"), input("prompt"), input("image")],
+};
+const rolesWorkflow = {
+  isComfyEntry: true,
+  local: true,
+  selectedEntry: { channelId: "local", id: "edit", item: { id: "p" } },
+  task: rolesTask,
+  profile: rolesTask.profile,
+  contract: rolesContract,
+  binding: workflowBinding(rolesContract, rolesTask.profile),
+  comfyControls: deriveComfyWorkbenchControls(rolesContract, rolesTask),
+  comfyScalarValues: {},
+  comfySizeOptions: [],
+  promptWritable: true,
+  imageSyntax: drawingImageSyntax(true, "edit", rolesTask),
+};
+const language = { locale: "en", t: (key) => key };
+const prepareRefs = (refImages, prompt, patch = {}) => {
+  const args = { prompt };
+  const workflow = { ...rolesWorkflow, refImages, ...patch };
+  const error = prepareDrawingRequest(args, workflow, "", false, language);
+  return { args, error, warning: workflowInputWarning(workflow, language) };
+};
+const pair = addReferences([], [baseImage, maskImage], true, 2).slots;
+const gap = removeReferences(pair, true, (_, i) => i === 0);
+
+check("[角色] 拖入时不跳过无效项，显式预设不开放多余的模板图片", () => {
+  assert.equal(validReferenceBatch(pair, 2), true);
+  assert.equal(validReferenceBatch([maskImage], 2), false);
+  assert.equal(
+    validReferenceBatch([{ ...baseImage, path: " " }, maskImage], 2),
+    false,
+  );
+  const controls = deriveComfyWorkbenchControls(
+    {
+      ...rolesContract,
+      inputs: [...rolesContract.inputs, input("image3", { role: "control" })],
+    },
+    rolesTask,
+  );
+  assert.deepEqual(controls.roles, ["base", "mask"]);
+  assert.equal(controls.capabilities.maxReferenceImages, 2);
+});
+
+check("[角色] 删除首图后编号、预览和占位仍指向第二槽，补图不移动原图", () => {
+  assert.deepEqual(pair, [baseImage, maskImage]);
+  assert.deepEqual(gap, [null, maskImage]);
+  assert.deepEqual(occupiedReferences(gap), [{ index: 1, image: maskImage }]);
+  assert.deepEqual(
+    resolveImagePlaceholders("{{IMAGE 1}} {{Image 2}}", gap, "angle"),
+    {
+      expanded: "{{IMAGE 1}} <image2>",
+      unresolved: [1],
+    },
+  );
+  const filled = addReferences(gap, [replacement], true, 2);
+  assert.equal(galleryReferenceAction(filled), "added");
+  assert.deepEqual(filled.slots, [replacement, maskImage]);
+  assert.equal(filled.slots[1], pair[1]);
+  assert.deepEqual(gap, [null, maskImage]);
+  const sent = prepareRefs(filled.slots, "{{IMAGE 1}} + {{ iMaGe 2 }}");
+  assert.equal(sent.error, null);
+  assert.equal(sent.args.prompt, "<image1> + <image2>");
+});
+
+check("[角色] 定向拖放不改投，批量超限原子拒绝，同图可承担多个角色", () => {
+  const targeted = addReferences([], [maskImage], true, 3, 1);
+  assert.deepEqual(targeted.slots, gap);
+  for (const attempt of [
+    addReferences(gap, [replacement], true, 3, 1),
+    addReferences(gap, [baseImage, replacement], true, 2),
+    addReferences(gap, [replacement], true, 2, 2),
+  ]) {
+    assert.equal(galleryReferenceAction(attempt), "full");
+    assert.equal(attempt.slots, gap);
+  }
+  const three = addReferences(gap, [replacement, replacement], true, 3).slots;
+  assert.deepEqual(three, [replacement, maskImage, replacement]);
+  const deleted = removeReferences(
+    three,
+    true,
+    (ref) => ref.path === replacement.path,
+  );
+  assert.deepEqual(deleted, gap);
+  assert.deepEqual(addReferences(deleted, [maskImage], true, 2).slots, [
+    maskImage,
+    maskImage,
+  ]);
+});
+
+check(
+  "[角色] 表单与实际提交同步拦截缺口、未填满、溢出、无契约和不连续声明",
+  () => {
+    for (const [refImages, patch] of [
+      [gap],
+      [[baseImage]],
+      [[...pair, replacement]],
+      [gap, { task: undefined, profile: undefined }],
+      [pair, { comfyControls: null }],
+      [pair, { task: { ...rolesTask, inputs: { image: {}, image3: {} } } }],
+    ]) {
+      const { error, warning } = prepareRefs(refImages, "edit", patch);
+      assert.ok(warning);
+      assert.equal(error, warning);
+    }
+    assert.match(prepareRefs(gap, "edit").warning, /slot 1/);
+  },
+);
+
+check("[云端] 非工作流仍按路径去重、部分接收、删除后紧凑编号", () => {
+  const cloud = addReferences(
+    [baseImage],
+    [baseImage, maskImage, replacement],
+    false,
+    2,
+  );
+  assert.deepEqual(cloud, {
+    slots: pair,
+    duplicate: true,
+    overLimit: true,
+    added: 1,
+  });
+  const remaining = removeReferences(cloud.slots, false, (_, i) => i === 0);
+  assert.deepEqual(remaining, [maskImage]);
+  assert.equal(
+    resolveImagePlaceholders("{{Image 1}}", remaining, "bracket").expanded,
+    "[Image 1]",
+  );
+});
+
+const checkAsync = async (label, test) => {
+  await test();
+  checks++;
+  console.log(`  ok  ${label}`);
+};
+await checkAsync(
+  "[恢复] 同图不同快照字节逐槽保留；换稿补图不污染旧稿，读失败不跳槽",
+  async () => {
+    const draft = restoreDrawingDraft(
+      parseDrawingSnapshot(
+        drawingJson({
+          channelId: "local",
+          model: "edit",
+          profileId: "p",
+          profileRevision: profile.revision,
+          snapshotId: "snapshot",
+          workflowHash: profile.workflowHash,
+          executionHash: "hash",
+          prompt: "{{IMAGE 2}}",
+          images: [baseImage, baseImage],
+        }),
+      ),
+      rolesWorkflow,
+    );
+    const restored = snapshotPreviews(draft.images, [
+      "data:image/png;base64,QQ==",
+      "data:image/png;base64,Qg==",
+    ]);
+    const gapA = removeReferences(restored, true, (_, i) => i === 0);
+    const other = addReferences([], [replacement], true, 2).slots;
+    const fixed = addReferences(gapA, other, true, 2).slots;
+    assert.equal(
+      prepareRefs(fixed, draft.prompt, { executionHash: draft.executionHash })
+        .args.executionHash,
+      "hash",
+    );
+    const active = () => false;
+    assert.deepEqual(
+      await readDrawingReferences(restored, assert.fail, active),
+      [
+        { data: "QQ==", mimeType: "image/png" },
+        { data: "Qg==", mimeType: "image/png" },
+      ],
+    );
+    assert.deepEqual(await readDrawingReferences(fixed, assert.fail, active), [
+      replacement,
+      { data: "Qg==", mimeType: "image/png" },
+    ]);
+    assert.equal(await readDrawingReferences(gapA, assert.fail, active), null);
+    assert.equal(
+      await readDrawingReferences(pair, async () => null, active),
+      null,
+    );
+    assert.equal(
+      await readDrawingReferences(
+        pair,
+        async () => "data:image/png;base64,QQ==",
+        () => true,
+      ),
+      null,
+    );
+  },
+);
+
+check("[占位] 大小写、空格、越界和 none 语法在编辑器与请求中一致", () => {
+  const prompt = "a {{IMAGE 1}} b {{  imAGE  2 }}";
+  assert.deepEqual(prompt.match(IMAGE_PLACEHOLDER_RE), [
+    "{{IMAGE 1}}",
+    "{{  imAGE  2 }}",
+  ]);
+  for (const [imageSyntax, expected] of [
+    ["none", "a  b"],
+    ["bracket", "a [Image 1] b [Image 2]"],
+    ["angle", "a <image1> b <image2>"],
+  ]) {
+    assert.equal(
+      prepareRefs(pair, prompt, { imageSyntax }).args.prompt,
+      expected,
+    );
+    for (const bad of ["{{IMAGE 0}}", "{{ImAGe 3}}"]) {
+      assert.match(prepareRefs(pair, bad, { imageSyntax }).error, /OutOfRange/);
+    }
+  }
+});
+
+await checkAsync(
+  "[优化] 迟到响应、输入法、编辑再改回与跨稿均不得写回，撤销同样核验",
+  async () => {
+    const initial = { draftKey: "a", revision: 1, text: " source " };
+    const run = createPromptOptimizationRun(async () => false);
+    for (const [change, composing] of [
+      [{ revision: 3 }, false],
+      [{ text: "new" }, false],
+      [{ draftKey: "b" }, false],
+      [{}, true],
+    ]) {
+      let live = initial;
+      const late = Promise.resolve().then(
+        () =>
+          !run.controller.signal.aborted &&
+          promptUnchanged(initial, live, composing),
+      );
+      live = { ...initial, ...change };
+      assert.equal(await late, false);
+    }
+    const optimized = { ...initial, revision: 2, text: "rewritten" };
+    assert.equal(promptUnchanged(optimized, optimized, false), true);
+    assert.equal(
+      promptUnchanged(optimized, { ...optimized, revision: 4 }, false),
+      false,
+    );
+    assert.equal(
+      promptUnchanged(optimized, { ...optimized, text: "{{IMAGE 1}}" }, false),
+      false,
+    );
+  },
+);
+
+// 直接调用共享解析器，临时只补齐本地 TS 扩展名；不启动应用，不修改真实环境。
+const hooks = registerHooks({
+  resolve(specifier, context, next) {
+    return next(
+      specifier.startsWith(".") && !specifier.endsWith(".ts")
+        ? `${specifier}.ts`
+        : specifier,
+      context,
+    );
+  },
+});
+const { parseImageGenResult } =
+  await import("../src/renderer/components/mainContent/chatMessages/toolCalls/imagegenUtils.ts").finally(
+    () => hooks.deregister(),
+  );
+const completed = {
+  status: "completed",
+  provider: "comfyui",
+  imageCount: 1,
+  content: [{ type: "image", mimeType: "image/png", data: "QQ==" }],
+};
+check("[取消] 单次中止后真实完成和失败保留，兼容旧清理回执", () => {
+  const ids = [];
+  const run = createDrawingRun(async (id) => ids.push(id));
+  run.execution("A");
+  run.cancel();
+  run.execution("B");
+  run.cancel();
+  assert.deepEqual(ids, ["A"]);
+  for (const raw of [
+    JSON.stringify(completed),
+    JSON.stringify({ ...completed, status: undefined }),
+    JSON.stringify({ ...completed, cleanupOutcome: "unknown" }),
+    JSON.stringify({ remoteUrls: ["image/a.png"] }),
+  ]) {
+    assert.equal(cancellationResult(raw, run.cancelled), null);
+    assert.equal(parseImageGenResult(raw).type, "success");
+  }
+  for (const receipt of [
+    { status: "failed", error: "GPU error", cleanupOutcome: "unknown" },
+    { error: "out of memory" },
+    { status: "error", error: "timeout" },
+  ]) {
+    const raw = JSON.stringify(receipt);
+    assert.equal(cancellationResult(raw, true), null);
+    assert.equal(parseImageGenResult(raw).type, "error");
+  }
+  for (const message of [
+    "connection failed",
+    "connection interrupted",
+    "connection aborted",
+  ]) {
+    assert.equal(cancellationResult(message, true), null);
+    assert.equal(
+      cancellationResult(JSON.stringify({ error: message }), true),
+      null,
+    );
+  }
+  assert.equal(
+    cancellationResult(
+      '{"error":"cancelled (cleanup: removed from queue)"}',
+      true,
+    ),
+    "removedFromQueue",
+  );
+  assert.equal(
+    cancellationResult("cleanup: engine history confirmed completion", true),
+    "alreadyFinished",
+  );
+  assert.equal(
+    cancellationResult(
+      "cleanup: not in queue (already finished or unknown)",
+      true,
+    ),
+    "unknown",
+  );
+});
+check(
+  "[结果] 真实成功解析保留图片、部分结果和各阶段值，旧回执的单种子不能覆盖多阶段",
+  () => {
+    for (const name of ["seed", "noise_seed"]) {
+      const raw = drawingJson({
+        ...completed,
+        partial: true,
+        missingOutputCount: 2,
+        effectiveParams: { seed: 0 },
+        stageValues: { [name]: [0, "18446744073709551615"], cfg: [1, 2] },
+      });
+      const parsed = parseImageGenResult(raw);
+      assert.equal(parsed.type, "success");
+      assert.equal(parsed.images.length, 1);
+      const summary = drawingResultSummary("zh-CN", parsed);
+      assert.match(summary.partialNote, /部分结果.*缺少 2/);
+      assert.match(summary.stageText, /0 → 18446744073709551615/);
+      assert.match(summary.stageText, /cfg: 1 → 2/);
+      assert.equal(summary.seed, undefined);
+      assert.equal(
+        drawingResultSummary("en", { ...parsed, effectiveParams: { seed: 0 } })
+          .seed,
+        undefined,
+      );
+    }
+    const legacy = parseImageGenResult(
+      drawingJson({ ...completed, effectiveParams: { seed: 0 } }),
+    );
+    assert.deepEqual(drawingResultSummary("en", legacy), {
+      partialNote: "",
+      stageText: "",
+      seed: 0,
+    });
+    assert.match(
+      drawingResultSummary("en", { ...legacy, history: { partial: true } })
+        .partialNote,
+      /Partial results/,
+    );
+    assert.match(
+      drawingResultSummary("zh-TW", {
+        ...legacy,
+        history: { missingOutputCount: 1 },
+      }).partialNote,
+      /缺少 1/,
+    );
   },
 );
 console.log(`\ncheck-drawing-workbench: ${checks} checks passed`);

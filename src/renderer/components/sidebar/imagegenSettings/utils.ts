@@ -6,6 +6,7 @@ import {
   IMAGE_GEN_MAX_CONCURRENT_RANGE,
   IMAGE_GEN_TIMEOUT_RANGE,
 } from "./constants";
+import { safeNumbers, unsafeNumberMessage } from "./profileValues";
 import type {
   ImageGenAgentControls,
   ImageGenAgentExposure,
@@ -292,6 +293,8 @@ export const parseAgentControlsJson = (
   if (!hasKeys(parsed)) {
     return { ok: true, value: undefined };
   }
+  if (!safeNumbers(parsed))
+    return { ok: false, error: `agentControls: ${unsafeNumberMessage}` };
   const problem = validateAgentControls(parsed as Record<string, unknown>);
   if (problem) {
     return { ok: false, error: problem };
@@ -330,6 +333,8 @@ export const parseTaskContractJson = (
   if (!hasKeys(parsed)) {
     return { ok: true, value: undefined };
   }
+  if (!safeNumbers(parsed))
+    return { ok: false, error: `taskContract: ${unsafeNumberMessage}` };
   const problem = validateTaskContract(parsed as Record<string, unknown>);
   if (problem) {
     return { ok: false, error: problem };
@@ -598,11 +603,33 @@ export const withContractReadiness = (
   if (!isRecord(parsed)) {
     return contractJson ?? "";
   }
+  // 契约含 u64 种子或嵌套大整数时不能重编码。原生契约尚无 readiness 时直接附加，
+  // 已有同名字段则保留原始文本，不产生重复键。
+  if (!safeNumbers(parsed)) {
+    if (Object.hasOwn(parsed, "readiness")) return raw;
+    return `${raw.slice(0, -1)},"readiness":${JSON.stringify(readiness)}}`;
+  }
   return JSON.stringify({ ...parsed, readiness });
 };
 
 /** 表单 -> 存储 JSON 字符串（channels 数组 + 最大并发生成数 + 执行模式）。 */
-export const toImageGenSettingsJson = (form: ImageGenSettingsForm): string =>
+export const toImageGenSettingsJson = (form: ImageGenSettingsForm): string => {
+  // 并发、超时、启停等即时保存也会写回整份设置，不允许把历史大整数悄悄舍入。
+  for (const channel of form.channels) {
+    if (channel.provider !== "comfyui") continue;
+    for (const item of channel.models ?? []) {
+      if (!safeNumbers(item.taskContract))
+        throw new Error(`${item.model} · taskContract: ${unsafeNumberMessage}`);
+      if (!safeNumbers(item.agentControls))
+        throw new Error(
+          `${item.model} · agentControls: ${unsafeNumberMessage}`,
+        );
+    }
+  }
+  return serializeImageGenSettings(form);
+};
+
+const serializeImageGenSettings = (form: ImageGenSettingsForm): string =>
   JSON.stringify({
     channels: form.channels.map((channel) => ({
       id: channel.id.trim(),

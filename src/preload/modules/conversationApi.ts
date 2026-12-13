@@ -193,37 +193,37 @@ export const conversationApi = {
       title,
       initialText,
     ),
-  /** deleteMemories=true 时把该会话（含级联子会话）保存的项目记忆一并删除；默认保留。 */
+  /** 默认保留项目记忆与图库图片；勾选删图时只清理确定归属且未共享的生成图。 */
   deleteConversation: (
     conversationId: string,
     deleteMemories?: boolean,
+    deleteImages?: boolean,
   ): Promise<void> =>
     ipcRenderer.invoke(
       "chat-conversations:delete",
       conversationId,
       deleteMemories,
+      deleteImages,
     ),
-  /** deleteMemories=true 时把这些会话（含级联子会话）保存的项目记忆一并删除；默认保留。 */
+  /** 保留旧进度回调位置，图片清理在会话提交后上报。 */
   deleteConversations: (
     conversationIds: string[],
     deleteMemories?: boolean,
     onProgress?: (progress: ConversationDeleteProgress) => void,
+    deleteImages?: boolean,
   ): Promise<void> => {
-    if (!onProgress) {
-      return ipcRenderer.invoke(
-        "chat-conversations:batch-delete",
-        conversationIds,
-        deleteMemories,
-      );
-    }
-    const streamId = createDeleteProgressStreamId();
-    const unsubscribe = subscribeDeleteProgress(streamId, onProgress);
+    const streamId = onProgress ? createDeleteProgressStreamId() : undefined;
+    const unsubscribe =
+      streamId && onProgress
+        ? subscribeDeleteProgress(streamId, onProgress)
+        : undefined;
     return ipcRenderer
       .invoke(
         "chat-conversations:batch-delete",
         conversationIds,
         deleteMemories,
         streamId,
+        deleteImages,
       )
       .finally(unsubscribe);
   },

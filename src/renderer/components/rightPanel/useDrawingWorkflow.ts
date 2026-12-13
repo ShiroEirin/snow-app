@@ -21,9 +21,7 @@ import {
 } from "./drawingWorkflowSize";
 import {
   workflowBinding,
-  workflowInputIssue,
   isImageProcess,
-  presetReferenceCount,
   comfyContractCacheKey,
   deriveComfyWorkbenchControls,
   fetchComfyContract,
@@ -31,7 +29,8 @@ import {
   type ComfyLayout,
 } from "./comfyContract";
 import type { ChannelModelEntry } from "./modelCapabilities";
-import type { DrawingRefImage } from "./DrawingRefStrip";
+import type { DrawingReferenceSlots } from "./drawingReferences";
+import { workflowInputWarning } from "./drawingWorkflowRequest";
 import { IMAGE_GEN_SETTING_CODE } from "../sidebar/imagegenSettings/constants";
 import {
   readImageGenSettingsJson,
@@ -147,7 +146,7 @@ export function useDrawingWorkflow(
   }, [draftKey]);
   const [draftPrompt, setDraftPrompt] = useDrawingDraft<string>(draftKey, "");
   const [draftSeed, setDraftSeed] = useDrawingDraft<string>(draftKey, "");
-  const [refImages, setRefImages] = useDrawingDraft<DrawingRefImage[]>(
+  const [refImages, setRefImages] = useDrawingDraft<DrawingReferenceSlots>(
     draftKey,
     [],
   );
@@ -267,32 +266,12 @@ export function useDrawingWorkflow(
       (promptOptional
         ? drawingText(locale, "optional")
         : t("rightPanel.aiDrawing.promptPlaceholder"));
-  const issue = workflowInputIssue({
-    blocked: binding.blocked,
-    upscale: task?.operation === "upscale",
-    imageSlots: comfyControls?.imageSlots,
-    promptWritable,
-    referenceCount: refImages.length,
-    ready: !!comfyControls,
-    task,
-    writableRoles: comfyControls?.roles,
-  });
-  const inputWarning =
-    issue === "exactReferences"
-      ? drawingText(locale, issue)
-          .replace("{count}", String(presetReferenceCount(task)))
-          .replace("{current}", String(refImages.length))
-      : issue
-        ? drawingText(
-            locale,
-            issue === "unavailable" &&
-              contract?.workflowHash &&
-              profile &&
-              contract.workflowHash !== profile.workflowHash
-              ? "changed"
-              : issue,
-          )
-        : null;
+  const inputWarning = isComfyEntry
+    ? workflowInputWarning(
+        { binding, task, comfyControls, promptWritable, refImages, contract },
+        { t, locale },
+      )
+    : null;
   // 历史约束和输入使用同一草稿键，不能写入共享契约或在失败后自动清除。
   const [executionHash, setExecutionHash] = useDrawingDraft<string | undefined>(
     draftKey,

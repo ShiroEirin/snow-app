@@ -537,20 +537,29 @@ pub async fn update_conversation_api_profile(
     .map_err(map_spawn_error)?
 }
 
-/// 删除单个会话；delete_memories=true 时级联删除其保存的项目记忆。
+/// 单删、批删勾选删图时共用同一个事务入口；旧调用方默认保留图片。
 #[napi]
 pub async fn delete_conversation(
     conversation_id: String,
     delete_memories: Option<bool>,
+    delete_images: Option<bool>,
 ) -> napi::Result<()> {
     tokio::task::spawn_blocking(move || {
+        if delete_images == Some(true) {
+            return crate::storage::services::image_library::delete_conversations_with_images(
+                &crate::storage::ensure_database_file()?,
+                &[conversation_id],
+                delete_memories.unwrap_or(false),
+                None,
+            );
+        }
         crate::storage::delete_conversation(conversation_id, delete_memories.unwrap_or(false))
     })
     .await
     .map_err(map_spawn_error)?
 }
 
-/// 批量删除的真实进度：phase 为阶段（prepare/delete/cleanup），
+/// 批量删除的真实进度：phase 为阶段（prepare/delete/cleanup/images），
 /// done/total 为已处理/总工作单元数；total 为 0 表示总量尚未确定。
 #[napi(object)]
 pub struct ConversationDeleteProgress {
@@ -585,20 +594,30 @@ fn delete_progress_sink(
 
 /// 批量删除会话；`onProgress` 按真实完成的工作单元推送进度。
 #[napi(
-    ts_args_type = "conversationIds: string[], deleteMemories: boolean | undefined, onProgress: ((progress: ConversationDeleteProgress) => void) | undefined",
+    ts_args_type = "conversationIds: string[], deleteMemories: boolean | undefined, onProgress: ((progress: ConversationDeleteProgress) => void) | undefined, deleteImages?: boolean",
     ts_return_type = "Promise<void>"
 )]
 pub async fn delete_conversations(
     conversation_ids: Vec<String>,
     delete_memories: Option<bool>,
     on_progress: Option<ConversationDeleteProgressCallback>,
+    delete_images: Option<bool>,
 ) -> napi::Result<()> {
     tokio::task::spawn_blocking(move || {
         let sink = on_progress.map(delete_progress_sink);
+        let progress = sink.as_ref().map(|callback| callback as &dyn Fn(&str, usize, usize));
+        if delete_images == Some(true) {
+            return crate::storage::services::image_library::delete_conversations_with_images(
+                &crate::storage::ensure_database_file()?,
+                &conversation_ids,
+                delete_memories.unwrap_or(false),
+                progress,
+            );
+        }
         crate::storage::delete_conversations_with_progress(
             conversation_ids,
             delete_memories.unwrap_or(false),
-            sink.as_ref().map(|callback| callback as &dyn Fn(&str, usize, usize)),
+            progress,
         )
     })
     .await

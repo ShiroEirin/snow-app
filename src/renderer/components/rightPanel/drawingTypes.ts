@@ -20,6 +20,7 @@ export type DrawingLibraryRecord = {
   snapshotId?: string | null;
   profileLabel?: string | null;
   profileRevision?: number | null;
+  hasWorkflowSnapshot?: boolean;
 };
 
 /**

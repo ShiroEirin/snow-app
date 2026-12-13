@@ -178,8 +178,8 @@ A channel connects to one ComfyUI server. An **app** is a model entry in that ch
 
 1. Start ComfyUI locally. In **Settings → API configuration → Image models → ComfyUI apps**, choose a channel or click **+ ComfyUI** if none exists. The default address is `http://127.0.0.1:8188`; no `/v1` or API key is needed.
 2. Choose **Manage → Create app from workflow**. Select an API-format copy from the local library or import and convert a canvas workflow. If the list is empty, check the connection and refresh the list. The app binds to the copy. Reimport after editing the canvas.
-3. In **Workflow app**, name the preset and check the operation. Select final image outputs to limit input candidates to their upstream branches, or leave the selection empty to inherit the workflow outputs. Review the roles and permissions below. The live preview does not execute the workflow. Click **Apply to channel draft**, then **save the channel**. Enable both the channel and the model entry.
-4. The list shows routes, operations, revisions and the default app. Create or edit a preset for an existing binding. **Duplicate preset** creates a separate ID and route starting at `r1`; applying an edit to the original increments its revision. Routes and internal IDs must be unique within a channel. **Remove app** removes the model entry, not the workflow file. You cannot remove the last entry.
+3. In **Workflow app**, name the preset and check the operation. Select final image outputs to limit input candidates to their upstream branches, or leave it empty for a preset to select verified non-preview outputs (previews only if there are no other outputs). Review the execution plan and active node count. Review the roles and permissions below. The live preview does not execute the workflow. Click **Apply to channel draft**, then **save the channel**. Enable both the channel and the model entry.
+4. The list shows routes, operations, revisions and the default app. Create or edit a preset for an existing binding. **Duplicate preset** creates a separate ID and route starting at `r1`; changing the execution definition increments its revision. Reapplying unchanged settings or renaming the display label does not. Routes and internal IDs must be unique within a channel. **Remove app** removes the model entry, not the workflow file. You cannot remove the last entry.
 
 #### Choose an operation and map inputs
 
@@ -192,8 +192,8 @@ A channel connects to one ComfyUI server. An **app** is a model entry in that ch
 Use `process` for image workflows that need no text instruction, such as a bound background removal workflow. To omit `prompt` in a tool call, explicitly select a registered `provider` (not `auto`) and `model` and supply images in every group.
 
 - **Reference images:** Confirm every active image input. Map consecutive slots `image`, `image2`, … to distinct inputs and assign Base, Mask, Control or Reference roles. Each `images` group must fill exactly those slots in order. A mask occupies a slot, not the top-level `mask` field. Template images never fill missing slots.
-- **Standard roles:** Check the automatic mappings for the main prompt, negative prompt, seed, width, height, `steps` and `cfg`. For multiple sampling stages, select the primary stage and give other stages unique aliases such as `refineSteps`. Custom inputs can have a label, group, widget, positive step and default. Set structured defaults in advanced JSON.
-- **Permissions:** Mapping an input identifies its target, not who may write it. Hiding affects display only. **Workbench editing** (`workbenchEditable`) and **AI writes** (`agentWritable`) are independent. For example, let a local user adjust refinement steps while locking that input for the AI in `agentControls`. `basic` and `advanced` allow writes; `locked` rejects explicit AI writes. Sampler and scheduler require explicit authorization in `agentControls` in advanced JSON. Defaults must also pass permission, type and range checks.
+- **Standard roles:** Check the automatic mappings for the main prompt, negative prompt, seed, width, height, `steps` and `cfg`. For multiple sampling stages, select the primary stage and give other stages unique aliases such as `refineSteps`. Custom inputs can have a label, group, widget, positive step and default. Bind a standard role to several compatible targets or use the object and array editor for structured defaults. Integers that cannot be saved losslessly are rejected.
+- **Permissions:** Mapping an input identifies its target, not who may write it. Hiding affects display only. **Workbench editing** (`workbenchEditable`) and **AI writes** (`agentWritable`) are independent. For example, let a local user adjust refinement steps while locking that input for the AI in `agentControls`. `basic` and `advanced` allow writes; `locked` rejects explicit AI writes. Sampler and scheduler stay locked until individually authorized for this preset in `agentControls`. Duplicates require a new grant. Defaults must also pass permission, type and range checks.
 
 #### Use an app in the workbench or chat
 
@@ -210,6 +210,12 @@ Reopen the preset after changing bindings or advanced settings. If the workflow 
 - **Check original version and rerun:** Reruns and variants from chat cards or galleries check the recorded workflow fingerprint `workflowHash`, preset revision `profileRevision` and execution fingerprint `executionHash` (including mappings, policies and defaults). A mismatch stops execution without switching versions. Incomplete older records cannot be fully verified.
 - **Rerun with latest version:** Confirmation removes only those version checks. The original channel, model route and any recorded preset ID still apply. If the original channel and model cannot be verified, start a new request. The current preset must still be valid. Neither mode restores an old workflow.
 
+Image roles keep their slot numbers when a preceding image is removed. Replace missing inputs before generating. Custom loaders require a declared image upload control, a standard image output and an explicit role.
+
+Each deliberate rerun creates a new attempt; retransmitting the same attempt does not resubmit it. Gallery variants skip failed calls and workflows without a writable seed. If the failed route cannot be verified, select an app and start a new request. Stage values are shown separately when they differ. Only failed downloads are automatically retried once, not the workflow. Saved images survive partial failures. Stopping the wait does not guarantee upstream cancellation or reversal of charges.
+
+Conversation deletion can remove only verified, exclusively owned generated images. Use Settings for library migration. Snow verifies files before switching directories, refuses to overwrite conflicting files and keeps originals on the old disk, so allow space for both copies.
+
 #### Restore a draft from workbench history
 
 **View original run** shows the versions and inputs from the local snapshot, read-only, even after switching presets. For **Restore to workbench**, first select the original local channel, model and preset revision, refresh the contract and wait for generation or optimization to finish. Restoration checks the workflow hash, revision, available preset ID, image slots, files and form compatibility. The workbench locks the restored draft to its saved execution conditions and verifies them again before submission. To use changed defaults or settings, explicitly unlock the draft and review it first. Snapshots without an execution hash are view-only. Omitted seed and size stay blank so each stage keeps its template seed and the model default size still applies when configured. A failed check or an edit made while loading leaves the draft untouched.
@@ -220,7 +226,7 @@ If the original workflow has changed, choose **Export original workflow copy** i
 
 **Local snapshot retention:**
 
-- Only ComfyUI results successfully added to the library with an explicit preset (`taskContract.profile`) are eligible. A workflow binding alone, older history or manually imported images do not provide recoverable inputs. A history button does not guarantee a snapshot exists.
+- Only ComfyUI results successfully added to the library with an explicit preset (`taskContract.profile`) are eligible. A workflow binding alone, older history or manually imported images do not provide recoverable inputs. The updated library shows “Image only · no snapshot” instead of restore actions for unlinked records. Linked snapshots are still validated on read.
 - The local database stores the workflow template, versions, request inputs and reference image copies. The viewer omits the raw graph. Each snapshot body is limited to **8 MiB**. References are limited to 14 per group, 20 MiB per decoded image and 64 MiB per batch. Bodies and content-deduplicated reference images share a **512 MiB** limit, separate from library capacity. Deleting the last linked result removes its snapshot and any assets no longer referenced.
 - Suspected credentials or other detected sensitive content (including plaintext image metadata), exceeded limits or validation errors prevent the entire new snapshot batch from being saved. Older snapshots are not evicted. Library images remain, but missing snapshots cannot be viewed or restored. Keep secrets out of workflows and prompts.
 
@@ -314,14 +320,15 @@ The concurrency setting limits actual upstream image requests, not pending recei
 
 ### Reference Paths and Runtime Limits
 
-Reference items in `images` may use inline `data` or a `path`. Two path forms are supported:
+`imagegen-generate` accepts inline `data` or file references in `images`. Both `images[].path` and the `path` parameter of `imagegen-image-describe` accept three forms:
 
-1. An **absolute disk path**, such as `C:/Users/name/photo.png`;
-2. A **safe relative path**, such as `upload/2026-07-25/hash.png`.
+1. **Absolute disk path**, such as `C:/Users/name/photo.png`. Use only trusted files you have permission to read.
+2. **Chat upload**, such as `upload/2026-07-25/hash.png`. The native layer still resolves this relative to the application database directory. You can reuse the `[Reference image #N ...]` block for an uploaded attachment.
+3. **Indexed generated image**, such as `image/2026-07-25/result.png`. Pass the image block's `path` from the ComfyUI receipt unchanged. The native layer checks the library index and resolves the path against the active library root, even after migration. Do not prepend the default directory. Placing a file in the directory does not make it an indexed generated image.
 
-A relative path must start with `upload/`, may not traverse with `..`, and is resolved relative to the application database directory. Absolute paths are explicitly supported by the runtime, but should reference only trusted files you are allowed to read. `[Reference image #N ...]` blocks produced while textifying vision messages always use safe `upload/...` paths so absolute paths and large base64 payloads do not enter the model context.
+Neither relative form allows `..` traversal. ComfyUI receipts return only library-relative image paths, never `absolutePath`. Absolute paths remain valid as tool inputs.
 
-Hard input limits come from the runtime source and current error messages. In this version, `MAX_IMAGES` and `MAX_BASE64_LEN` in `imagegen.rs` allow at most 14 images per `images` group (and per legacy `requestImages` group), with about 20 MiB of **encoded data** per image; data read from a path is encoded and checked against the same limit. The tool description recommends no more than five images per call for compatibility with stricter upstreams. That recommendation is not the current runtime count limit. Models and providers may impose lower limits, so follow current capabilities and provider responses.
+`native/crates/snow-mcp/src/servers/imagegen/reference_image.rs` allows up to 14 images per `images` group or legacy `requestImages` group. The 20 MiB per-image limit applies to the base64 payload for inline data and to the file before encoding for path inputs. The tool description recommends at most five images for compatibility. Individual models or workflows may impose stricter limits.
 
 ### Tool Parameters (`imagegen-generate`)
 
@@ -329,7 +336,7 @@ Hard input limits come from the runtime source and current error messages. In th
 | ------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `prompt`            | string  | Description or edit instruction. Required except for ComfyUI Upscale and Process (see section 3). For multiple images, make separate parallel calls.                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `prompts`           | array   | **Legacy, not recommended**: a different prompt per image `["prompt 1", "prompt 2", ...]` (1-8 items; overrides `n`). To generate several different images, fire **multiple parallel calls** (one call per image with its own single `prompt`) instead of packing prompts into one call                                                                                                                                                                                                                                                                                                         |
-| `images`            | array   | Reference images `[{data, mimeType}]` or `[{path, mimeType}]`; `path` may be an absolute disk path or a safe `upload/...` relative path (must start with `upload/` and may not contain `..`). The current runtime allows 14 images per group and about 20 MiB of encoded data per image; the five-image tool-description recommendation only targets stricter upstream compatibility. Ignored when `requestImages` is present                                                                                                                                                                   |
+| `images`            | array   | Reference images `[{data, mimeType}]` or `[{path, mimeType}]`. Use an absolute path, a chat upload (`upload/...`) or an indexed generated image (`image/...`). Up to 14 per group; see size limits above. Ignored when `requestImages` is present. |
 | `requestImages`     | array   | **Legacy, not recommended**: a different reference-image group per request `[[group 1...], [group 2...], ...]` (shape same as `images`), group count must equal the request count (= `prompts` length or `n`, 1-8). To restyle several source images, fire **multiple parallel calls** (one call per source image with its own `images` group) instead                                                                                                                                                                                                                                          |
 | `model`             | string  | Override the configured model; OpenAI: `gpt-image-1`/`gpt-image-2`/`gpt-image-2.6-sunburst` (flare)/`dall-e-3`; Gemini: `gemini-nano-banana-2.1` (latest)/`gemini-3.1-flash-image`/`gemini-3.1-flash-lite-image`/`gemini-3-pro-image`/`gemini-2.5-flash-image`; NovelAI: `nai-diffusion-5-full`/`nai-diffusion-4-5-full`/`nai-diffusion-4-full` etc. (native protocol, see the NovelAI channel section above)                                                                                                                                                                                   |
 | `provider`          | string  | Channel ID, name or protocol (e.g. `openai`, `gemini`, `novelai`, `comfyui`); defaults to `auto`. For ComfyUI, set `model` to the model route.                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
@@ -368,8 +375,8 @@ Hard input limits come from the runtime source and current error messages. In th
 
 ## 5. Image Library Management
 
-Every generated image is automatically persisted into the **image library**
-(disk `~/.snowapp/image/` + SQLite `image_library` index), viewable and
+Generated images are saved automatically in the **image library**
+(default directory `~/.snowapp/image/` + SQLite `image_library` index), viewable and
 manageable in **Sidebar → Image Library** (or `app-control-openSettings
 page=image-library`):
 
@@ -382,7 +389,7 @@ page=image-library`):
 | Manual import         | Click **Import** and pick local image, video, or audio files; they are streamed into the library directory and indexed, then appear in the list. Multiple selection is supported                                                                                                                                                                                                   |
 | Download              | Download the current media item under its original file name from either the library card or the lightbox toolbar                                                                                                                                                                                                                                                                  |
 | Delete image          | Requires confirmation; afterwards the disk file **and** index row are removed together, and conversation messages referencing the image are rewritten (references become invalid instead of dangling)                                                                                                                                                                               |
-| Custom save directory | The panel header shows the current root. **Change** selects another directory and **Reset** restores `~/.snowapp/image/` through the `image_library_dir` setting                                                                                                                                                                                                                    |
+| Custom save directory | In **General settings → Storage & resources → Storage locations → Image library**, check the current folder, choose **Change folder** or select **Use default** to return to `~/.snowapp/image/`. |
 
 In addition, the unified Media Library supports **images, video, and audio** (`src/renderer/components/sidebar/ImageLibraryPanel.tsx`, `native/crates/snow-storage/src/media_library.rs`, `src/main/app/pluginMediaProtocol.ts`):
 
@@ -391,28 +398,30 @@ In addition, the unified Media Library supports **images, video, and audio** (`s
 - **Cross-conversation reuse**: jump directly to the source conversation, send any item to the chat composer, or set it as a drawing reference (`src/renderer/utils/chatInputInsertBus.ts`, `src/renderer/utils/drawingReferenceBus.ts`).
 - **Legacy migration**: one-click migration (`migrateLegacyImages`) extracts legacy embedded base64 images from historical messages onto disk and indexes them.
 
-Albums are an organizational lifecycle over library index data, not the lifetime of image files: **deleting an album never deletes its images**, and moving an image changes only its classification. A physical file and index row are removed only by **Delete image** or when conversation deletion explicitly selects **Delete images too**.
+**Deleting an album never deletes its images**. Moving an image changes only its classification. Deleting an image directly from the library is distinct from deleting a conversation.
 
 Related behaviors:
 
 - **Remote-URL results are downloaded & persisted**: when the upstream only
   returns a URL, the tool downloads it into the library (30s timeout / 50MB
   cap / content-type check), so expired links never break the gallery;
-- **Cascading delete on conversation removal**: deleting a conversation with
-  "don't keep images" cascades deletion of its referenced library images
-  (physical files + index rows);
+- **Conversation deletion** keeps library images by default. The dialog counts only generated images verified as unique to the selected conversations. Snow checks again at deletion time (see section 5.1).
 - **Backup**: the library defaults to `~/.snowapp/image/` — include it in
   backups (see [3-reference/4-data-storage-locations](../3-reference/4-data-storage-locations.md)).
 
 ### 5.1 Generation and Persistence Flow
 
-Every successful result is written to the library directory and indexed in SQLite `image_library`. If the upstream returns only a remote URL, the tool downloads and persists it; the URL remains only as a fallback when the download fails.
+Saved images are indexed in SQLite `image_library`. When a cloud provider returns only a remote URL, the tool downloads and saves the image, keeping the link as a fallback if the download fails.
+
+**One ComfyUI workflow can produce multiple images.** This is different from submitting independent requests in parallel. Snow automatically retries only a failed HTTP `/view` download, once for that file. Decoding and library write failures do not trigger a retry. Snow does not resubmit the workflow or offer a manual download retry button. Saved images remain available; `missingOutputs` in the receipt lists missing items and the reasons.
 
 ```mermaid
 flowchart LR
     A[User attachment] --> V[Runtime validation]
-    P[Absolute path or safe upload path] --> V
-    V --> G[OpenAI or Gemini]
+    P["Absolute path, upload/... or indexed generated image under image/..."] --> V
+    V --> G[Cloud image provider]
+    V --> W[ComfyUI workflow]
+    W --> D
     G --> R[Base64 data or remote URL]
     R --> D[Decode or download]
     D --> F[Library file image/...]
@@ -420,24 +429,25 @@ flowchart LR
     S --> C{Consecutive generation calls}
     C -->|1| O[Single conversation card]
     C -->|2 or more| H[ImageGenGallery]
-    X[Delete conversation] --> K{Delete images too}
-    K -->|Off by default| S
-    K -->|Selected| Z[Delete files and index rows]
+    X[Delete conversation] --> K{Delete generated images too?}
+    K -->|Off by default| Y[Keep images and index rows]
+    K -->|Selected| Q{Verified generation ownership and no other references?}
+    Q -->|No| Y
+    Q -->|Yes| Z[Delete index rows in transaction, clean up files after commit]
 ```
 
-Deleting a conversation **keeps library images by default**. Physical files and index rows are removed only when **Delete images too** is selected in the confirmation dialog. The `upload/...` conversation upload area is outside the `image/...` library migration scope.
+If you opt in, Snow removes only images **verified as generated by the selected conversations and not referenced elsewhere**. A completed generation task or native generation snapshot must match the library index. A mention in a message, use as a reference image or a conversation ID alone does not establish ownership. Other conversations (including forks and archives), standalone generation tasks and scheduled tasks can all keep an image in use. Uploads, manual imports and images with uncertain ownership also stay in the library.
 
 ### 5.2 Library Directory Migration Boundaries
 
-An empty library switches directories directly. A non-empty library uses a recoverable migration:
+If there are no indexed files to migrate, Snow can switch directories directly. Otherwise, change or reset the folder in General settings. Writing `imageLibraryDir` directly cannot bypass migration.
 
-1. `prepare` creates the target directory, lists only valid indexed `image/...` paths, and writes a migration log;
-2. Files are **copied** in chunks, with an attempted catch-up copy for images created during migration before commit;
-3. `commit` updates `image_library_dir`, then performs best-effort cleanup of old files;
-4. Cancellation, copy failure, or closing the migration panel removes copied target files and keeps the old directory setting;
-5. After a process interruption, the next startup reads the log: an uncommitted migration rolls back, while a committed migration resumes cleanup.
+1. `prepare` collects valid indexed `image/...` files and posters and writes a migration journal. It excludes `upload/...` and unindexed files. Neither directory may contain the other.
+2. Snow **copies in batches and verifies each file by content**. It records the checksum and whether it created the copy. It reuses identical files at the same relative path but stops on conflicting content instead of overwriting it.
+3. Before committing, Snow checks the index again, copies newly added files and verifies both source and destination. **Any copy, catch-up or verification failure blocks the switch**. The original directory stays active.
+4. The library root changes only when `commit` successfully writes `image_library_dir`. **Originals remain on the old drive.** Allow space for both copies and keep a separate backup of important files.
 
-The migration rejects `..`, and the new root may not be inside the current library root. Unindexed miscellaneous files and `upload/...` files are not moved. Cleanup failure after commit may leave orphaned files. A failed catch-up copy for newly created images is recorded but does not guarantee that commit is blocked, so back up important libraries separately rather than treating migration as a zero-loss backup.
+Cancelling, closing the panel or encountering an error before commit triggers a rollback attempt. Snow removes only copies created by this migration, and only if both source and destination still match the recorded checksum. It keeps pre-existing files, changed copies and any copy it cannot safely verify. After an interruption, startup checks the active directory setting and journal. It rolls back uncommitted changes under the same rules. After a commit, it verifies migrated files still in the index at the new location and closes the journal without deleting the originals.
 
 ## 6. Managing via the config-manage Tool (AI / CLI)
 
