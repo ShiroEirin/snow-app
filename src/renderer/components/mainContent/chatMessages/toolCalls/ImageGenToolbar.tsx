@@ -22,7 +22,8 @@ type ImageGenToolbarProps = {
   seedSource?: "request" | "template";
   /** 生成变体中：按钮转圈并禁用 */
   variantRunning?: boolean;
-  onVariant: () => void;
+  /** 没有可变体的成功调用时禁用，不冒充仍在生成。 */
+  onVariant?: () => void;
   onCopyArgs: () => void;
   copiedArgs: boolean;
   onCopyImage: () => void;
@@ -81,7 +82,7 @@ export const ImageGenToolbar = ({
           type="button"
           className="tool-call-imagegen-download-all"
           onClick={onVariant}
-          disabled={variantRunning}
+          disabled={variantRunning || !onVariant}
         >
           {variantRunning ? (
             <Loader2

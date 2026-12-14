@@ -36,9 +36,9 @@ export type BatchDeleteProgress = {
   percent: number;
 };
 
-/** 准备阶段占 0-5%；图库图片占 5-25%；会话数据与附件清理占剩余区间。 */
+/** 准备占 0-5%；勾选删图时，最后 20% 留给提交后的图片文件清理。 */
 const PREPARE_STAGE_END = 5;
-const IMAGE_STAGE_END = 25;
+const IMAGE_STAGE_START = 80;
 
 const scalePercent = (
   done: number,
@@ -58,18 +58,16 @@ export const resolveBatchDeleteProgress = (
   progress: ConversationDeleteProgress,
   hasImageStage: boolean,
 ): BatchDeleteProgress => {
-  const dataStart = hasImageStage ? IMAGE_STAGE_END : PREPARE_STAGE_END;
   if (progress.phase === "images") {
     return {
       phase: "images",
       done: progress.done,
       total: progress.total,
-      percent: scalePercent(
-        progress.done,
-        progress.total,
-        PREPARE_STAGE_END,
-        IMAGE_STAGE_END,
-      ),
+      // 删除事务重新检查后可能已无独占图片。
+      percent:
+        progress.total === 0
+          ? 100
+          : scalePercent(progress.done, progress.total, IMAGE_STAGE_START, 100),
     };
   }
   // 空间回收是独立阶段：它有自己的工作量计数，进度条重新计满 100%。
@@ -86,7 +84,12 @@ export const resolveBatchDeleteProgress = (
       phase: progress.phase,
       done: progress.done,
       total: progress.total,
-      percent: scalePercent(progress.done, progress.total, dataStart, 100),
+      percent: scalePercent(
+        progress.done,
+        progress.total,
+        PREPARE_STAGE_END,
+        hasImageStage ? IMAGE_STAGE_START : 100,
+      ),
     };
   }
   return {
@@ -246,16 +249,12 @@ export function useConversationActions({
       try {
         await removeConversationTrees(
           [conversation.conversationId],
-          async () => {
-            if (deleteImages)
-              await window.snow.deleteConversationImages([
-                conversation.conversationId,
-              ]);
-            await window.snow.deleteConversation(
+          () =>
+            window.snow.deleteConversation(
               conversation.conversationId,
               deleteMemories,
-            );
-          },
+              deleteImages,
+            ),
           { skipPinned: false },
         );
         refreshConversations();
@@ -334,7 +333,7 @@ export function useConversationActions({
     [handleForkConversation],
   );
 
-  // 打开批量删除确认框：查询所选会话引用的图库图片数
+  // 打开批量删除确认框：仅统计所选会话独有且可确认归属的生成图。
   const handleOpenBatchConfirm = (): void => {
     setShowBatchConfirm(true);
     setBatchImagesCount(null);
@@ -360,7 +359,7 @@ export function useConversationActions({
     }
 
     const targetIds = [...selectedIds];
-    // 图库图片先删，占进度条的 5%-25% 区间；会话数据与附件清理占剩余区间。
+    // 数量仅供确认，实际归属和共享情况由删除事务重新核实。
     const hasImageStage = batchDeleteImages && (batchImagesCount ?? 0) > 0;
 
     setIsBatchDeleting(true);
@@ -370,23 +369,16 @@ export function useConversationActions({
     try {
       await removeConversationTrees(
         targetIds,
-        async () => {
-          if (hasImageStage) {
-            await window.snow.deleteConversationImages(targetIds, (progress) =>
-              applyBatchDeleteProgress(
-                resolveBatchDeleteProgress(progress, hasImageStage),
-              ),
-            );
-          }
-          await window.snow.deleteConversations(
+        () =>
+          window.snow.deleteConversations(
             targetIds,
             batchDeleteMemories,
             (progress) =>
               applyBatchDeleteProgress(
                 resolveBatchDeleteProgress(progress, hasImageStage),
               ),
-          );
-        },
+            hasImageStage,
+          ),
         {
           skipPinned: false,
           onPrepareProgress: (done, total) =>

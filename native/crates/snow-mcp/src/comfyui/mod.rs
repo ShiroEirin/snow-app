@@ -15,7 +15,9 @@ use client::ComfyUiClient;
 pub mod client;
 pub mod contract;
 pub mod convert;
+pub mod effective;
 pub mod policy;
+pub mod profile;
 pub mod validate;
 pub mod workflow;
 

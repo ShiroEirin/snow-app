@@ -27,6 +27,7 @@ import {
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -49,6 +50,27 @@ import { ApiSettingsSelectionBar } from "./apiSettings/ApiSettingsSelectionBar";
 import { ImportConflictModal } from "./apiSettings/ImportConflictModal";
 import { useModelConfigTransfer } from "./apiSettings/useModelConfigTransfer";
 import { buildDuplicateName } from "./duplicateName";
+import { insertApp, removeApp } from "./imagegenSettings/appDraft";
+import { ComfyAppList, ComfyAppsEntry } from "./imagegenSettings/ComfyAppList";
+import {
+  WorkflowProfileEditor,
+  ProfileModal,
+} from "./imagegenSettings/WorkflowProfileEditor";
+import { profileText } from "./imagegenSettings/profileMessages";
+import { profileExecutionKey } from "./imagegenSettings/profileRevision";
+import {
+  cloneAppSettings,
+  samplingConflict,
+  samplingFields,
+  grantsSampling,
+} from "./imagegenSettings/profileSampling";
+import {
+  profileKey,
+  readParamMap,
+  type ParamMap,
+  validProfileShape,
+  type ProfileGraph,
+} from "./imagegenSettings/workflowProfile";
 import {
   applyCapability,
   applyComfyBindingToChannel,
@@ -419,7 +441,47 @@ const KNOWN_IMAGE_MODELS: KnownImageModel[] = [
 ];
 
 export function ImageGenSettingsPanel(): React.JSX.Element {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const profileMessage = profileText(locale);
+  // 只记录本次编辑中明确应用过的版本。高级 JSON 不能为自身背书。
+  const [reviewedProfiles, setReviewedProfiles] = useState(
+    new Map<
+      string,
+      { item: ImageGenModelItem; key: string; execution: string }
+    >(),
+  );
+  const [observedHashes, setObservedHashes] = useState(
+    new Map<string, string>(),
+  );
+  const [newApp, setNewApp] = useState<{
+    item: ImageGenModelItem;
+    map: ParamMap;
+  } | null>(null);
+  const [launch, setLaunch] = useState<{
+    id: string;
+    action: "edit" | "copy";
+    token: string;
+  } | null>(null);
+  const editorGeneration = useRef(0);
+  // 切换端点、替换模板、关闭弹窗都使旧请求失效；旧 finally 也不能解锁新会话。
+  const invalidateComfy = () => {
+    editorGeneration.current++;
+    comfyBindingRef.current = false;
+    comfyServiceSeqRef.current++;
+    comfyWorkflowsSeqRef.current++;
+    comfyReadinessSeqRef.current++;
+    setComfyBinding(false);
+    setComfyBusy(false);
+    setComfyMessage("");
+    setNewApp(null);
+    setLaunch(null);
+    setModelPendingDeletion(null);
+  };
+  const resetProfileSession = () => {
+    invalidateComfy();
+    setReviewedProfiles(new Map());
+    setObservedHashes(new Map());
+  };
   const [channels, setChannels] = useState<ImageGenChannelValue[]>([]);
   /** 同一批次生图请求的最大并发数（1-8，立即保存）。 */
   const [maxConcurrent, setMaxConcurrent] = useState(
@@ -451,6 +513,14 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
   const [editorOpen, setEditorOpen] = useState(false);
   const [isNewChannel, setIsNewChannel] = useState(false);
   const [draft, setDraft] = useState<ImageGenChannelValue | null>(null);
+  // 异步绑定只读 React 已提交的草稿，不读发起请求时的闭包或未提交的渲染。
+  const committedDraftRef = useRef<ImageGenChannelValue | null>(null);
+  useLayoutEffect(() => {
+    committedDraftRef.current = draft;
+    return () => {
+      committedDraftRef.current = null;
+    };
+  }, [draft]);
   const [draftSaving, setDraftSaving] = useState(false);
   const [showApiKey, setShowApiKey] = useState(false);
   const [activeModelIndex, setActiveModelIndex] = useState(0);
@@ -514,9 +584,8 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
     useState<ImageGenChannelValue | null>(null);
 
   // 删除渠道内模型确认对话框（弹窗内二级确认，替代原生 window.confirm）
-  const [modelPendingDeletion, setModelPendingDeletion] = useState<
-    number | null
-  >(null);
+  const [modelPendingDeletion, setModelPendingDeletion] =
+    useState<ImageGenModelItem | null>(null);
 
   // 顶部模板替换已有模型列表的确认（避免静默清空多模型配置）
   const [templatePendingApply, setTemplatePendingApply] = useState<
@@ -958,21 +1027,6 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
     return groups;
   }, [comfyWorkflowChoices]);
 
-  /**
-   * 把「模型 ID 形态」的工作流标识还原成清单里的原始标识。
-   *
-   * 工作流菜单展示与去重用的是模型 ID（`anima-t2i`），而工作流库里的真实
-   * 文件名可能带后缀（`anima-t2i.api.json`）。绑定必须拿到原始标识，
-   * 否则库内命中不了、会被误当成画布名去转换。
-   */
-  const resolveComfyWorkflowIdentifier = (identifier: string): string => {
-    const wanted = comfyModelIdFromWorkflow(identifier).toLowerCase();
-    const match = comfyWorkflowChoices.find(
-      (choice) => comfyModelIdFromWorkflow(choice.id).toLowerCase() === wanted,
-    );
-    return match?.id ?? identifier.trim();
-  };
-
   /** 渠道级选择：库内直接绑定；画布则拉取 + 转换后绑定。来源显式传递。 */
   const pickComfyChannelWorkflow = (identifier: string) => {
     const raw = identifier.trim();
@@ -1004,7 +1058,13 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
     // 菜单值 = 模型条目的 id（同名副本已用 `.api` 区分）；来源必须从条目取，
     // 不能再按「模型 ID → 第一个匹配」重找——那会把画布项解析成旧副本。
     const picked = comfyModelChoiceById.get(raw.toLowerCase());
-    const nextId = picked?.model.id ?? comfyModelIdFromWorkflow(raw);
+    // 已发布预设换图不改路由，旧调用方仍以 model 定位。
+    const preserveRoute =
+      activeModelItem.taskContract?.profile ||
+      reviewedProfiles.has(activeModelItem.id);
+    const nextId = preserveRoute
+      ? activeModelItem.model
+      : (picked?.model.id ?? comfyModelIdFromWorkflow(raw));
     if (
       nextId &&
       nextId !== activeModelItem.model &&
@@ -1147,15 +1207,22 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
     const endpoint = comfyEndpointKey(draft.baseUrl);
     if (comfyEndpointRef.current !== endpoint) {
       comfyEndpointRef.current = endpoint;
+      editorGeneration.current++;
+      comfyBindingRef.current = false;
+      setComfyBinding(false);
+      setComfyMessage("");
+      setNewApp(null);
       // 旧请求一并作废：迟到的探测/预检/目录结果不能再写回新地址。
       comfyServiceSeqRef.current += 1;
       comfyReadinessSeqRef.current += 1;
       comfyWorkflowsSeqRef.current += 1;
       setComfyBusy(false);
       setComfyWorkflows([]);
+      setComfyLibrary([]);
       setComfyLoadedAt(null);
       setComfyReadiness(null);
       setComfyReadinessFor("");
+      setObservedHashes(new Map());
     }
     const timer = window.setTimeout(() => {
       void recheckComfyService(draft.baseUrl);
@@ -1244,6 +1311,12 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
         nextModelId: target.nextModelId,
         contractJson: contract,
       });
+      if (
+        list[index].taskContract?.profile ||
+        list[index].workflow?.trim() === identifier.trim()
+      ) {
+        patched.models[index].paramMap = list[index].paramMap;
+      }
       return {
         ...prev,
         // 换绑的是默认项时，默认指针必须跟到新 ID；否则保存会回退到第一项。
@@ -1352,17 +1425,46 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
     agentControls: string,
     taskContract: string,
   ) => {
+    const source =
+      target.kind === "model"
+        ? currentModelList.find((m) => m.id.trim() === target.itemId)
+        : undefined;
+    const keepMap =
+      source?.taskContract?.profile ||
+      source?.workflow?.trim() === resolved.identifier.trim();
+    const effectiveMap =
+      target.kind === "channel"
+        ? ""
+        : comfyItemParamMap(keepMap ? source : undefined);
+    const owner =
+      target.kind === "channel"
+        ? resolved.identifier
+        : profileKey(
+            {
+              ...source,
+              id: target.itemId,
+              model:
+                target.nextModelId ??
+                source?.model ??
+                comfyModelIdFromWorkflow(resolved.identifier),
+            },
+            resolved.identifier,
+            effectiveMap,
+            comfyEndpointKey(draft?.baseUrl),
+            draft ?? undefined,
+          );
     setComfyMessage(resolved.message);
-    if (resolved.source === "library") {
-      applyComfyReadiness(resolved.identifier, resolved.readiness);
+    if (resolved.source === "library" && !effectiveMap) {
+      applyComfyReadiness(owner, resolved.readiness);
       return;
     }
     void refreshComfyReadiness(
       resolved.identifier,
       comfyBaseUrl(),
-      undefined,
+      effectiveMap,
       agentControls,
       taskContract,
+      owner,
       (snapshot) => {
         if (snapshot.contractJson?.trim()) {
           patchComfyContractIfCurrent(
@@ -1404,6 +1506,26 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
     const agentControls = formatJsonObject(policyItem?.agentControls);
     const taskContract = formatJsonObject(policyItem?.taskContract);
 
+    const generation = editorGeneration.current;
+    const endpoint = comfyEndpointKey(draft?.baseUrl);
+    // updater 只能保护草稿写入；提示、预检和错误也必须属于仍存在的绑定目标。
+    const isCurrentBinding = () => {
+      const current = committedDraftRef.current;
+      if (
+        generation !== editorGeneration.current ||
+        endpoint !== comfyEndpointRef.current ||
+        current?.provider !== "comfyui" ||
+        current.id !== draft?.id ||
+        comfyEndpointKey(current.baseUrl) !== endpoint
+      )
+        return false;
+      return (
+        target.kind === "channel" ||
+        normalizeModelList(current).some(
+          (item, position) => advancedJsonKey(item, position) === target.itemId,
+        )
+      );
+    };
     comfyBindingRef.current = true;
     setComfyBinding(true);
     setComfyMessage("");
@@ -1415,15 +1537,19 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
         taskContract,
         storeAsPath,
       );
-      // 写入按内部 ID 定位：目标页签若已在解析期间被删除，updater 会原样返回。
+      if (!isCurrentBinding()) return;
+      // 写入时仍在 updater 内按内部 ID 复核，防止后续排队的草稿更新挪走目标。
       writeComfyBinding(target, resolved.identifier, resolved.contractJson);
       applyResolvedComfyWorkflow(target, resolved, agentControls, taskContract);
     } catch (error) {
+      if (!isCurrentBinding()) return;
       // 解析失败 = 没绑成：草稿原封不动，只报告原因。
       setComfyMessage(error instanceof Error ? error.message : String(error));
     } finally {
-      comfyBindingRef.current = false;
-      setComfyBinding(false);
+      if (generation === editorGeneration.current) {
+        comfyBindingRef.current = false;
+        setComfyBinding(false);
+      }
     }
   };
 
@@ -1452,6 +1578,7 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
     paramMapJson?: string,
     agentControlsJson?: string,
     taskContractJson?: string,
+    owner = workflow.trim(),
     applySnapshot?: (payload: {
       contractJson?: string;
       paramMapJson?: string;
@@ -1479,13 +1606,17 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
         readiness?: unknown;
         contractJson?: string;
         paramMapJson?: string;
+        workflowHash?: string;
       };
+      const hash = parsed.workflowHash;
+      if (typeof hash === "string" && hash)
+        setObservedHashes((prev) => new Map(prev).set(name, hash));
       const readiness = parseComfyReadiness(parsed.readiness);
       if (!readiness) {
         return;
       }
       setComfyReadiness(readiness);
-      setComfyReadinessFor(name);
+      setComfyReadinessFor(owner);
       // 快照跟着策略走：用户改权限后必须重算，否则绘图台与执行侧说法不一致。
       if (parsed.contractJson?.trim()) {
         applySnapshot?.({
@@ -1553,6 +1684,7 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
     if (comfyEndpointRef.current !== endpointKey) {
       return;
     }
+    const ownerSeq = comfyReadinessSeqRef.current;
     const status = await checkComfyService(baseUrl);
     if (
       shouldClearComfyStateAfterProbe(
@@ -1561,8 +1693,11 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
         comfyEndpointRef.current,
       )
     ) {
+      comfyWorkflowsSeqRef.current++;
       setComfyWorkflows([]);
       setComfyLoadedAt(null);
+      setComfyBusy(false);
+      if (ownerSeq !== comfyReadinessSeqRef.current) return;
       setComfyReadiness(null);
       setComfyReadinessFor("");
       setComfyBusy(false);
@@ -1574,7 +1709,11 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
       return;
     }
     const applied = await refreshComfyWorkflows(true);
-    if (!applied || comfyEndpointRef.current !== endpointKey) {
+    if (
+      !applied ||
+      ownerSeq !== comfyReadinessSeqRef.current ||
+      comfyEndpointRef.current !== endpointKey
+    ) {
       return;
     }
     const item = draft?.models?.[activeModelIndex];
@@ -1588,6 +1727,7 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
       comfyItemParamMap(item),
       formatJsonObject(item?.agentControls),
       formatJsonObject(item?.taskContract),
+      item ? reviewKey(item) : workflow,
     );
   };
 
@@ -1636,6 +1776,7 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
     setComfyWorkflowPickerOpen(false);
     setComfyManageOpen(false);
     // 新草稿从空白开始：清掉上一个模型项残留的高级 JSON 文本/错误。
+    resetProfileSession();
     setAdvancedJsonDrafts({});
     setAdvancedJsonErrors({});
     const index = channels.length;
@@ -1668,13 +1809,19 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
   };
 
   /** 打开编辑弹窗（把渠道配置规范化为多模型列表，并校正主模型一致性）。 */
-  const openEditEditor = (channel: ImageGenChannelValue) => {
+  const openEditEditor = (
+    channel: ImageGenChannelValue,
+    selected?: number,
+    action?: "select" | "edit" | "copy",
+    manage = false,
+  ) => {
     setError("");
     setStatus("");
     setComfyWorkflowPickerOpen(false);
     setComfyManageOpen(false);
     // 重新读入渠道：清掉上次编辑残留的高级 JSON 文本/错误，
     // 让两个 textarea 以磁盘里的结构化 object 重新 pretty-print。
+    resetProfileSession();
     setAdvancedJsonDrafts({});
     setAdvancedJsonErrors({});
     const modelsList: ImageGenModelItem[] =
@@ -1708,28 +1855,69 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
     // 视为主模型，保证「一个渠道只有一个默认主模型」。
     const targetIndex = resolvePrimaryIndex(modelsList, channel.model);
     const primaryItem = modelsList[targetIndex];
-    const syncedDraft: ImageGenChannelValue = {
-      ...channel,
-      models: modelsList,
-      model: primaryItem?.model ?? channel.model,
-      // 模型项留空 = 继承渠道默认：空串必须按「未设置」处理，否则打开编辑
-      // 就会把渠道默认值覆盖成空串。
-      defaultSize: nonEmpty(primaryItem?.defaultSize) ?? channel.defaultSize,
-      defaultQuality:
-        nonEmpty(primaryItem?.defaultQuality) ?? channel.defaultQuality,
-      supportedRatios:
-        nonEmpty(primaryItem?.supportedRatios) ?? channel.supportedRatios,
-      supportedResolutions:
-        nonEmpty(primaryItem?.supportedResolutions) ??
-        channel.supportedResolutions,
-      supportedThinking:
-        nonEmpty(primaryItem?.supportedThinking) ?? channel.supportedThinking,
-      supportedQualities:
-        nonEmpty(primaryItem?.supportedQualities) ?? channel.supportedQualities,
-      customPrompt: nonEmpty(primaryItem?.customPrompt) ?? channel.customPrompt,
-    };
+    const syncedDraft: ImageGenChannelValue =
+      channel.provider === "comfyui"
+        ? {
+            ...channel,
+            models: modelsList,
+            model: primaryItem?.model ?? channel.model,
+          }
+        : {
+            ...channel,
+            models: modelsList,
+            model: primaryItem?.model ?? channel.model,
+            // 模型项留空 = 继承渠道默认：空串必须按「未设置」处理，否则打开编辑
+            // 就会把渠道默认值覆盖成空串。
+            defaultSize:
+              nonEmpty(primaryItem?.defaultSize) ?? channel.defaultSize,
+            defaultQuality:
+              nonEmpty(primaryItem?.defaultQuality) ?? channel.defaultQuality,
+            supportedRatios:
+              nonEmpty(primaryItem?.supportedRatios) ?? channel.supportedRatios,
+            supportedResolutions:
+              nonEmpty(primaryItem?.supportedResolutions) ??
+              channel.supportedResolutions,
+            supportedThinking:
+              nonEmpty(primaryItem?.supportedThinking) ??
+              channel.supportedThinking,
+            supportedQualities:
+              nonEmpty(primaryItem?.supportedQualities) ??
+              channel.supportedQualities,
+            customPrompt:
+              nonEmpty(primaryItem?.customPrompt) ?? channel.customPrompt,
+          };
 
     setDraft(syncedDraft);
+    const selectedIndex =
+      selected !== undefined && modelsList[selected] ? selected : targetIndex;
+    const selectedItem = modelsList[selectedIndex];
+    setComfyManageOpen(manage);
+    if (action && action !== "select")
+      setLaunch({ id: selectedItem.id, action, token: crypto.randomUUID() });
+    if (channel.provider === "comfyui") {
+      setReviewedProfiles(
+        new Map(
+          modelsList
+            .filter((m) => m.taskContract?.profile)
+            .map((item) => [
+              item.id,
+              {
+                item,
+                execution: profileExecutionKey(item, channel),
+                key: profileKey(
+                  item,
+                  item.workflow?.trim() ||
+                    channel.workflow?.trim() ||
+                    item.model.trim(),
+                  item.paramMap?.trim() || channel.paramMap?.trim() || "",
+                  comfyEndpointKey(channel.baseUrl),
+                  channel,
+                ),
+              },
+            ]),
+        ),
+      );
+    }
     // 预检按工作流缓存：先清掉上一张图的结论，再对当前工作流补一次只读检查。
     setComfyReadiness(null);
     setComfyReadinessFor("");
@@ -1738,20 +1926,30 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
       // 以前率先取渠道值/模型 ID，模型项自有工作流时会去查一个不存在的文件，
       // 异常被吞掉后只剩「尚未检查」。
       const workflow =
-        (primaryItem?.workflow ?? "").trim() ||
+        (selectedItem?.workflow ?? "").trim() ||
         (syncedDraft.workflow ?? "").trim() ||
-        (primaryItem?.model ?? "").trim();
+        (selectedItem?.model ?? "").trim();
       if (workflow) {
         void refreshComfyReadiness(
           workflow,
           // 显式传当前配置的地址：setDraft 尚未重渲染，读 comfyBaseUrl() 会拿到旧渠道地址。
           syncedDraft.baseUrl,
-          (primaryItem?.paramMap ?? "").trim() || syncedDraft.paramMap,
-          formatJsonObject(primaryItem?.agentControls),
-          formatJsonObject(primaryItem?.taskContract),
+          (selectedItem?.paramMap ?? "").trim() || syncedDraft.paramMap,
+          formatJsonObject(selectedItem?.agentControls),
+          formatJsonObject(selectedItem?.taskContract),
+          profileKey(
+            selectedItem,
+            workflow,
+            selectedItem.paramMap?.trim() || syncedDraft.paramMap?.trim() || "",
+            comfyEndpointKey(syncedDraft.baseUrl),
+            syncedDraft,
+          ),
           // 打开编辑器即按当前策略重算快照：绑定后被改过的权限不能留在旧结论上。
           (snapshot) => {
-            if (snapshot.contractJson?.trim()) {
+            if (
+              selectedIndex === targetIndex &&
+              snapshot.contractJson?.trim()
+            ) {
               const contractJson = withContractReadiness(
                 snapshot.contractJson,
                 snapshot.readiness,
@@ -1766,7 +1964,7 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
         );
       }
     }
-    setActiveModelIndex(targetIndex);
+    setActiveModelIndex(selectedIndex);
     setIsNewChannel(false);
     setShowApiKey(false);
     setDraftModels([]);
@@ -1781,6 +1979,7 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
    * 这里不写回契约快照：用户还没保存，按页签下标盲写容易把 A 的契约盖到 B 上。
    */
   const selectActiveModel = (index: number) => {
+    setLaunch(null);
     setActiveModelIndex(index);
     setComfyWorkflowPickerOpen(false);
     if (!draft || draft.provider !== "comfyui") {
@@ -1791,6 +1990,7 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
       return;
     }
     const workflow = comfyItemWorkflow(item);
+    comfyReadinessSeqRef.current++;
     setComfyReadiness(null);
     setComfyReadinessFor("");
     if (!workflow) {
@@ -1802,6 +2002,7 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
       comfyItemParamMap(item),
       formatJsonObject(item.agentControls),
       formatJsonObject(item.taskContract),
+      reviewKey(item),
     );
   };
 
@@ -1811,6 +2012,7 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
       return;
     }
     setEditorOpen(false);
+    invalidateComfy();
     setDraft(null);
   };
 
@@ -1904,6 +2106,12 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
               item.model.trim() !== "",
           ) ?? null)
         : null;
+      // ComfyUI 的渠道能力是其他应用的回退值，不跟随单项编辑或主路由切换。
+      if (prev.provider === "comfyui") {
+        if (revokingPrimary) nextDraft.model = nextPrimary?.model ?? "";
+        else if (wasPrimary) nextDraft.model = updatedItem.model;
+        return nextDraft;
+      }
       if (revokingPrimary) {
         nextDraft.model = nextPrimary?.model ?? "";
         nextDraft.defaultSize = nextPrimary?.defaultSize ?? "";
@@ -1927,6 +2135,98 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
 
       return nextDraft;
     });
+  };
+
+  const reviewKey = (item: ImageGenModelItem) =>
+    profileKey(
+      item,
+      comfyItemWorkflow(item),
+      comfyItemParamMap(item),
+      comfyEndpointKey(draft?.baseUrl),
+      draft ?? undefined,
+    );
+  // 高级文本已写进当前草稿，不能拿它为自己授权。老应用从原渠道读取已有声明。
+  const reviewedItem = (item: ImageGenModelItem) =>
+    reviewedProfiles.get(item.id)?.item ??
+    channels
+      .find((c) => c.id === draft?.id)
+      ?.models?.find((m) => m.id === item.id);
+  const profileProblem = (item: ImageGenModelItem) => {
+    if (!validProfileShape(item.taskContract))
+      return profileMessage("invalidJson");
+    const profile = item.taskContract?.profile;
+    const review = reviewedProfiles.get(item.id);
+    const map = readParamMap(comfyItemParamMap(item));
+    if (!map) return profileMessage("invalidJson");
+    const before = reviewedItem(item);
+    if (
+      samplingConflict(map, item.agentControls) !== undefined ||
+      samplingFields.some(
+        (name) => grantsSampling(item, name) && !grantsSampling(before, name),
+      )
+    )
+      return profileMessage("samplingError");
+    if (!profile && !review) return "";
+    const hash = observedHashes.get(comfyItemWorkflow(item));
+    if (hash && hash !== profile?.workflowHash)
+      return profileMessage("version");
+    return review?.key === reviewKey(item) ? "" : profileMessage("changed");
+  };
+  const applyProfile = (
+    next: ImageGenModelItem,
+    copy: boolean,
+    graph: ProfileGraph,
+  ) => {
+    if (!draft || draft.provider !== "comfyui" || comfyBindingRef.current)
+      return;
+    const source = currentModelList.findIndex(
+      (m) => m.id === activeModelItem.id,
+    );
+    const creating = newApp?.item.id === next.id;
+    if (!creating && (source < 0 || (!copy && next.id !== activeModelItem.id)))
+      return;
+    let index = source;
+    if (copy || creating) {
+      const inserted = insertApp(draft, next);
+      if (!inserted) {
+        setError(profileMessage("duplicate"));
+        return;
+      }
+      index = inserted.index;
+      setDraft(inserted.channel);
+    } else {
+      const models = currentModelList.slice();
+      models[index] = next;
+      setDraft({
+        ...draft,
+        models,
+        ...(resolvePrimaryIndex(models, draft.model) === index
+          ? { paramsSchema: next.paramsSchema }
+          : {}),
+      });
+    }
+    setLaunch(null);
+    setReviewedProfiles((prev) =>
+      new Map(prev).set(next.id, {
+        item: next,
+        key: reviewKey(next),
+        execution: profileExecutionKey(next, draft),
+      }),
+    );
+    setObservedHashes((prev) =>
+      new Map(prev).set(comfyItemWorkflow(next), graph.workflowHash),
+    );
+    // 仅丢弃本项已合入的合法文本，不能覆盖其他页签的 JSON 中间态。
+    const key = advancedJsonKey(next, index);
+    setAdvancedJsonDrafts((prev) => ({ ...prev, [key]: {} }));
+    setAdvancedJsonErrors((prev) => ({ ...prev, [key]: {} }));
+    setActiveModelIndex(index);
+    if (copy) setComfyManageOpen(true);
+    setError("");
+    setComfyMessage("");
+    comfyReadinessSeqRef.current++;
+    setComfyReadiness(parseComfyReadiness(graph.readiness));
+    setComfyReadinessFor(reviewKey(next));
   };
 
   /** 更新当前选中的模型配置（`updateModelItemAt` 的当前 tab 入口）。 */
@@ -2091,6 +2391,12 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
       // 禁用项不能当默认主模型：否则执行侧必须回退到别的模型，UI 与执行
       // 就会不一致（用户以为自己选中了一个实际不会被调用的模型）。
       if (target.enabled === false) return prev;
+      if (prev.provider === "comfyui")
+        return {
+          ...prev,
+          model: target.model,
+          paramsSchema: target.paramsSchema,
+        };
       return {
         ...prev,
         model: target.model,
@@ -2211,162 +2517,86 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
     setActiveModelIndex(currentModelList.length);
   };
 
-  /**
-   * 新增一个工作流模型项：**先解析，成功后才建页签**。
-   *
-   * 旧流程先造页签（或套渠道模板造 `comfyui-local` 占位项）再异步绑定，
-   * 转换失败时草稿里就留下一个绑不上的半成品项 —— 用户保存后得到的是一个
-   * 点了就失败的模型。这里把顺序倒过来：解析成功才一次性写入页签、默认指针
-   * 与契约；解析失败原列表原封不动，只在状态行给原因。
-   *
-   * 重复工作流不新建，直接跳到已有页签：一个渠道内同 ID 只能配置一次。
-   */
+  /** 目录选择只建立临时对象，取消、转换失败和迟到结果都不会新建页签。 */
   const addComfyWorkflowModel = async (identifier: string) => {
-    // 菜单值是模型条目 id；原始文件名与来源必须一起取，不能再按模型 ID 重找。
     const picked = comfyModelChoiceById.get(identifier.trim().toLowerCase());
-    const raw =
-      picked?.workflowId ?? resolveComfyWorkflowIdentifier(identifier);
-    if (!raw || comfyBindingRef.current) {
+    if (!draft || !picked || comfyBindingRef.current || draftSaving) return;
+    const route = picked.model.id;
+    if (findDuplicateModelIndex(route) >= 0) {
+      setError(profileMessage("duplicate"));
       return;
     }
-    const nextId = picked?.model.id ?? comfyModelIdFromWorkflow(raw);
-    const duplicateIndex = findDuplicateModelIndex(nextId);
-    if (duplicateIndex >= 0) {
-      setActiveModelIndex(duplicateIndex);
-      setError(
-        t("settings.imagegenModelDuplicate", {
-          defaultValue:
-            "Model {model} is already configured in this channel — switched to it instead.",
-        }).replace("{model}", nextId),
-      );
+    const map = readParamMap(draft.paramMap);
+    if (!map) {
+      setError(profileMessage("invalidJson"));
       return;
     }
-
-    // 占位项（渠道模板留下的 `comfyui-local`）与尚未填模型 ID 的空白项，
-    // 都由第一个真实工作流**顶替**：它们都不是可调用模型，留在列表里只会
-    // 让 Agent 侧工具描述多出一个点了就失败的 ID，或多出一个空页签。
-    // 已有真实模型时才追加新页签。
-    const placeholderIndex = currentModelList.findIndex((item) => {
-      const id = item.model.trim();
-      return id === "" || id === COMFY_PLACEHOLDER_MODEL_ID;
-    });
-    const replacingPlaceholder = placeholderIndex >= 0;
-    // `normalizeModelList` 不改变列表长度，因此新项索引就是当前长度；
-    // 顶替时沿用被顶替项的位置。索引必须在这里算好：绑定要指名写入哪一项。
-    const index = replacingPlaceholder
-      ? placeholderIndex
-      : currentModelList.length;
-    const newItemId = `model-${Date.now()}-${index + 1}`;
-    const target: ComfyBindTarget = { kind: "model", itemId: newItemId };
-    // 策略取被顶替项（通常是空占位，等于「未声明」）：新页签尚无自己的策略。
-    const policyItem = replacingPlaceholder
-      ? currentModelList[placeholderIndex]
-      : undefined;
-    const agentControls = formatJsonObject(policyItem?.agentControls);
-    const taskContract = formatJsonObject(policyItem?.taskContract);
-
+    const generation = editorGeneration.current;
+    const endpoint = comfyEndpointKey(draft.baseUrl);
     comfyBindingRef.current = true;
     setComfyBinding(true);
     setComfyMessage("");
     try {
       const resolved = await resolveComfyWorkflow(
-        raw,
-        picked?.source ?? "auto",
-        agentControls,
-        taskContract,
-        picked?.storeAsPath ?? false,
+        picked.workflowId,
+        picked.source,
+        "",
+        "",
+        picked.storeAsPath,
       );
-      // 解析成功：页签、默认指针、绑定与契约在同一次 setDraft 里落盘，
-      // 不存在「页签已建好但还绑不上」的中间态。
-      setDraft((prev) => {
-        if (!prev) return prev;
-        const list = normalizeModelList(prev).map((item) => ({ ...item }));
-        const newItem: ImageGenModelItem = {
-          id: newItemId,
-          // ComfyUI 里「模型」就是工作流：模型 ID 直接取工作流名，
-          // Agent 侧 `model` 参数因此不需要额外的映射表。
-          model: nextId,
-          name: "",
-          defaultSize: "",
-          defaultQuality: "",
-          supportedRatios: "",
-          supportedResolutions: "",
-          supportedThinking: "",
-          customPrompt: "",
-          workflow: resolved.identifier,
-          // 留空 = 出图时从工作流图自动推导参数落点。
-          paramMap: "",
-          paramsSchema: resolved.contractJson?.trim() ?? "",
+      if (
+        generation !== editorGeneration.current ||
+        endpoint !== comfyEndpointRef.current
+      )
+        return;
+      setNewApp({
+        item: {
+          id: crypto.randomUUID(),
+          model: route,
           enabled: true,
-        };
-        if (replacingPlaceholder && list[index]) {
-          list[index] = newItem;
-        } else {
-          list.push(newItem);
-        }
-        const nextDraft: ImageGenChannelValue = { ...prev, models: list };
-        // 顶替占位项 / 空白项，或顶层主模型指向已不存在的 ID 时，新工作流
-        // 直接接管默认主模型身份 —— 否则渠道会继续指向那个假 ID。
-        const previousPrimary = prev.model.trim();
-        if (
-          previousPrimary === "" ||
-          previousPrimary === COMFY_PLACEHOLDER_MODEL_ID ||
-          !list.some((item) => item.model === previousPrimary)
-        ) {
-          nextDraft.model = nextId;
-        }
-        return nextDraft;
+          workflow: resolved.identifier,
+        },
+        map,
       });
-      setActiveModelIndex(index);
-      applyResolvedComfyWorkflow(target, resolved, agentControls, taskContract);
-    } catch (error) {
-      // 解析失败 = 没绑成：不建页签、不动默认指针，只报告原因。
-      setComfyMessage(error instanceof Error ? error.message : String(error));
+    } catch (e) {
+      if (generation === editorGeneration.current) setComfyMessage(String(e));
     } finally {
-      comfyBindingRef.current = false;
-      setComfyBinding(false);
+      if (generation === editorGeneration.current) {
+        comfyBindingRef.current = false;
+        setComfyBinding(false);
+      }
     }
   };
-
-  /** 请求删除模型（弹出项目统一的确认对话框，替代原生 window.confirm）。 */
   const removeModelItem = (index: number) => {
-    if (currentModelList.length <= 1) return;
-    setModelPendingDeletion(index);
+    if (!draftSaving && !comfyBindingRef.current && currentModelList.length > 1)
+      setModelPendingDeletion(currentModelList[index]);
   };
-
-  /** 确认删除模型（真正执行）。 */
-  const confirmRemoveModelItem = (index: number) => {
+  const confirmRemoveModelItem = (item: ImageGenModelItem) => {
     setModelPendingDeletion(null);
-    setDraft((prev) => {
-      if (!prev || !prev.models || prev.models.length <= 1) return prev;
-      const list = prev.models.filter((_, i) => i !== index);
-      // 删除的是主模型时，主模型顺延到剩余列表的首个（与 resolvePrimaryIndex
-      // 的回退规则一致）；否则保持原主模型不变。
-      const isDeletingPrimary =
-        index === resolvePrimaryIndex(prev.models, prev.model);
-      const nextPrimary = isDeletingPrimary
-        ? (list[0]?.model ?? "")
-        : prev.model;
-      const nextPrimaryItem =
-        list[resolvePrimaryIndex(list, nextPrimary)] ?? list[0];
-      return {
-        ...prev,
-        model: nextPrimary,
-        defaultSize: nextPrimaryItem?.defaultSize ?? prev.defaultSize,
-        defaultQuality: nextPrimaryItem?.defaultQuality ?? prev.defaultQuality,
-        supportedRatios:
-          nextPrimaryItem?.supportedRatios ?? prev.supportedRatios,
-        supportedResolutions:
-          nextPrimaryItem?.supportedResolutions ?? prev.supportedResolutions,
-        supportedThinking:
-          nextPrimaryItem?.supportedThinking ?? prev.supportedThinking,
-        customPrompt: nextPrimaryItem?.customPrompt ?? prev.customPrompt,
-        models: list,
-      };
+    if (!draft || comfyBindingRef.current || draftSaving) return;
+    const result = removeApp(draft, item.id, safeModelIndex);
+    if (!result) return;
+    setDraft(result.channel);
+    setActiveModelIndex(result.index);
+    setLaunch(null);
+    comfyReadinessSeqRef.current++;
+    setComfyReadiness(null);
+    setComfyReadinessFor("");
+    setReviewedProfiles((prev) => {
+      const next = new Map(prev);
+      next.delete(item.id);
+      return next;
     });
-    setActiveModelIndex((curr) => {
-      if (curr >= index && curr > 0) return curr - 1;
-      return 0;
+    const key = item.id.trim();
+    setAdvancedJsonDrafts((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+    setAdvancedJsonErrors((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
     });
   };
 
@@ -2421,6 +2651,7 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
       };
     });
     // 模板会整体替换 models 列表：旧模型项的高级 JSON 文本不再适用。
+    resetProfileSession();
     setAdvancedJsonDrafts({});
     setAdvancedJsonErrors({});
     setActiveModelIndex(0);
@@ -2450,6 +2681,7 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
       if (!previous) {
         return previous;
       }
+      if (previous.provider === "comfyui") return previous;
       if (previous.provider === "gemini") {
         const parsed = matchGeminiSizePreset(previous.defaultSize);
         const supportedSizes = getGeminiSizePresets(previous.model);
@@ -2486,7 +2718,7 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
 
   /** 保存弹窗草稿（添加或编辑）。 */
   const saveDraft = async () => {
-    if (!draft) {
+    if (!draft || comfyBindingRef.current || newApp || draftSaving) {
       return;
     }
     setDraftSaving(true);
@@ -2499,6 +2731,27 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
       return;
     }
 
+    if (draft.provider === "comfyui") {
+      const routes = new Set<string>();
+      const ids = new Set<string>();
+      for (const [index, item] of currentModelList.entries()) {
+        const route = item.model.trim().toLowerCase();
+        const problem =
+          routes.has(route) || ids.has(item.id.trim())
+            ? profileMessage("duplicate")
+            : profileProblem(item);
+        if (problem || (!route && item.taskContract?.profile)) {
+          selectActiveModel(index);
+          setError(
+            item.model + " · " + (problem || profileMessage("invalidName")),
+          );
+          setDraftSaving(false);
+          return;
+        }
+        routes.add(route);
+        ids.add(item.id.trim());
+      }
+    }
     const cleanedModels: ImageGenModelItem[] = (draft.models ?? [])
       .map((m) => ({
         // agentControls / taskContract 由展开保留，写盘白名单在 utils 收口，
@@ -2552,25 +2805,30 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
       apiKey: draft.apiKey.trim(),
       proxyId: (draft.proxyId ?? "").trim(),
       model: primaryModel,
-      defaultSize:
-        nonEmpty(primaryItem?.defaultSize) ?? draft.defaultSize.trim(),
-      defaultQuality:
-        nonEmpty(primaryItem?.defaultQuality) ?? draft.defaultQuality.trim(),
-      supportedRatios:
-        nonEmpty(primaryItem?.supportedRatios) ??
-        (draft.supportedRatios ?? "").trim(),
-      supportedResolutions:
-        nonEmpty(primaryItem?.supportedResolutions) ??
-        (draft.supportedResolutions ?? "").trim(),
-      supportedThinking:
-        nonEmpty(primaryItem?.supportedThinking) ??
-        (draft.supportedThinking ?? "").trim(),
-      supportedQualities:
-        nonEmpty(primaryItem?.supportedQualities) ??
-        (draft.supportedQualities ?? "").trim(),
-      customPrompt:
-        nonEmpty(primaryItem?.customPrompt) ??
-        (draft.customPrompt ?? "").trim(),
+      ...(draft.provider === "comfyui"
+        ? {}
+        : {
+            defaultSize:
+              nonEmpty(primaryItem?.defaultSize) ?? draft.defaultSize.trim(),
+            defaultQuality:
+              nonEmpty(primaryItem?.defaultQuality) ??
+              draft.defaultQuality.trim(),
+            supportedRatios:
+              nonEmpty(primaryItem?.supportedRatios) ??
+              (draft.supportedRatios ?? "").trim(),
+            supportedResolutions:
+              nonEmpty(primaryItem?.supportedResolutions) ??
+              (draft.supportedResolutions ?? "").trim(),
+            supportedThinking:
+              nonEmpty(primaryItem?.supportedThinking) ??
+              (draft.supportedThinking ?? "").trim(),
+            supportedQualities:
+              nonEmpty(primaryItem?.supportedQualities) ??
+              (draft.supportedQualities ?? "").trim(),
+            customPrompt:
+              nonEmpty(primaryItem?.customPrompt) ??
+              (draft.customPrompt ?? "").trim(),
+          }),
       outputFormat: draft.outputFormat.trim(),
       models: cleanedModels.length > 0 ? cleanedModels : undefined,
     };
@@ -2592,6 +2850,7 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
     setDraftSaving(false);
     if (ok) {
       setEditorOpen(false);
+      invalidateComfy();
       setDraft(null);
     }
   };
@@ -2632,6 +2891,12 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
     );
     const cloned: ImageGenChannelValue = {
       ...channel,
+      ...(channel.provider === "comfyui" && channel.models?.length
+        ? {
+            models: channel.models.map(cloneAppSettings),
+            paramsSchema: undefined,
+          }
+        : {}),
       id: generateChannelId(channel.provider, channels.length),
       name: nextName,
       // 复制后默认未启用，避免多个渠道同时启用造成混淆。
@@ -2861,7 +3126,10 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
   const comfyItemParamMap = (item?: ImageGenModelItem): string =>
     (item?.paramMap ?? "").trim() || (draft?.paramMap ?? "").trim();
 
-  const renderComfyReadiness = (workflow: string): React.JSX.Element | null => {
+  const renderComfyReadiness = (
+    workflow: string,
+    owner = workflow.trim(),
+  ): React.JSX.Element | null => {
     if (draft?.provider !== "comfyui") {
       return null;
     }
@@ -2880,7 +3148,7 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
         </div>
       );
     }
-    const readiness = comfyReadinessFor === identifier ? comfyReadiness : null;
+    const readiness = comfyReadinessFor === owner ? comfyReadiness : null;
     if (!readiness) {
       return (
         <div className="imagegen-comfy-readiness">
@@ -3017,9 +3285,7 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
       ? [
           {
             value: "",
-            label: `+ ${t("settings.imagegenComfyAddWorkflow", {
-              defaultValue: "添加工作流",
-            })}`,
+            label: "+ " + profileMessage("attach"),
           },
           ...(comfyBusy
             ? [
@@ -3094,6 +3360,57 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
 
     return (
       <div className="api-settings-form-body">
+        {isComfyui && comfyManageOpen && (
+          <section className="workflow-profile-bar">
+            <div className="workflow-profile-line">
+              <strong>{profileMessage("workflows")}</strong>
+              <CustomSelect
+                value=""
+                filterable
+                filterPlaceholder={profileMessage("attach")}
+                options={comfyAddWorkflowOptions}
+                onChange={(val) => {
+                  if (val === "__refresh__") void refreshComfyWorkflows(true);
+                  else if (val) void addComfyWorkflowModel(val);
+                }}
+                onOpenChange={(open) => {
+                  if (open) void refreshComfyWorkflows();
+                }}
+                disabled={draftSaving || comfyBinding}
+                portal
+                dropdownMinWidth={320}
+              />
+            </div>
+            {comfyMessage && <small role="status">{comfyMessage}</small>}
+            <ComfyAppList
+              channel={draft}
+              active={safeModelIndex}
+              disabled={draftSaving || comfyBinding}
+              onRemove={removeModelItem}
+              onSelect={(index, action) => {
+                selectActiveModel(index);
+                if (action !== "select")
+                  setLaunch({
+                    id: currentModelList[index].id,
+                    action,
+                    token: crypto.randomUUID(),
+                  });
+              }}
+            />
+          </section>
+        )}
+        {isComfyui && newApp && (
+          <ProfileModal
+            target={newApp.item}
+            copy={false}
+            workflow={newApp.item.workflow!}
+            endpoint={comfyEndpointKey(draft.baseUrl)}
+            paramMap={draft.paramMap?.trim() || ""}
+            map={newApp.map}
+            close={() => setNewApp(null)}
+            onApply={applyProfile}
+          />
+        )}
         <div className="api-settings-form-section">
           <strong className="api-settings-form-section-title">
             {t("settings.formBasic", { defaultValue: "Basic" })}
@@ -3190,6 +3507,7 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
                   },
                 ]}
                 onChange={(provider) => {
+                  invalidateComfy();
                   updateDraft("provider", provider as ImageGenProvider);
                   setComfyReadiness(null);
                   setComfyReadinessFor("");
@@ -3442,7 +3760,7 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
             ) : null}
 
             {draft.provider !== "comfyui" ? (
-              <label className="api-settings-field">
+              <label className="api-settings-field span-2">
                 <span className="api-settings-field-label">
                   {t("settings.imagegenApiKey", { defaultValue: "API key" })}
                 </span>
@@ -3496,23 +3814,7 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
           </strong>
 
           <div className="imagegen-models-manager">
-            {isComfyui && comfyManageOpen ? (
-              <div className="imagegen-comfy-manage-head">
-                <strong>
-                  {t("settings.imagegenComfyManageTitle", {
-                    defaultValue: "已接入的工作流",
-                  })}
-                </strong>
-                <span>
-                  {t("settings.imagegenComfyManageHint", {
-                    defaultValue:
-                      "接入另一张会保留当前项；不会在 ComfyUI 新建画布，也不会自动接入未选择的工作流。",
-                  })}
-                </span>
-              </div>
-            ) : null}
-            {/* 多模型 Tab 栏与添加入口 */}
-            {!isComfyui || comfyManageOpen ? (
+            {!isComfyui ? (
               <div className="imagegen-models-tabs-bar">
                 <div className="imagegen-models-tabs-list" role="tablist">
                   {currentModelList.map((item, idx) => {
@@ -3597,59 +3899,20 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
                     flexWrap: "wrap",
                   }}
                 >
-                  {isComfyui ? (
-                    <span className="imagegen-comfy-add-label">
-                      {t("settings.imagegenComfyAttachAnother", {
-                        defaultValue: "接入另一张（保留当前）",
-                      })}
-                    </span>
-                  ) : null}
                   <CustomSelect
                     value=""
-                    filterable={isComfyui}
-                    filterPlaceholder={
-                      isComfyui
-                        ? t("settings.imagegenComfyAttachPlaceholder", {
-                            defaultValue: "接入另一张工作流（保留当前）…",
-                          })
-                        : t("settings.imagegenComfyWorkflowFilter", {
-                            defaultValue: "搜索工作流…",
-                          })
-                    }
-                    noMatchText={t("settings.imagegenComfyWorkflowNoMatch", {
-                      defaultValue: "没有匹配的工作流。",
-                    })}
-                    options={
-                      isComfyui ? comfyAddWorkflowOptions : modelAddOptions
-                    }
+                    options={modelAddOptions}
                     onChange={(val) => {
-                      if (!val) return;
-                      if (!isComfyui) {
-                        if (val === "__custom__") {
-                          addCustomModel();
-                          return;
-                        }
-                        const tmpl = IMAGE_GEN_TEMPLATES.find(
-                          (t) => t.id === val,
-                        );
-                        if (tmpl) addModelFromTemplate(tmpl);
+                      if (val === "__custom__") {
+                        addCustomModel();
                         return;
                       }
-                      if (val === "__refresh__") {
-                        void refreshComfyWorkflows(true);
-                        return;
-                      }
-                      // 选中一个真实工作流 → 先解析成功，再新建并绑定的模型项。
-                      void addComfyWorkflowModel(val);
+                      const template = IMAGE_GEN_TEMPLATES.find(
+                        (t) => t.id === val,
+                      );
+                      if (template) addModelFromTemplate(template);
                     }}
-                    onOpenChange={(open) => {
-                      // 展开即按需读取当前渠道的工作流：用户不必先点「刷新列表」
-                      // 才知道有什么可选。
-                      if (open && isComfyui) {
-                        void refreshComfyWorkflows();
-                      }
-                    }}
-                    disabled={draftSaving || (isComfyui && comfyBinding)}
+                    disabled={draftSaving}
                     portal
                     dropdownMinWidth={320}
                   />
@@ -3902,10 +4165,77 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
                       </div>
                     </div>
                   ) : null}
-                  {renderComfyReadiness(comfyItemWorkflow(activeModelItem))}
+                  {renderComfyReadiness(
+                    comfyItemWorkflow(activeModelItem),
+                    reviewKey(activeModelItem),
+                  )}
+                  {activeModelItem.model.trim() &&
+                  (activeModelItem.model !== COMFY_PLACEHOLDER_MODEL_ID ||
+                    activeModelItem.workflow ||
+                    draft.workflow) ? (
+                    <WorkflowProfileEditor
+                      onDismissAction={() => setLaunch(null)}
+                      action={
+                        launch?.id === activeModelItem.id
+                          ? launch.action
+                          : undefined
+                      }
+                      key={JSON.stringify([
+                        launch?.token,
+                        draft.id,
+                        reviewKey(activeModelItem),
+                      ])}
+                      item={activeModelItem}
+                      models={currentModelList}
+                      directory={
+                        comfyLoadedAt === comfyBaseUrl()
+                          ? [
+                              ...comfyModelChoices.map((choice) => choice.id),
+                              ...channels
+                                .filter((c) => c.id !== draft.id)
+                                .flatMap((c) =>
+                                  normalizeModelList(c).map((m) => m.model),
+                                ),
+                            ]
+                          : undefined
+                      }
+                      prepareDirectory={() => refreshComfyWorkflows()}
+                      reviewed={
+                        reviewedItem(activeModelItem) ?? {
+                          id: activeModelItem.id,
+                          model: activeModelItem.model,
+                        }
+                      }
+                      revisionContext={
+                        reviewedProfiles.has(activeModelItem.id)
+                          ? {
+                              baseline: reviewedProfiles.get(
+                                activeModelItem.id,
+                              )!.execution,
+                              channel: draft,
+                            }
+                          : undefined
+                      }
+                      endpoint={comfyEndpointKey(draft.baseUrl)}
+                      workflow={comfyItemWorkflow(activeModelItem)}
+                      paramMap={comfyItemParamMap(activeModelItem)}
+                      previous={
+                        reviewedProfiles.get(activeModelItem.id)?.item
+                          .taskContract?.profile ??
+                        activeModelItem.taskContract?.profile
+                      }
+                      disabled={draftSaving || comfyBinding}
+                      invalid={
+                        !parseAgentControlsJson(agentControlsText).ok ||
+                        !parseTaskContractJson(taskContractText).ok
+                      }
+                      changed={!!profileProblem(activeModelItem)}
+                      onApply={applyProfile}
+                    />
+                  ) : null}
                 </div>
               ) : (
-                <div className="api-settings-field">
+                <div className="api-settings-field span-2">
                   <ApiModelCombobox
                     label={t("settings.imagegenModel", {
                       defaultValue: "Model ID",
@@ -4002,6 +4332,9 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
                 </ApiSettingsFieldLabel>
                 <input
                   type="text"
+                  readOnly={
+                    isComfyui && !!activeModelItem.taskContract?.profile
+                  }
                   value={activeModelItem.name ?? ""}
                   onChange={(e) =>
                     updateActiveModelItem("name", e.target.value)
@@ -4973,6 +5306,18 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
 
       {/* 操作区：与 LLM 模型页一致的操作栏（搜索位于表格工具栏内） */}
       <div className="api-settings-actions">
+        <ComfyAppsEntry
+          channels={channels}
+          disabled={isBusy}
+          onOpen={(channel, index, action) =>
+            openEditEditor(channel, index, action, true)
+          }
+          onAdd={() => {
+            openAddEditor();
+            applyTemplate("template-comfyui-native");
+            setComfyManageOpen(true);
+          }}
+        />
         <button
           type="button"
           className="api-settings-action-btn primary"
@@ -5344,13 +5689,15 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
       <Modal
         open={editorOpen}
         title={
-          isNewChannel
-            ? t("settings.imagegenAddChannelTitle", {
-                defaultValue: "Add channel",
-              })
-            : `${t("settings.imagegenEditChannelTitle", {
-                defaultValue: "Edit channel",
-              })}: ${draft ? channelLabel(draft) : ""}`
+          comfyManageOpen && draft?.provider === "comfyui"
+            ? profileMessage("apps") + " · " + channelLabel(draft)
+            : isNewChannel
+              ? t("settings.imagegenAddChannelTitle", {
+                  defaultValue: "Add channel",
+                })
+              : `${t("settings.imagegenEditChannelTitle", {
+                  defaultValue: "Edit channel",
+                })}: ${draft ? channelLabel(draft) : ""}`
         }
         titleHint={t("settings.imagegenEditorInfo", {
           defaultValue:
@@ -5446,9 +5793,9 @@ export function ImageGenSettingsPanel(): React.JSX.Element {
                 defaultValue:
                   "Are you sure you want to remove this model config from the channel?",
               })} (${
-                currentModelList[modelPendingDeletion]?.name?.trim() ||
-                currentModelList[modelPendingDeletion]?.model?.trim() ||
-                `#${modelPendingDeletion + 1}`
+                modelPendingDeletion.name?.trim() ||
+                modelPendingDeletion.model.trim() ||
+                modelPendingDeletion.id
               })`
             : ""
         }

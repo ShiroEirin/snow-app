@@ -29,6 +29,9 @@ pub const RESERVED_EXTRA_KEYS: &[&str] = &[
     "background",
     "moderation",
     "seed",
+    "workflowHash",
+    "executionHash",
+    "profileRevision",
     "input_fidelity",
     "inputFidelity",
     "aspect_ratio",
@@ -427,6 +430,8 @@ fn terminal_output_kind(class: &str) -> Option<bool> {
         || class.contains("previewimage")
         || class.contains("imagesave")
         || class.contains("saveanimated")
+        || class.contains("savegif")
+        || class.contains("savewebp")
     {
         return Some(true);
     }
@@ -649,15 +654,7 @@ pub fn ensure_reference_roles(
     if explicit_image_slots {
         return Ok(());
     }
-    let loaders = nodes
-        .values()
-        .filter(|node| {
-            node.get("class_type")
-                .and_then(Value::as_str)
-                .map(|class| class.contains("LoadImage"))
-                .unwrap_or(false)
-        })
-        .count();
+    let loaders = image_input_paths(graph, None).len();
     if loaders < 2 {
         return Ok(());
     }
@@ -683,6 +680,177 @@ pub fn ensure_reference_roles(
     ))
 }
 
+/// 发现契约时，任务槽位可改写普通映射，但不能重新开启 paramMap 显式关闭的输入。
+pub fn merge_declared_image_slots(
+    overrides: &mut HashMap<String, Vec<String>>,
+    declared: HashMap<String, Vec<String>>,
+) {
+    for (name, paths) in declared {
+        if !overrides.get(&name).is_some_and(Vec::is_empty) {
+            overrides.insert(name, paths);
+        }
+    }
+}
+
+/// 内置文件名控件可离线验证。第三方节点不能仅靠类名包含 LoadImage 获得授权。
+pub(super) fn builtin_image_loader(class: &str) -> bool {
+    matches!(class, "LoadImage" | "LoadImageMask" | "LoadImageOutput")
+}
+
+pub(super) fn input_declaration<'a>(
+    info: Option<&'a Value>,
+    class: &str,
+    name: &str,
+) -> Option<&'a Value> {
+    let input = info?.get(class)?.get("input")?;
+    ["required", "optional"]
+        .into_iter()
+        .find_map(|section| input.get(section)?.get(name))
+}
+
+/// 只认普通字面量控件，不将强制连线、隐藏参数或损坏的声明降级为字符串。
+pub(super) fn literal_widget(decl: &Value) -> bool {
+    decl.as_array()
+        .is_some_and(|items| (1..=2).contains(&items.len()))
+        && decl.get(1).is_none_or(|opts| {
+            opts.is_object()
+                && ["forceInput", "rawLink", "hidden", "readOnly"]
+                    .iter()
+                    .all(|flag| opts.get(*flag).is_none_or(|v| v.as_bool() == Some(false)))
+        })
+}
+
+pub(super) fn upload_marker(decl: &Value) -> bool {
+    decl.get(1)
+        .and_then(|opts| opts.get("image_upload"))
+        .is_some()
+}
+
+fn filename_widget(decl: &Value) -> bool {
+    let strings = |v: &Value| v.as_array().is_some_and(|a| a.iter().all(Value::is_string));
+    literal_widget(decl)
+        && (matches!(decl[0].as_str(), Some("STRING" | "COMBO")) || strings(&decl[0]))
+        && decl[1].get("options").is_none_or(strings)
+}
+
+/// 发现的是可接收上传结果的控件，不是分配给它的角色。枚举快照不含新上传的文件。
+pub(super) fn image_input(node: &Value, name: &str, info: Option<&Value>) -> bool {
+    let Some(class) = node.get("class_type").and_then(Value::as_str) else {
+        return false;
+    };
+    if !node["inputs"][name].is_string() {
+        return false;
+    }
+    let declaration = input_declaration(info, class, name);
+    if builtin_image_loader(class) && name == "image" {
+        return declaration.is_none_or(filename_widget);
+    }
+    let Some(decl) = declaration else {
+        return false;
+    };
+    // 上传只能替换文件名控件，不授予改写路径、凭据、输出配置或专用语义的权限。
+    let field = name.rsplit('.').next().unwrap_or_default();
+    let upload_name = matches!(
+        name,
+        "image"
+            | "file"
+            | "filename"
+            | "image_file"
+            | "image_filename"
+            | "image_name"
+            | "source_file"
+            | "upload"
+            | "upload_image"
+    );
+    if !upload_name && (super::profile::unsafe_key(name) || super::profile::unsafe_key(field))
+        || matches!(
+            field,
+            "prompt"
+                | "text"
+                | "negative"
+                | "seed"
+                | "noise_seed"
+                | "width"
+                | "height"
+                | "size"
+                | "layout"
+        )
+    {
+        return false;
+    }
+    filename_widget(decl)
+        && decl[1].get("image_upload").and_then(Value::as_bool) == Some(true)
+        && info
+            .and_then(|i| i.get(class))
+            .and_then(|e| e.get("output"))
+            .and_then(Value::as_array)
+            .is_some_and(|outputs| outputs.iter().any(|v| v == "IMAGE"))
+}
+
+pub(super) fn input_path(id: &str, name: &str) -> String {
+    // 保留扁平键；真实键以 inputs 开头时需额外一层路径前缀。
+    if name
+        .split('.')
+        .next()
+        .is_some_and(|s| s.eq_ignore_ascii_case("inputs"))
+    {
+        format!("{id}.inputs.{name}")
+    } else {
+        format!("{id}.{name}")
+    }
+}
+
+pub fn image_input_paths(graph: &Value, info: Option<&Value>) -> Vec<String> {
+    let mut paths = Vec::new();
+    for (id, node) in graph.as_object().into_iter().flatten() {
+        if id.contains('.') || !super::profile::valid_segment(id) {
+            continue;
+        }
+        for (name, _) in node["inputs"].as_object().into_iter().flatten() {
+            if name.split('.').all(super::profile::valid_segment) && image_input(node, name, info) {
+                paths.push(input_path(id, name));
+            }
+        }
+    }
+    paths.sort();
+    paths
+}
+
+/// 旧版按槽位名定位图像连线；陌生上游还须确认实际输出索引和唯一上传控件。
+fn linked_image_target(
+    graph: &Value,
+    info: Option<&Value>,
+    class: &str,
+    input: &str,
+    value: &Value,
+) -> Option<String> {
+    let source = super::profile::link_source(value)?;
+    let index = usize::try_from(value.get(1)?.as_u64()?).ok()?;
+    let node = graph.get(source)?;
+    let upstream = node.get("class_type")?.as_str()?;
+    let image_link = input_declaration(info, class, input).map_or_else(
+        || input.to_ascii_lowercase().contains("image"),
+        |decl| decl[0] == "IMAGE",
+    );
+    if !image_link || source.contains('.') || !super::profile::valid_segment(source) {
+        return None;
+    }
+    if builtin_image_loader(upstream) {
+        return image_input(node, "image", info).then(|| format!("{source}.image"));
+    }
+    if info?.get(upstream)?.get("output")?.get(index)?.as_str()? != "IMAGE" {
+        return None;
+    }
+    let mut fields = node
+        .get("inputs")?
+        .as_object()?
+        .keys()
+        .filter(|name| image_input(node, name, info));
+    let name = fields.next()?;
+    (fields.next().is_none() && name.split('.').all(super::profile::valid_segment))
+        .then(|| input_path(source, name))
+}
+
 /// 把 `taskContract.inputs` 的显式 `nodePath` 变成真正的注入目标。
 ///
 /// 仅仅「声明了 role」不足以放行：如果执行侧仍按 LoadImage 节点 ID 排序，
@@ -691,17 +859,21 @@ pub fn declared_image_slot_map(
     declared: Option<&Value>,
     graph: &Value,
 ) -> std::result::Result<HashMap<String, Vec<String>>, String> {
+    declared_image_slot_map_with_info(declared, graph, None)
+}
+
+pub fn declared_image_slot_map_with_info(
+    declared: Option<&Value>,
+    graph: &Value,
+    info: Option<&Value>,
+) -> std::result::Result<HashMap<String, Vec<String>>, String> {
     let mut map: HashMap<String, Vec<String>> = HashMap::new();
     let Some(roles) = declared.and_then(Value::as_object) else {
         return Ok(map);
     };
     let mut used: HashMap<String, String> = HashMap::new();
     for (name, entry) in roles {
-        let is_image_name = name == "image"
-            || name
-                .strip_prefix("image")
-                .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()));
-        if !is_image_name {
+        if !super::policy::is_image_semantic(name) {
             continue;
         }
         let Some(path) = entry
@@ -719,66 +891,32 @@ pub fn declared_image_slot_map(
                 "taskContract.inputs.`{name}`.nodePath must be a dotted node input like \"9.image\""
             ));
         };
-        let Some(value_at_path) = read_path(graph, path) else {
-            let class = graph
-                .get(&node_id)
-                .and_then(|node| node.get("class_type"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if input_name.eq_ignore_ascii_case("image") && !class.contains("LoadImage") {
-                return Err(format!(
-                    "taskContract.inputs.`{name}`.nodePath points at node {node_id} ({class}), which is not a LoadImage node"
-                ));
-            }
+        if !path.split('.').all(super::profile::valid_segment) {
             return Err(format!(
-                "taskContract.inputs.`{name}`.nodePath `{path}` does not exist in the workflow"
+                "taskContract.inputs.`{name}` has an invalid nodePath `{path}`"
             ));
-        };
-        let class = graph
-            .get(&node_id)
-            .and_then(|node| node.get("class_type"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let lower_input = input_name.to_ascii_lowercase();
-        // 允许两种声明：
-        // 1. LoadImage 的 `image` 输入（直接写文件名）；
-        // 2. 任意图像输入的连线（如 MOSS 的 `reference_images.reference_0`），
-        //    解析到上游 LoadImage.image 后再注入。
-        let target_path = if class.contains("LoadImage") && lower_input == "image" {
-            path.to_string()
-        } else if lower_input.contains("image") {
-            let Some(pair) = value_at_path.as_array() else {
-                return Err(format!(
-                    "taskContract.inputs.`{name}`.nodePath `{path}` must point at a LoadImage.image input or an image link"
-                ));
-            };
-            let Some(upstream_id) = pair.first().and_then(Value::as_str) else {
-                return Err(format!(
-                    "taskContract.inputs.`{name}`.nodePath `{path}` is not a node link"
-                ));
-            };
-            let upstream_class = graph
-                .get(upstream_id)
-                .and_then(|node| node.get("class_type"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if !upstream_class.contains("LoadImage") {
-                return Err(format!(
-                    "taskContract.inputs.`{name}`.nodePath `{path}` links to node {upstream_id} ({upstream_class}), not a LoadImage node"
-                ));
-            }
-            let upstream_path = format!("{upstream_id}.image");
-            if read_path(graph, &upstream_path).is_none() {
-                return Err(format!(
-                    "taskContract.inputs.`{name}`.nodePath `{path}` resolves to `{upstream_path}`, which does not exist"
-                ));
-            }
-            upstream_path
+        }
+        let node = &graph[&node_id];
+        let class = node["class_type"].as_str().unwrap_or_default();
+        // 只解析真实扁平输入。read_path 的嵌套对象回退不用于授予上传权限。
+        let target_path = if image_input(node, &input_name, info) {
+            path.to_owned()
         } else {
-            return Err(format!(
-                "taskContract.inputs.`{name}`.nodePath must target an image input (LoadImage.image or the image link named by this slot)"
-            ));
+            linked_image_target(graph, info, class, &input_name, &node["inputs"][&input_name])
+                .ok_or_else(|| format!(
+                    "taskContract.inputs.`{name}`.nodePath `{path}` is not a LoadImage input or a confirmed image upload; check object_info and the selected outputs"
+                ))?
         };
+        let role = entry.get("role");
+        if (role.is_some() || !builtin_image_target(graph, &target_path))
+            && role
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            return Err(format!(
+                "taskContract.inputs.`{name}` requires an explicit image role"
+            ));
+        }
         let canonical = normalize_path(&target_path);
         if let Some(previous) = used.insert(canonical, name.clone()) {
             return Err(format!(
@@ -817,28 +955,105 @@ pub fn normalize_path(path: &str) -> String {
     canonical_segments(path).join(".")
 }
 
-/// 目标输入当前是否是连线（`[node_id, slot]` 且 node_id 存在于图中）。
+/// 原生数组输入不能写入能被 API 解释为节点连线的二元组。
+pub fn would_inject_link(graph: &Value, target: &str, raw: &Value) -> bool {
+    if !matches!(read_path(graph, target), Some(Value::Array(_) | Value::Object(_))) {
+        return false;
+    }
+    let parsed = raw.as_str().and_then(|s| serde_json::from_str::<Value>(s).ok());
+    super::profile::link_source(parsed.as_ref().unwrap_or(raw)).is_some()
+}
+
+/// 目标输入当前是否是连线（`[node_id, slot]`，含悬空连线）。
 ///
 /// 语义参数与 `params` 覆盖都必须保留连线：直接写入会把连线替换成字面值，
 /// 模型收不到上游输出，甚至提交失败。
 pub fn is_link_target(graph: &Value, path: &str) -> bool {
-    let Some(value) = read_path(graph, path) else {
-        return false;
-    };
-    let Some(pair) = value.as_array() else {
-        return false;
-    };
-    if pair.len() != 2 {
-        return false;
+    // 悬空连线仍是连线；不要因上游被裁剪或尚未安装就将它当作字面量。
+    read_path(graph, path).and_then(super::profile::link_source).is_some()
+}
+
+/// 旧模板仅对内置加载器保留无角色映射；新控件不能借用这个例外。
+pub fn builtin_image_target(graph: &Value, path: &str) -> bool {
+    split_node_input(path)
+        .is_some_and(|(id, name)| name == "image" && image_input(&graph[&id], &name, None))
+}
+
+/// 校验声明本身，供裁剪前的批量校验和裁剪后的实际执行共用。
+pub(crate) fn task_image_slots(
+    graph: &Value,
+    info: Option<&Value>,
+    task: Option<&Value>,
+) -> std::result::Result<HashMap<String, Vec<String>>, String> {
+    let inputs = task.and_then(|t| t.get("inputs"));
+    if inputs.is_some_and(|v| !v.is_object()) {
+        return Err("taskContract.inputs must be an object".into());
     }
-    let Some(node) = pair[0].as_str() else {
-        return false;
-    };
-    pair[1].as_i64().is_some() && graph.get(node).is_some()
+    if inputs
+        .and_then(Value::as_object)
+        .is_some_and(|fields| fields.keys().any(|name| name.starts_with("image_")))
+    {
+        return Err("taskContract.inputs uses image, image2, ...; do not use image_N".into());
+    }
+    let slots = declared_image_slot_map_with_info(inputs, graph, info)?;
+    let profile = task.and_then(|t| t.get("profile")).is_some();
+    for index in 1..=slots.len() {
+        let name = if index == 1 {
+            "image".to_owned()
+        } else {
+            format!("image{index}")
+        };
+        if !slots.contains_key(&name)
+            || (profile
+                && inputs
+                    .and_then(|i| i.get(&name))
+                    .and_then(|entry| entry.get("role"))
+                    .and_then(Value::as_str)
+                    .is_none_or(|s| s.trim().is_empty()))
+        {
+            return Err(format!("taskContract.inputs requires contiguous image slots with role and nodePath; check `{name}`"));
+        }
+    }
+    if profile
+        && slots.is_empty()
+        && matches!(
+            task.and_then(|t| t.get("operation"))
+                .and_then(Value::as_str),
+            Some("upscale" | "process" | "edit" | "i2i")
+        )
+    {
+        return Err(
+            "image profiles require taskContract.inputs.image with role and nodePath".into(),
+        );
+    }
+    Ok(slots)
+}
+
+/// 新预设必须覆盖所有可达上传输入，不能留下模板图。此检查不得在完整原图上做。
+pub(super) fn scoped_image_slots(
+    graph: &Value,
+    info: Option<&Value>,
+    task: Option<&Value>,
+) -> std::result::Result<HashMap<String, Vec<String>>, String> {
+    let slots = task_image_slots(graph, info, task)?;
+    if task.and_then(|t| t.get("profile")).is_some() {
+        let bound: std::collections::HashSet<_> = slots
+            .values()
+            .flatten()
+            .map(|p| normalize_path(p))
+            .collect();
+        if image_input_paths(graph, info)
+            .iter()
+            .any(|path| !bound.contains(&normalize_path(path)))
+        {
+            return Err("taskContract.inputs requires an explicit role and nodePath for every reachable image".into());
+        }
+    }
+    Ok(slots)
 }
 
 /// 点号键 → `(节点 id, 输入名)`；`5.image` 与 `5.inputs.image` 归一为同一输入。
-fn split_node_input(path: &str) -> Option<(String, String)> {
+pub(super) fn split_node_input(path: &str) -> Option<(String, String)> {
     let parts: Vec<&str> = path
         .split('.')
         .filter(|part| !part.trim().is_empty())
@@ -1006,10 +1221,7 @@ pub fn input_bounds(object_info: Option<&Value>, graph: &Value, path: &str) -> O
         .get(&node_id)
         .and_then(|node| node.get("class_type"))
         .and_then(Value::as_str)?;
-    let input = info.get(class_type).and_then(|node| node.get("input"))?;
-    let declaration = ["required", "optional"]
-        .iter()
-        .find_map(|section| input.get(*section)?.get(&input_name))?;
+    let declaration = input_declaration(Some(info), class_type, &input_name)?;
     // ComfyUI 的声明是 `[<type-or-options>, {options}]`；旧式 COMBO 把选项放第一位。
     let declaration = declaration.as_array()?;
     let mut bounds = InputBounds {
@@ -1051,6 +1263,10 @@ pub fn input_bounds(object_info: Option<&Value>, graph: &Value, path: &str) -> O
         if bounds.options.is_none() && !bounds.options_unknown && config.contains_key("options") {
             apply_combo_parse(&mut bounds, config.get("options"));
         }
+    }
+    // 上传控件的旧式 COMBO 在技术上仍只接受文件名字符串。跳过过期枚举不跳过类型。
+    if image_input(&graph[&node_id], &input_name, Some(info)) {
+        bounds.scalar = Some(crate::comfyui::policy::ScalarKind::String);
     }
     // 声明明确是枚举，却一个选项也没解析出来：标记为 Unknown，
     // 不能伪装成本机「空清单」。
@@ -1283,7 +1499,7 @@ pub fn scan_model_files(graph: &Value, object_info: &Value) -> ModelFileScan {
             continue;
         };
         for (name, value) in inputs {
-            if skip_model_input_check(class, name) {
+            if skip_model_input_check(class, name) || image_input(node, name, Some(object_info)) {
                 continue;
             }
             let Some(text) = value.as_str() else {
@@ -1344,7 +1560,7 @@ pub fn invalid_option_values(graph: &Value, object_info: &Value) -> Vec<String> 
             continue;
         };
         for (name, value) in inputs {
-            if skip_model_input_check(class, name) {
+            if skip_model_input_check(class, name) || image_input(node, name, Some(object_info)) {
                 continue;
             }
             let Some(text) = value.as_str() else {
@@ -1530,7 +1746,20 @@ pub fn apply_extra_params(
                 ));
                 continue;
             }
-            set_value_at(graph, &segments, value.clone(), &target, true, warnings);
+            // JSON 文本槽保持字符串；原生容器槽保留 JSON 类型，且不能新建连线。
+            let write = match read_path(graph, &target) {
+                Some(Value::Object(_) | Value::Array(_)) => {
+                    let parsed = raw_value.as_str().and_then(|s| serde_json::from_str::<Value>(s).ok());
+                    let structured = parsed.as_ref().unwrap_or(raw_value);
+                    if super::profile::link_source(structured).is_some() {
+                        warnings.push(format!("params target `{target}` cannot introduce a node link"));
+                        continue;
+                    }
+                    structured.clone()
+                }
+                _ => value.clone(),
+            };
+            set_value_at(graph, &segments, write, &target, true, warnings);
         }
     }
 }
@@ -1545,9 +1774,11 @@ pub fn apply_extra_params(
 pub struct OutputMedia {
     /// 可当图片回传的产物（含 gif / 动画 webp）。
     pub images: Vec<Value>,
+    /// 与 images 同序；不把引擎返回的文件路径混入产物摘要。
+    pub image_nodes: Vec<String>,
     /// 视频产物引用：只报文件名，不下载（本版本不回传视频字节）。
     pub videos: Vec<Value>,
-    /// 工作流没有 SaveImage，`images` 里装的是 temp 预览图。
+    /// `images` 中包含 temp 预览图（自动回退或显式选中）。
     pub used_preview: bool,
     /// 产物来自 `gifs` 键（VHS 的 SaveAnimated* 系列）。
     pub from_gifs_key: bool,
@@ -1575,14 +1806,25 @@ pub fn is_video_output(reference: &Value) -> bool {
 /// 优先只收最终产物；只有工作流完全没有 SaveImage 时才回退 temp，并把
 /// 「拿到的是预览图」告知调用方，避免把临时图当成成品。
 pub fn collect_output_media(outputs: Option<&Value>) -> OutputMedia {
+    collect_selected_media(outputs, &[])
+}
+
+/// 显式选择按 nodeIds 顺序返回，缺失节点绝不回退到其它节点。
+pub fn collect_selected_media(outputs: Option<&Value>, node_ids: &[String]) -> OutputMedia {
     let mut media = OutputMedia::default();
     let Some(nodes) = outputs.and_then(Value::as_object) else {
         return media;
     };
     let mut preview_images = Vec::new();
+    let mut preview_nodes = Vec::new();
+    let selected: Vec<_> = if node_ids.is_empty() {
+        nodes.iter().collect()
+    } else {
+        node_ids.iter().filter_map(|id| nodes.get(id).map(|node| (id, node))).collect()
+    };
     // `gifs` 是 VHS 的动图/视频键：有些版本只写这个键，完全不写 `images`。
-    for key in ["images", "gifs"] {
-        for node_output in nodes.values() {
+    for (node_id, node_output) in selected {
+        for key in ["images", "gifs"] {
             let Some(list) = node_output.get(key).and_then(Value::as_array) else {
                 continue;
             };
@@ -1602,16 +1844,22 @@ pub fn collect_output_media(outputs: Option<&Value>) -> OutputMedia {
                 if key == "gifs" {
                     media.from_gifs_key = true;
                 }
-                if reference.get("type").and_then(Value::as_str) == Some("temp") {
+                let preview = reference.get("type").and_then(Value::as_str) == Some("temp");
+                // 仅自动选择时暂存预览；显式混选时按指定顺序保留全部图片。
+                if preview && node_ids.is_empty() {
                     preview_images.push(reference.clone());
-                } else {
-                    media.images.push(reference.clone());
+                    preview_nodes.push(node_id.clone());
+                    continue;
                 }
+                media.used_preview |= preview;
+                media.images.push(reference.clone());
+                media.image_nodes.push(node_id.clone());
             }
         }
     }
     if media.images.is_empty() && !preview_images.is_empty() {
         media.images = preview_images;
+        media.image_nodes = preview_nodes;
         media.used_preview = true;
     }
     media
@@ -1644,19 +1892,13 @@ pub fn entry_error(entry: &Value) -> Option<String> {
     })
 }
 
-/// 把一张输出图转成 MCP 统一的 content block。
-///
-/// mime 以**文件头**为准，不信任扩展名：扩展名未知时以前一律回退
-/// `image/png`，正好把误收进来的视频标成 PNG。
-pub fn image_block(bytes: &[u8], filename: &str) -> Value {
-    use base64::Engine;
-    let mime = crate::servers::imagegen::reference_image::detect_image_mime(bytes)
-        .unwrap_or_else(|| super::client::mime_for_file_name(filename));
-    json!({
-        "type": "image",
-        "data": base64::engine::general_purpose::STANDARD.encode(bytes),
-        "mimeType": mime,
-    })
+#[path = "output_image.rs"]
+mod output_image;
+pub use output_image::OutputImage;
+
+/// 兼容旧调用；无法识别的字节不生成图片块。
+pub fn image_block(bytes: &[u8], _filename: &str) -> Value {
+    OutputImage::decode(bytes, "", false).map_or(Value::Null, |(_, block)| block)
 }
 
 /// 工作流文本上限（2 MB）：防止把超大文件读进内存。
@@ -1863,114 +2105,217 @@ pub fn read_path<'a>(graph: &'a Value, path: &str) -> Option<&'a Value> {
     Some(current)
 }
 
-/// 布局文档的结构 + 越界检查。JSON 合法 ≠ MOSS 布局合法：
-/// 缺 `items` / `box`、`label=text` 没有 `text`、坐标不是 4 个整数都必须拒绝。
-///
-/// 字段口径按 MOSS 布局规范：`box` 必填（4 个整数）；`label` 可省略（默认
-/// `object`）；`caption` 必填，但 `label=text` 的项可以用非空 `text` 代替。
-fn layout_problems(layout: &Value, width: u64, height: u64) -> Vec<String> {
-    let mut problems: Vec<String> = Vec::new();
-    let Some(map) = layout.as_object() else {
-        return vec!["layout must be a JSON object".to_string()];
-    };
-    let Some(items) = map.get("items").and_then(Value::as_array) else {
-        return vec!["layout.items must be an array".to_string()];
-    };
-    if items.is_empty() {
-        return vec!["layout.items must contain at least one item".to_string()];
-    }
-    let max_width = i64::try_from(width).unwrap_or(i64::MAX);
-    let max_height = i64::try_from(height).unwrap_or(i64::MAX);
-    let mut out_of_bounds = 0usize;
-    for (index, item) in items.iter().enumerate() {
-        let Some(object) = item.as_object() else {
-            problems.push(format!("layout.items[{index}] must be an object"));
-            continue;
-        };
-        // label 可省略（默认 object）；未知类别不在这里拒绝——编译阶段把它当
-        // 普通元素处理，结构校验只保证 `box` / `caption` / `text` 的完整性。
-        if let Some(label) = object.get("label") {
-            if !label.is_string() {
-                problems.push(format!(
-                    "layout.items[{index}].label must be a string"
-                ));
-            }
-        }
-        let label = object.get("label").and_then(Value::as_str).unwrap_or("object");
-        let text = object
-            .get("text")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|text| !text.is_empty());
-        if label == "text" && text.is_none() {
-            problems.push(format!(
-                "layout.items[{index}] has label `text` but no non-empty `text`"
-            ));
-        }
-        let caption = object
-            .get("caption")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|caption| !caption.is_empty());
-        if caption.is_none() && text.is_none() {
-            problems.push(format!(
-                "layout.items[{index}] is missing a non-empty `caption` (required unless the item is a `text` item)"
-            ));
-        }
-        if let Some(caption) = object.get("caption") {
-            if !caption.is_string() {
-                problems.push(format!("layout.items[{index}].caption must be a string"));
-            }
-        }
-        let Some(values) = object.get("box").and_then(Value::as_array) else {
-            problems.push(format!("layout.items[{index}] is missing `box`"));
-            continue;
-        };
-        if values.len() != 4 {
-            problems.push(format!(
-                "layout.items[{index}].box must contain exactly 4 integers, got {}",
-                values.len()
-            ));
-            continue;
-        }
-        let Some(coords) = values.iter().map(Value::as_i64).collect::<Option<Vec<i64>>>() else {
-            problems.push(format!(
-                "layout.items[{index}].box must contain only integers"
-            ));
-            continue;
-        };
-        let (x1, y1, x2, y2) = (coords[0], coords[1], coords[2], coords[3]);
-        if x1 < 0 || y1 < 0 || x2 <= x1 || y2 <= y1 || x2 > max_width || y2 > max_height {
-            out_of_bounds += 1;
-        }
-    }
-    if out_of_bounds > 0 {
-        problems.push(format!(
-            "layout has {out_of_bounds} box(es) outside {width}x{height}; each box is [x1, y1, x2, y2] with 0 <= x1 < x2 <= {width} and 0 <= y1 < y2 <= {height}; adjust the boxes or size (boxes were not changed automatically)"
-        ));
-    }
-    problems
+/// 结构错误不可由 allowLayoutOverflow 放行；只有画布裁切是可选择接受的。
+#[derive(Default)]
+struct LayoutCheck {
+    errors: Vec<String>,
+    overflow: Vec<String>,
+    expected: Vec<(String, usize)>,
 }
 
-/// 把布局问题压成一条可操作消息（最多列 4 条）。
-fn layout_problem_message(layout: &Value, width: u64, height: u64) -> Option<String> {
-    let problems = layout_problems(layout, width, height);
-    if problems.is_empty() {
-        return None;
+/// 只识别节点会当成第二份稿件的输入，不把普通括号、JSON 示例等一概当成布局。
+fn has_inline_moss_layout(prompt: &str) -> bool {
+    let text = prompt.trim();
+    if text.contains("<<layout>>") {
+        return true;
     }
-    let shown = problems.iter().take(4).cloned().collect::<Vec<_>>().join("; ");
-    let more = if problems.len() > 4 {
-        format!(" (+{} more)", problems.len() - 4)
-    } else {
-        String::new()
+    let Some(start) = text.find('{') else {
+        return false;
     };
-    Some(format!("{shown}{more}"))
+    static FENCE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?s)```(?:json|moss-layout|moss_layout)?\s*\n(.*?)```").unwrap()
+    });
+    let candidate = if start == 0 {
+        text
+    } else {
+        FENCE
+            .captures(text)
+            .and_then(|c| c.get(1))
+            .map_or(&text[start..], |m| m.as_str().trim())
+    };
+    serde_json::from_str::<Value>(candidate).is_ok_and(|v| {
+        v["items"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty() && items.iter().all(Value::is_object))
+    })
+}
+
+pub(crate) fn moss_character_tokens(spec: &str) -> impl Iterator<Item = &str> {
+    spec.split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+}
+
+/// 仅投影已校验的像素稿到执行图，避免旧节点把停用框也编进提示词。保留原稿顺序，
+/// character_boxes 按删框前的 1-based 序号解析；不能把被删框的编号移交给下一框。
+fn project_moss_items(
+    layout: &mut Value,
+    inputs: &mut Value,
+    id: &str,
+    locked_paths: &std::collections::HashSet<String>,
+) -> std::result::Result<(), &'static str> {
+    let items = layout["items"]
+        .as_array_mut()
+        .expect("validated layout items");
+    let mut positions = Vec::with_capacity(items.len());
+    let mut changed = false;
+    let mut kept = 0;
+    items.retain_mut(|item| {
+        if item["enabled"] == false {
+            positions.push(None);
+            return false;
+        }
+        kept += 1;
+        positions.push(Some(kept));
+        if let Some(fields) = item.as_object_mut() {
+            let before = fields.len();
+            fields.retain(|key, _| {
+                !matches!(key.as_str(), "id" | "enabled") && !key.starts_with("lock")
+            });
+            changed |= fields.len() != before;
+        }
+        true
+    });
+    if items.is_empty() {
+        return Err("must contain at least one enabled box");
+    }
+    let filtered = items.len() != positions.len();
+    if !filtered && !changed {
+        return Ok(());
+    }
+    let locked =
+        |field| locked_paths.contains(&format!("{id}.inputs.{field}").to_ascii_lowercase());
+    if locked("layout") {
+        return Err("is locked; cannot project editor fields into the execution graph");
+    }
+    if filtered && !inputs["character_boxes"].is_null() {
+        let spec = inputs["character_boxes"]
+            .as_str()
+            .ok_or("cannot remap dynamic character_boxes with disabled boxes")?;
+        let mut remap = false;
+        let tokens: Vec<_> = moss_character_tokens(spec)
+            .filter_map(|token| {
+                let index = token.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+                match index.and_then(|i| positions.get(i).map(|n| (i, *n))) {
+                    Some((i, pos)) if pos != Some(i + 1) => {
+                        remap = true;
+                        pos.map(|n| n.to_string())
+                    }
+                    _ => Some(token.to_owned()), // 保留无效序号，让节点照常告警。
+                }
+            })
+            .collect();
+        if remap {
+            if locked("character_boxes") {
+                return Err("cannot remap locked character_boxes with disabled boxes");
+            }
+            inputs["character_boxes"] = Value::String(tokens.join(","));
+        }
+    }
+    inputs["layout"] = if inputs["layout"].is_string() {
+        Value::String(layout.to_string())
+    } else {
+        layout.clone()
+    };
+    Ok(())
+}
+
+/// 检查执行图而非首个可写映射：锁定模板、固定预设、别名和后续阶段也会实际执行。
+fn check_moss_layouts(
+    graph: &mut Value,
+    fallback: (u64, u64),
+    locked_paths: &std::collections::HashSet<String>,
+) -> LayoutCheck {
+    let mut check = LayoutCheck::default();
+    let Some(nodes) = graph.as_object_mut() else {
+        return check;
+    };
+    for (id, node) in nodes {
+        if !super::contract::is_moss_board(node) {
+            continue;
+        }
+        let Some(inputs) = node.get_mut("inputs") else {
+            continue;
+        };
+        let Some(raw) = inputs.get("layout") else {
+            continue;
+        };
+        // 空白模板表示纯提示词。上游连线的运行时值由节点负责，不能当作文档。
+        if raw.as_str().is_some_and(|s| s.trim().is_empty())
+            || super::profile::link_source(raw).is_some()
+        {
+            continue;
+        }
+        let path = format!("{id}.layout");
+        if inputs["prompt"]
+            .as_str()
+            .is_some_and(has_inline_moss_layout)
+        {
+            check.errors.push(format!(
+                "`{path}` conflicts with an inline layout in `prompt`; use one layout source only"
+            ));
+            continue;
+        }
+        let mut layout = if let Some(text) = raw.as_str() {
+            match serde_json::from_str::<Value>(text) {
+                Ok(value) => value,
+                // 非 JSON 原生稿由插件解析，不将它重写成 Snow 的像素稿。
+                Err(_) if !text.trim_start().starts_with(['{', '[']) => continue,
+                Err(_) => {
+                    check.errors.push(format!("`{path}` must be valid JSON"));
+                    continue;
+                }
+            }
+        } else {
+            raw.clone()
+        };
+        let problems = super::contract::moss_layout_problems(&layout, &path);
+        if !problems.is_empty() {
+            check.errors.extend(problems.into_iter().take(4));
+            continue;
+        }
+        if let Err(reason) = project_moss_items(&mut layout, inputs, id, locked_paths) {
+            check.errors.push(format!("`{path}` {reason}"));
+            continue;
+        }
+        // 文档尺寸影响插件的中心坐标。无统一 size 时不可将其他阶段的尺寸写进此节点。
+        let stage = inputs["width"].as_u64().zip(inputs["height"].as_u64());
+        let (width, height) = stage.unwrap_or(fallback);
+        let doc_width = layout["width"].as_u64().unwrap_or(width);
+        let doc_height = layout["height"].as_u64().unwrap_or(height);
+        if stage.is_some() && (doc_width, doc_height) != (width, height) {
+            check.errors.push(format!(
+                "`{path}` dimensions must match the board {width}x{height}"
+            ));
+        }
+        // 同时检查文档与执行画布：文档不能放大边界，缺少节点尺寸时也不能忽略较小的稿面。
+        let width = width.min(doc_width);
+        let height = height.min(doc_height);
+        let Some(items) = layout["items"].as_array() else {
+            continue;
+        };
+        check.expected.push((id.clone(), items.len()));
+        let outside = items
+            .iter()
+            .filter(|item| {
+                let b = &item["box"];
+                b[0].as_u64().is_none()
+                    || b[1].as_u64().is_none()
+                    || b[2].as_u64().is_none_or(|x| x > width)
+                    || b[3].as_u64().is_none_or(|y| y > height)
+            })
+            .count();
+        if outside > 0 {
+            check.overflow.push(format!(
+                "`{path}` has {outside} box(es) outside {width}x{height}; use pixel corners [x1, y1, x2, y2] within the canvas (boxes were not changed automatically)"
+            ));
+        }
+    }
+    check
 }
 
 /// 模板里已有布局 JSON、但本次请求没有覆盖 layout 时，直接同步它的宽高。
 ///
-/// 不自动改 `items[].box`：构图属于用户/工作流作者的决定。box 越界时返回
-/// 说明文本，由调用方决定是否拒绝提交（默认拒绝，显式允许才继续）。
+/// 这里只同步尺寸。所有目标都在最终构图后统一校验，不自动修改构图。
 fn sync_template_layout_size(
     graph: &mut Value,
     param_map: &HashMap<String, Vec<String>>,
@@ -1978,32 +2323,18 @@ fn sync_template_layout_size(
     width: u64,
     height: u64,
     warnings: &mut Vec<String>,
-) -> Option<String> {
-    let paths = param_map.get("layout").cloned().unwrap_or_default();
-    if paths.is_empty() {
-        return None;
-    }
-    if let Some(extra) = extra {
-        let has_layout = extra.keys().any(|key| {
-            key == "layout"
-                || paths.iter().any(|path| {
-                    canonical_segments(path).join(".") == canonical_segments(key).join(".")
-                })
-        });
-        if has_layout {
-            return None;
+) {
+    for path in param_map.get("layout").into_iter().flatten() {
+        if extra.is_some_and(|extra| {
+            extra
+                .keys()
+                .any(|key| key == "layout" || normalize_path(key) == normalize_path(path))
+        }) {
+            continue;
         }
-    }
-    let mut overflow: Option<String> = None;
-    for path in paths {
-        let Some(current) = read_path(graph, &path) else {
+        let Some(text) = read_path(graph, path).and_then(Value::as_str) else {
             continue;
         };
-        let Some(text) = current.as_str() else {
-            continue;
-        };
-        // 模板里留空的 layout 就是「没有布局文档」（纯文生图用法）：
-        // 没有东西可同步，不该报一条看不懂的「不是合法 JSON」。
         if text.trim().is_empty() {
             continue;
         }
@@ -2018,23 +2349,16 @@ fn sync_template_layout_size(
         }
         layout["width"] = json!(width);
         layout["height"] = json!(height);
-        if let Some(message) = layout_problem_message(&layout, width, height) {
-            warnings.push(message.clone());
-            if overflow.is_none() {
-                overflow = Some(message);
-            }
-        }
         let mut local_warnings = Vec::new();
         set_value(
             graph,
-            Some(&vec![path]),
+            Some(&vec![path.clone()]),
             Value::String(layout.to_string()),
             "layout",
             &mut local_warnings,
         );
         warnings.extend(local_warnings);
     }
-    overflow
 }
 
 /// 从有效 `paramMap` 中剔除被锁定的目标路径。
@@ -2068,12 +2392,24 @@ pub struct PreparedGraph {
     pub warnings: Vec<String>,
     /// 布局 box 越界说明；默认应拒绝提交，显式允许时才只保留告警。
     pub layout_overflow: Option<String>,
+    /// 不可由裁切选项绕过的结构错误。
+    pub layout_error: Option<String>,
+    /// 只保留节点与期望框数，用于回执核对，不回传原始布局。
+    pub(crate) layout_counts: Vec<(String, usize)>,
     /// 注入后图里的**最终**宽高（读不到时回退模板值）。调用方必须用它
     /// 复查像素预算，不能只信 resolve 阶段的默认尺寸。
     pub effective_size: Option<(u64, u64)>,
 }
 
-/// 纯函数：克隆模板 → 注入语义参数 → 同步布局尺寸 → 合并 `params`。
+/// 节点写入与布局文档同步是两项独立的承诺。模板尺寸只是读回值，不是写入指令。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SizeMode {
+    Template,
+    NodesOnly,
+    NodesAndLayout,
+}
+
+/// 兼容已有构图调用方：传入的宽高始终用于节点，开关只控制布局文档同步。
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_graph(
     template: &Value,
@@ -2086,12 +2422,35 @@ pub fn prepare_graph(
     // 不能悄悄换成随机 seed 让调用方以为模板 seed 仍在生效。
     seed: Option<u64>,
     extra: Option<&serde_json::Map<String, Value>>,
-    // 只有尺寸**有明确来源**（显式请求或模型/渠道默认）时才同步布局尺寸；
-    // 否则默认 1024x1024 会把模板里 1536x1024 之类的构图改坏。
     sync_size: bool,
+    locked_paths: &std::collections::HashSet<String>,
+) -> PreparedGraph {
+    let mode = if sync_size {
+        SizeMode::NodesAndLayout
+    } else {
+        SizeMode::NodesOnly
+    };
+    prepare_graph_with_size_mode(
+        template, param_map, prompt, negative, width, height, seed, extra, mode, locked_paths,
+    )
+}
+
+/// 运行时按尺寸来源选择模式，不从某一个节点推断其他阶段应写入的尺寸。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_graph_with_size_mode(
+    template: &Value,
+    param_map: &HashMap<String, Vec<String>>,
+    prompt: &str,
+    negative: Option<&str>,
+    width: u64,
+    height: u64,
+    seed: Option<u64>,
+    extra: Option<&serde_json::Map<String, Value>>,
+    mode: SizeMode,
     // 被锁定的目标路径：隐式/同步写入也不得落地（显式写入已在调用层拒绝）。
     locked_paths: &std::collections::HashSet<String>,
 ) -> PreparedGraph {
+    let sync_size = mode == SizeMode::NodesAndLayout;
     let mut warnings: Vec<String> = Vec::new();
     let mut injected: Vec<String> = Vec::new();
     let mut graph = template.clone();
@@ -2120,13 +2479,16 @@ pub fn prepare_graph(
     }
     let param_map = &param_map;
 
-    injected.extend(set_value(
-        &mut graph,
-        param_map.get("prompt"),
-        json!(prompt),
-        "prompt",
-        &mut warnings,
-    ));
+    // 无提示词放大：空值表示缺省，既不清空模板，也不要求图上存在文本节点。
+    if !prompt.trim().is_empty() {
+        injected.extend(set_value(
+            &mut graph,
+            param_map.get("prompt"),
+            json!(prompt),
+            "prompt",
+            &mut warnings,
+        ));
+    }
     if let Some(text) = negative {
         injected.extend(set_value(
             &mut graph,
@@ -2149,7 +2511,9 @@ pub fn prepare_graph(
     // 工作流**完全没有**尺寸输入（编辑/放大类）时不写也不告警：尺寸本就由
     // 工作流决定。显式 size 落空由调用层 `ensure_size_applied` 拒绝，这里的
     // 「paramMap has no ... entry」只是噪音。只缺一侧时仍保留告警。
-    if param_map.contains_key("width") || param_map.contains_key("height") {
+    if mode != SizeMode::Template
+        && (param_map.contains_key("width") || param_map.contains_key("height"))
+    {
         injected.extend(set_value(
             &mut graph,
             param_map.get("width"),
@@ -2168,14 +2532,13 @@ pub fn prepare_graph(
 
     // 布局文档的 width/height 跟着 size 走（第三处同步，代码负责而不是调用方）。
     let mut extra_owned = extra.cloned();
-    let mut layout_overflow = None;
     if sync_size {
         if let Some(extra_map) = extra_owned.as_mut() {
             sync_layout_size(extra_map, param_map, width, height, &mut warnings);
         }
         // 本次没有覆盖 layout 时，模板里的布局 JSON 也要跟着 size 走，
         // 否则 latent / 布局节点 / 布局文档三处尺寸会不一致。
-        layout_overflow = sync_template_layout_size(
+        sync_template_layout_size(
             &mut graph,
             param_map,
             extra_owned.as_ref(),
@@ -2210,33 +2573,17 @@ pub fn prepare_graph(
             _ => (width, height),
         }
     };
-    let mut layout_messages: Vec<String> = Vec::new();
-    for path in param_map.get("layout").map(Vec::as_slice).unwrap_or(&[]) {
-        let Some(text) = read_path(&graph, path).and_then(Value::as_str) else {
-            continue;
-        };
-        let Ok(final_layout) = serde_json::from_str::<Value>(text) else {
-            continue;
-        };
-        if let Some(message) = layout_problem_message(&final_layout, check_size.0, check_size.1) {
-            if !layout_messages.iter().any(|existing| existing == &message) {
-                layout_messages.push(message);
-            }
-        }
-    }
-    if !layout_messages.is_empty() {
-        layout_overflow = Some(layout_messages.join(" | "));
-    }
+    let check = check_moss_layouts(&mut graph, check_size, locked_paths);
+    let layout_error = (!check.errors.is_empty()).then(|| check.errors.join(" | "));
+    let layout_overflow = (!check.overflow.is_empty()).then(|| check.overflow.join(" | "));
+    warnings.extend(check.overflow);
 
     // 已识别采样链的 negative 在 CFG=1 时没有实际作用；按本次覆盖后的有效值
     // 判断，避免 Agent 以为负向词已经生效。
     if negative.is_some() {
         if let Some(cfg) = effective_number(&graph, param_map.get("cfg")) {
             if (cfg - 1.0).abs() <= f64::EPSILON {
-                warnings.push(
-                    "negative prompt has no effect at CFG=1; raise cfg above 1 to make it effective"
-                        .to_string(),
-                );
+                warnings.push(CFG_ONE_WARNING.to_string());
             }
         }
     }
@@ -2246,9 +2593,14 @@ pub fn prepare_graph(
         injected,
         warnings,
         layout_overflow,
+        layout_error,
+        layout_counts: check.expected,
         effective_size: Some(check_size),
     }
 }
+
+pub(crate) const CFG_ONE_WARNING: &str =
+    "negative prompt has no effect at CFG=1; raise cfg above 1 to make it effective";
 
 /// 读取某个语义在**注入后**图里的有效数值（用于 CFG 等条件判断）。
 fn effective_number(graph: &Value, paths: Option<&Vec<String>>) -> Option<f64> {
@@ -2727,20 +3079,73 @@ mod tests {
             }
         });
         let mut warnings = Vec::new();
-        let injected = set_value(
-            &mut g,
-            Some(&vec!["7.images.image_1".to_string()]),
-            json!(["9", 0]),
-            "image",
-            &mut warnings,
-        );
+        let path = "7.images.image_1";
+        // 语义注入必须保留悬空连线。路径写入器本身仍必须优先使用扁平键。
+        let injected = set_value(&mut g, Some(&vec![path.into()]), json!("ref.png"), "image", &mut warnings);
+        assert!(injected.is_empty());
+        assert_eq!(g["7"]["inputs"]["images.image_1"], json!(["5", 0]));
+        assert!(warnings.iter().any(|w| w.contains("wiring was preserved")));
+        warnings.clear();
+        assert!(set_value_at(&mut g, &canonical_segments(path), json!(["9", 0]), path, false, &mut warnings));
         assert_eq!(g["7"]["inputs"]["images.image_1"], json!(["9", 0]));
         assert!(g["7"]["inputs"].get("images").is_none(), "must not nest: {g}");
-        assert_eq!(injected.len(), 1);
         assert!(warnings.is_empty(), "{warnings:?}");
     }
 
-    /// 有 SaveImage（type=output）时不能把 PreviewImage（type=temp）也当成品。
+    #[test]
+    fn native_containers_keep_their_types_and_reject_links() {
+        let mut graph = json!({"1":{"inputs":{"opts":{},"list":[1]}}});
+        let map = parse_param_map(r#"{"opts":"1.opts","list":"1.list"}"#).unwrap();
+        let values=json!({"opts":{"a":2},"list":[2,3]});
+        apply_extra_params(&mut graph, values.as_object(), &map, &[], &mut Vec::new());
+        assert_eq!(graph["1"]["inputs"],values);
+        for link in [json!(["1",0]),json!("[\"1\",0]")] {
+            assert!(would_inject_link(&graph,"1.list",&link));
+        }
+    }
+
+    #[test]
+    fn empty_upscale_prompt_preserves_text_and_does_not_require_a_slot() {
+        let template = json!({"1":{"class_type":"Text","inputs":{"text":"keep","seed":19}}});
+        for map in [parse_param_map(r#"{"prompt":"1.text","seed":"1.seed"}"#).unwrap(), HashMap::new()] {
+            let prepared = prepare_graph(&template, &map, "", None, 512, 512, None, None, false, &Default::default());
+            assert_eq!(prepared.graph,template);
+            assert!(prepared.injected.is_empty());
+            assert!(prepared.warnings.is_empty());
+        }
+    }
+
+    #[test]
+    fn output_selection_never_falls_back_to_an_unselected_node() {
+        let outputs = json!({
+            "1":{"images":[{"filename":"a.png"}]},
+            "2":{"images":[{"filename":"b.png","type":"temp"}]},
+            "3":{"gifs":[{"filename":"c.gif"}]}
+        });
+        let media = collect_selected_media(Some(&outputs), &["3".into(),"1".into()]);
+        assert_eq!(media.image_nodes, vec!["3","1"]);
+        assert_eq!(media.images[0]["filename"], "c.gif");
+        let preview = collect_selected_media(Some(&outputs), &["2".into()]);
+        assert!(preview.used_preview);
+        assert_eq!(preview.image_nodes,vec!["2"]);
+        assert!(collect_selected_media(Some(&outputs), &["4".into()]).images.is_empty());
+    }
+
+    #[test]
+    fn explicit_selection_keeps_previews_and_final_images_in_requested_order() {
+        let outputs = json!({
+            "1": {"images": [{"filename":"final.png", "type":"output"}]},
+            "2": {"images": [{"filename":"preview.png", "type":"temp"}]},
+            "3": {"images": [{"filename":"other.png", "type":"output"}]}
+        });
+        let media = collect_selected_media(Some(&outputs), &["2".into(), "1".into()]);
+        assert_eq!(media.image_nodes, vec!["2", "1"]);
+        assert_eq!(media.images.len(), 2);
+        assert_eq!(media.images[0]["filename"], "preview.png");
+        assert_eq!(media.images[1]["filename"], "final.png");
+        assert!(media.used_preview);
+    }
+
     #[test]
     fn collects_final_outputs_before_previews() {
         let outputs = json!({
@@ -2818,6 +3223,9 @@ mod tests {
     /// mime 以文件头为准：即使扩展名说 .png，内容是 JPEG 也要报 image/jpeg。
     #[test]
     fn image_block_trusts_magic_bytes_over_the_extension() {
+        for bad in [b"....ftypmp42".as_slice(), b"<html>error", b"", b"RIFF1234WAVE"] {
+            assert!(image_block(bad, "spoof.png").is_null());
+        }
         let jpeg = [0xFFu8, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
         let block = image_block(&jpeg, "mislabelled.png");
         assert_eq!(block["mimeType"], json!("image/jpeg"));
@@ -3079,27 +3487,22 @@ mod tests {
         assert!(overflow.contains("outside 1024x1024"), "{overflow}");
     }
 
-    /// 回归：按 [x, y, w, h] 误填的反转 box 必须判越界，且报错写明坐标约定。
-    ///
-    /// 真机（2026-11-30，moss-image-layout-merge）：`[980, 100, 500, 800]` 四个坐标
-    /// 都落在 1536x1024 内，只因 x2 < x1 被拒；原报错只说 outside，看不出原因。
     #[test]
-    fn explains_box_corner_order_when_a_box_is_inverted() {
-        let inverted = json!({
-            "width": 1536,
-            "height": 1024,
-            "items": [{ "label": "text", "text": "雪", "box": [980, 100, 500, 800] }]
-        });
-        let message = layout_problems(&inverted, 1536, 1024).join("\n");
-        assert!(message.contains("1 box(es) outside 1536x1024"), "{message}");
-        assert!(message.contains("[x1, y1, x2, y2]"), "{message}");
-
-        let corrected = json!({
-            "width": 1536,
-            "height": 1024,
-            "items": [{ "label": "text", "text": "雪", "box": [980, 100, 1480, 900] }]
-        });
-        assert!(layout_problems(&corrected, 1536, 1024).is_empty());
+    fn inverted_corners_are_structural_and_cannot_be_accepted_as_cropping() {
+        let check = |x2| {
+            check_moss_layouts(
+                &mut json!({
+                    "20": {"class_type":"MOSSLayoutBoard", "inputs":{"layout":{
+                        "items":[{"label":"text","caption":"title","text":"雪","box":[980,100,x2,800]}]
+                    }}}
+                }),
+                (1536, 1024),
+                &Default::default(),
+            )
+        };
+        assert!(check(500).errors.join(" ").contains("[x1, y1, x2, y2]"));
+        assert!(check(1480).errors.is_empty());
+        assert!(check(1600).overflow[0].contains("outside 1536x1024"));
     }
 
     /// box 全部在新画布内时不得误报越界。
@@ -3334,8 +3737,8 @@ mod tests {
         let mut map = HashMap::new();
         map.insert("layout".to_string(), vec!["20.layout".to_string()]);
         let prepared = prepare_graph_unlocked(&template, &map, "a", None, 1024, 1024, 7, None, true);
-        let overflow = prepared.layout_overflow.expect("overflow reported");
-        assert!(overflow.contains("2 box"), "{overflow}");
+        let error = prepared.layout_error.expect("inverted box is not a cropping option");
+        assert!(error.contains("items[1].box"), "{error}");
     }
 
     /// 只声明一个 role 或未知 role 不算解歧。
@@ -3652,42 +4055,142 @@ mod tests {
         assert!(error.contains("nodePath"), "{error}");
     }
 
-    /// MOSS 布局的结构缺口必须 fail-closed：缺 box / box 长度不对 /
-    /// label=text 无 text / 缺 caption / items 为空。
     #[test]
-    fn reports_structural_layout_problems() {
-        let cases = [
-            (json!({"items": [{"label": "text"}]}), "missing `box`"),
-            (
-                json!({"items": [{"caption": "x", "box": [0, 0, 10]}]}),
-                "exactly 4 integers",
-            ),
-            (
-                json!({"items": [{"label": "text", "box": [0, 0, 10, 10]}]}),
-                "no non-empty `text`",
-            ),
-            (
-                json!({"items": [{"box": [0, 0, 10, 10]}]}),
-                "missing a non-empty `caption`",
-            ),
-            (json!({}), "layout.items must be an array"),
-            (json!({"items": []}), "at least one item"),
-        ];
-        for (layout, needle) in cases {
-            let message = layout_problem_message(&layout, 512, 512)
-                .unwrap_or_else(|| panic!("expected a problem containing `{needle}`"));
-            assert!(message.contains(needle), "expected `{needle}` in `{message}`");
+    fn moss_rejects_two_sources_only_on_the_same_explicit_board() {
+        let inline =
+            r#"{"items":[{"label":"text","caption":"title","text":"RED","box":[8,16,72,80]}]}"#;
+        let extra = json!({"layout":{"items":[{"caption":"private draft","box":[0,0,100,100]}]}});
+        let map = parse_param_map(r#"{"prompt":"20.prompt","layout":"20.layout"}"#).unwrap();
+        let prepare = |prompt: &str, extra: Option<&Value>| {
+            prepare_graph_unlocked(
+                &graph(),
+                &map,
+                prompt,
+                None,
+                512,
+                512,
+                7,
+                extra.and_then(Value::as_object),
+                false,
+            )
+        };
+        for prompt in [
+            format!("STYLE\n<<layout>>\n{inline}"),
+            "<<layout>>".to_string(),
+            inline.to_string(),
+            format!("plain prefix {inline}"),
+            format!("```json\n{inline}\n```"),
+            format!("STYLE\n```moss-layout\r\n{inline}\r\n```\nend"),
+            format!("```moss_layout\n{inline}\n```"),
+            format!("```\n{inline}\n```"),
+        ] {
+            let rejected = prepare(&prompt, Some(&extra));
+            let message = rejected.layout_error.expect("two layout sources");
+            assert!(message.contains("inline layout") && rejected.layout_overflow.is_none());
+            assert!(!message.contains("RED") && !message.contains("private draft"));
+            let legacy = prepare(&prompt, None);
+            assert!(legacy.layout_error.is_none() && legacy.layout_counts.is_empty());
+            assert_eq!(legacy.graph["20"]["inputs"]["prompt"], prompt);
         }
+        for prompt in [
+            "blue sky, {clouds|rain}",
+            "items and a box",
+            r#"{"color":"red"}"#,
+            r#"prefix {"items":[]}"#,
+            r#"{"items":[1,"cup"]}"#,
+            "```json\n{bad}\n```",
+        ] {
+            let allowed = prepare(prompt, Some(&extra));
+            assert!(allowed.layout_error.is_none());
+            assert_eq!(allowed.layout_counts, [("20".into(), 1)]);
+        }
+        let mut other = json!({
+            "1":{"class_type":"OtherBoard", "inputs":{"layout":inline, "prompt":inline}},
+            "2":{"class_type":"MOSSLayoutBoard", "inputs":{"layout":["1",0], "prompt":inline}},
+            "3":{"class_type":"MOSSLayoutBoard", "inputs":{"layout":"  ", "prompt":inline}},
+            "4":{"class_type":"MOSSLayoutBoard", "inputs":{"layout":inline, "prompt":"prose"}}
+        });
+        let before = other.clone();
+        let check = check_moss_layouts(&mut other, (512, 512), &Default::default());
+        assert!(check.errors.is_empty());
+        assert_eq!(check.expected, [("4".into(), 1)]);
+        assert_eq!(other, before);
     }
 
-    /// 合法布局（object 项有 caption，text 项带 text）不得误报。
     #[test]
-    fn accepts_well_formed_layout_document() {
+    fn moss_filters_editor_state_without_redirecting_character_boxes_or_bypassing_locks() {
+        let layout = json!({"items":[
+            {"caption":"off", "box":[0,0,800,900], "enabled":false},
+            {"caption":"object", "box":[0,0,64,64], "enabled":true, "id":"private", "locked":true},
+            {"caption":"person", "box":[80,80,160,160], "locks":{"box":true}, "depth":0.7}
+        ]});
+        let mut original = graph();
+        original["20"]["inputs"]["layout"] = layout;
+        original["20"]["inputs"]["character_boxes"] = json!("1; +3");
+        let mut submitted = original.clone();
+        let check = check_moss_layouts(&mut submitted, (512, 512), &Default::default());
+        assert!(check.errors.is_empty() && check.overflow.is_empty());
+        assert_eq!(check.expected, [("20".into(), 2)]);
+        assert_eq!(submitted["20"]["inputs"]["character_boxes"], "2");
+        assert_eq!(
+            submitted["20"]["inputs"]["layout"]["items"],
+            json!([
+                {"caption":"object", "box":[0,0,64,64]},
+                {"caption":"person", "box":[80,80,160,160], "depth":0.7}
+            ])
+        );
+        for field in ["layout", "character_boxes"] {
+            let mut unchanged = original.clone();
+            let locked = [format!("20.inputs.{field}")].into_iter().collect();
+            let check = check_moss_layouts(&mut unchanged, (512, 512), &locked);
+            assert!(check.errors[0].contains("locked"));
+            assert_eq!(unchanged, original);
+        }
+        original["20"]["inputs"]["layout"]["items"][0]["enabled"] = json!("false");
+        let check = check_moss_layouts(&mut original, (512, 512), &Default::default());
+        assert!(check.errors[0].contains("enabled") && check.errors[0].contains("boolean"));
+    }
+
+    #[test]
+    fn validates_moss_layouts_even_when_locked_and_ignores_other_boards() {
         let layout = json!({"items": [
             {"label": "object", "caption": "a cup", "box": [0, 0, 100, 100]},
-            {"label": "text", "text": "夜航西飞", "box": [0, 100, 200, 200]}
+            {"label": "text", "caption":"title", "text": "夜航西飞", "box": [0, 100, 200, 200]}
         ]});
-        assert!(layout_problem_message(&layout, 512, 512).is_none());
+        let mut graph = json!({
+            "1":{"class_type":"MOSSLayoutBoard","inputs":{"layout":layout.to_string()}},
+            "2":{"class_type":"MOSSLayoutBoard","inputs":{"layout":""}},
+            "3":{"class_type":"OtherLayoutBoard","inputs":{"layout":"{bad"}},
+            "4":{"class_type":"MOSSLayoutBoard","inputs":{"layout":["1",1]}}
+        });
+        let original = graph.clone();
+        let check = check_moss_layouts(&mut graph, (512, 512), &Default::default());
+        assert_eq!(graph, original);
+        assert!(check.errors.is_empty() && check.overflow.is_empty());
+        assert_eq!(check.expected, vec![("1".to_string(), 2)]);
+        let mut bad = layout;
+        bad["items"][1].as_object_mut().unwrap().remove("caption");
+        graph["2"]["inputs"]["layout"] = json!(bad.to_string());
+        let map = parse_param_map(r#"{"layout":["1.layout","2.layout"]}"#).unwrap();
+        let locked = [normalize_path("2.layout")].into_iter().collect();
+        let prepared = prepare_graph_with_size_mode(
+            &graph,
+            &map,
+            "",
+            None,
+            512,
+            512,
+            None,
+            None,
+            SizeMode::Template,
+            &locked,
+        );
+        assert_eq!(prepared.graph, graph);
+        let error = prepared.layout_error.expect("invalid locked template");
+        assert!(
+            error.contains("2.layout.items[1]") && error.contains("caption"),
+            "{error}"
+        );
     }
 
     /// Readiness：模板引用但本机未装的模型文件必须报出来；示例参考图不参与。
@@ -4110,7 +4613,7 @@ mod tests {
             json!({
                 "width": 512,
                 "height": 512,
-                "items": [{ "box": box_coords }]
+                "items": [{ "caption": "panel", "box": box_coords }]
             })
             .to_string()
         };
@@ -4157,6 +4660,34 @@ mod tests {
             false,
         );
         assert!(prepared.layout_overflow.is_some(), "{:?}", prepared.warnings);
+    }
+
+    #[test]
+    fn layout_uses_its_stage_dimensions_without_broadcasting_template_size() {
+        let map = parse_param_map(r#"{"width":["1.width","4.width"],"height":["1.height","4.height"],"layout":"4.layout"}"#).unwrap();
+        for (edge, w, overflow) in [(950, 1024, false), (1050, 1024, true), (950, 2048, false)] {
+            let layout = json!({"width":w,"height":960,
+                "items":[{"caption":"stage 4", "box":[800, 100, edge, 300]}]});
+            let template = json!({
+                "1":{"inputs":{"width":768,"height":768}},
+                "4":{"class_type":"MOSSLayoutBoard","inputs":{"width":1024,"height":960,"layout":layout.to_string()}}
+            });
+            let prepared = prepare_graph_with_size_mode(
+                &template,
+                &map,
+                "",
+                None,
+                768,
+                768,
+                None,
+                None,
+                SizeMode::Template,
+                &Default::default(),
+            );
+            assert_eq!(prepared.graph, template);
+            assert_eq!(prepared.layout_error.is_some(), w != 1024);
+            assert_eq!(prepared.layout_overflow.is_some(), overflow);
+        }
     }
 
     /// 像素预算覆盖显式、默认/清洗后与模板三种来源。

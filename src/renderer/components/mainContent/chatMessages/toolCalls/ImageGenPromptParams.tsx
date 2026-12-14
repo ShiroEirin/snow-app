@@ -324,7 +324,12 @@ export const ImageGenPromptParams = ({
           gallery={gallery}
           // 工作流模式已经有「尺寸」生效标签，请求侧不再重复；
           // 非工作流 provider 没有生效参数，尺寸只能从这里出。
-          showSize={sizeLabel === ""}
+          showSize={
+            sizeLabel === "" &&
+            !effective?.stageValues?.size &&
+            !effective?.stageValues?.width &&
+            !effective?.stageValues?.height
+          }
         />
       ) : null}
 

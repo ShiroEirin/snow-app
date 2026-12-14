@@ -269,6 +269,11 @@ impl ControlPolicy {
         self.controls.get(semantic)
     }
 
+    /// sampler_name / scheduler 无内置授权；只能由工作流作者逐字段开放。
+    pub(super) fn allows_sampler_field(&self, name: &str) -> bool {
+        matches!(name, "sampler_name" | "scheduler") && self.exposure_for(name) != Exposure::Locked
+    }
+
     /// 写入授权：所有写入口（顶层参数、params、参考图）都必须先过这里。
     ///
     /// - 未提供 → 不写，无所谓；
@@ -393,12 +398,17 @@ mod tests {
         })))
         .expect("valid policy");
         assert!(policy.check_value("steps", &json!(30)).is_none());
-        assert!(policy.check_value("steps", &json!(0)).unwrap().contains(">= 1"));
+        assert!(policy
+            .check_value("steps", &json!(0))
+            .unwrap()
+            .contains(">= 1"));
         assert!(policy
             .check_value("steps", &json!(51))
             .unwrap()
             .contains("<= 50"));
-        assert!(policy.check_value("sampler_name", &json!("euler")).is_none());
+        assert!(policy
+            .check_value("sampler_name", &json!("euler"))
+            .is_none());
         assert!(policy
             .check_value("sampler_name", &json!("unknown"))
             .unwrap()

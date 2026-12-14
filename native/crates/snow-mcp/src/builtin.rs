@@ -61,8 +61,7 @@ fn builtin_services_in_order() -> Vec<Arc<dyn McpService>> {
         Arc::new(ToolSearchService::new()),
         // comfyui：本地 ComfyUI 的运维与理解（队列 / 模型 / 节点 / 校验 / 历史）。
         // 追加在末尾以保持既有工具顺序稳定（prompt cache）。
-        // 默认关闭（DEFAULT_DISABLED_SERVER_IDS）：日常出图只需要 imagegen-generate，
-        // 参数表由工作流自描述注入；排障时在 MCP 面板按项目显式开启。
+        // 运维面默认关闭，排障时按项目开启；日常仅发现有本机绑定的 comfyui-profiles。
         // 未配置任何 `provider = "comfyui"` 渠道时 tools() 也会返回空数组。
         Arc::new(ComfyUiService::new()),
         // 上下文回溯：分层增量压缩开启时才进入请求（collect.rs 按开关过滤），
@@ -131,6 +130,7 @@ pub const READONLY_TOOL_NAMES: &[&str] = &[
     // ComfyUI 只读面（队列控制 comfyui-queue 不在其中，需审批）。
     // `comfyui-describe` 也是只读（读工作流图 + object_info，不执行），
     // 且被绘画台的实时契约直接消费，必须在这里登记。
+    super::servers::comfyui::PROFILES_FULL_NAME,
     "comfyui-status",
     "comfyui-models",
     "comfyui-nodes",
@@ -278,6 +278,7 @@ mod readonly_tool_tests {
     #[test]
     fn comfyui_observation_tools_stay_readonly_without_queue() {
         for name in [
+            "comfyui-profiles",
             "comfyui-status",
             "comfyui-models",
             "comfyui-nodes",

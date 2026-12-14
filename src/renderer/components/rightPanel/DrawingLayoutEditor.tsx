@@ -21,13 +21,23 @@ import {
 import { Plus, Trash2 } from "lucide-react";
 import { useI18n } from "../../i18n";
 import {
-  parseLayoutJson,
+  layoutErrorI18nKey,
+  MOSS_MAX_ITEMS,
+  MOSS_MIN_BOX as MIN_BOX,
   scaleLayout,
   validateLayout,
   type ComfyLayout,
   type ComfyLayoutError,
   type ComfyLayoutItem,
 } from "./comfyContract";
+import {
+  layoutShortcut,
+  resolveLayoutDraft,
+  translateLayoutBox,
+} from "./drawingLayoutDraft";
+import { drawingLabels } from "./drawingLabels";
+import { drawingJson } from "./drawingJson";
+import "./drawingLayout.css";
 
 type CanvasSize = { width: number; height: number };
 
@@ -58,13 +68,10 @@ type DragState =
       startBox: [number, number, number, number];
     };
 
-const MIN_BOX = 8;
 const LABEL_OPTIONS = ["object", "text", "character"] as const;
 
 const clamp = (value: number, min: number, max: number): number =>
   Math.max(min, Math.min(max, Math.round(value)));
-
-const emptyLayout = (): ComfyLayout => ({ items: [] });
 
 export const DrawingLayoutEditor = ({
   open,
@@ -73,12 +80,12 @@ export const DrawingLayoutEditor = ({
   onApply,
   onClose,
 }: DrawingLayoutEditorProps): React.JSX.Element | null => {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [draft, setDraft] = useState<ComfyLayout>(layout);
   const [tab, setTab] = useState<"canvas" | "json">("canvas");
-  const [selected, setSelected] = useState<number>(-1);
-  const [jsonText, setJsonText] = useState("");
-  const [jsonError, setJsonError] = useState<string | null>(null);
+  const [selected, setSelected] = useState(layout.items.length ? 0 : -1);
+  const [jsonText, setJsonText] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
   const [drag, setDrag] = useState<DragState | null>(null);
   const canvasRef = useRef<HTMLDivElement | null>(null);
   const wrapRef = useRef<HTMLDivElement | null>(null);
@@ -101,13 +108,22 @@ export const DrawingLayoutEditor = ({
     if (!open) {
       return;
     }
-    const initial = layout.items.length > 0 ? layout : emptyLayout();
+    const initial = layout;
     setDraft(initial);
     setTab("canvas");
-    setSelected(initial.items.length > 0 ? 0 : -1);
-    setJsonText(JSON.stringify(initial, null, 2));
-    setJsonError(null);
+    const issue = validateLayout(initial, size);
+    setSelected(
+      issue && "index" in issue ? issue.index : initial.items.length ? 0 : -1,
+    );
+    setJsonText(null);
+    setDrag(null);
     prevSizeRef.current = size;
+    const previousFocus = document.activeElement;
+    dialogRef.current?.focus({ preventScroll: true });
+    return () => {
+      if (previousFocus instanceof HTMLElement)
+        previousFocus.focus({ preventScroll: true });
+    };
     // 只在打开瞬间同步：编辑过程中外部 size 变化由下面的等比缩放处理。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
@@ -154,14 +170,7 @@ export const DrawingLayoutEditor = ({
     const observer = new ResizeObserver(compute);
     observer.observe(wrapper);
     return () => observer.disconnect();
-  }, [open, canvasSize.height, canvasSize.width]);
-
-  useEffect(() => {
-    if (tab === "json") {
-      setJsonText(JSON.stringify(draft, null, 2));
-      setJsonError(null);
-    }
-  }, [tab, draft]);
+  }, [open, tab, canvasSize.height, canvasSize.width]);
 
   const sizeLabel = `${canvasSize.width}×${canvasSize.height}`;
 
@@ -200,10 +209,12 @@ export const DrawingLayoutEditor = ({
     [],
   );
 
+  const atLimit = draft.items.length >= MOSS_MAX_ITEMS;
   const addItem = useCallback((): void => {
+    if (atLimit) return;
     const index = draft.items.length;
-    const width = Math.round(canvasSize.width / 2);
-    const height = Math.round(canvasSize.height / 3);
+    const width = Math.max(MIN_BOX, Math.round(canvasSize.width / 2));
+    const height = Math.max(MIN_BOX, Math.round(canvasSize.height / 3));
     const offset = Math.min(index, 4) * 24;
     const box: [number, number, number, number] = [
       Math.min(offset, canvasSize.width - width),
@@ -216,7 +227,7 @@ export const DrawingLayoutEditor = ({
       items: [...current.items, { label: "object", caption: "", box }],
     }));
     setSelected(index);
-  }, [canvasSize.height, canvasSize.width, draft.items.length]);
+  }, [atLimit, canvasSize.height, canvasSize.width, draft.items.length]);
 
   const removeItem = useCallback(
     (index: number): void => {
@@ -234,7 +245,7 @@ export const DrawingLayoutEditor = ({
   const handleCanvasPointerDown = (
     event: React.PointerEvent<HTMLDivElement>,
   ): void => {
-    if (event.button !== 0) {
+    if (event.button !== 0 || atLimit) {
       return;
     }
     const target = event.target as HTMLElement;
@@ -381,52 +392,18 @@ export const DrawingLayoutEditor = ({
     setDrag(null);
   };
 
-  const validation = useMemo(
-    () => validateLayout(draft, canvasSize),
-    [draft, canvasSize],
+  const { layout: candidate, error: validation } = useMemo(
+    () => resolveLayoutDraft(draft, jsonText, canvasSize),
+    [draft, jsonText, canvasSize],
   );
 
-  const errorText = useCallback(
-    (error: ComfyLayoutError): string => {
-      const values = { index: ("index" in error ? error.index : 0) + 1 };
-      switch (error.code) {
-        case "empty":
-          return t("rightPanel.aiDrawing.layout.err.empty", {
-            defaultValue: "至少需要一个条目",
-          });
-        case "badBox":
-          return t("rightPanel.aiDrawing.layout.err.badBox", {
-            defaultValue: "第 {{index}} 个条目的坐标必须是 4 个整数",
-            values,
-          });
-        case "boxOrder":
-          return t("rightPanel.aiDrawing.layout.err.boxOrder", {
-            defaultValue: "第 {{index}} 个条目：左上角必须小于右下角",
-            values,
-          });
-        case "boxBounds":
-          return t("rightPanel.aiDrawing.layout.err.boxBounds", {
-            defaultValue: "第 {{index}} 个条目的框超出画布",
-            values,
-          });
-        case "textRequired":
-          return t("rightPanel.aiDrawing.layout.err.textRequired", {
-            defaultValue: "第 {{index}} 个条目是文字类型，必须填写内容",
-            values,
-          });
-        case "captionOrText":
-          return t("rightPanel.aiDrawing.layout.err.captionOrText", {
-            defaultValue: "第 {{index}} 个条目需要描述或文字内容",
-            values,
-          });
-        default:
-          return t("rightPanel.aiDrawing.layout.err.unknown", {
-            defaultValue: "布局无效",
-          });
-      }
-    },
-    [t],
-  );
+  const errorText = (error: ComfyLayoutError): string =>
+    t(layoutErrorI18nKey(error), {
+      defaultValue: t("rightPanel.aiDrawing.layout.err.unknown"),
+      values: { index: "index" in error ? error.index + 1 : 0 },
+    });
+  const invalidIndex =
+    validation && "index" in validation ? validation.index : -1;
 
   if (!open) {
     return null;
@@ -434,26 +411,83 @@ export const DrawingLayoutEditor = ({
 
   const selectedItem = selected >= 0 ? draft.items[selected] : undefined;
 
-  const applyJson = (): void => {
-    const parsed = parseLayoutJson(jsonText);
-    if (!parsed.layout) {
-      setJsonError(
-        `${t("rightPanel.aiDrawing.layout.jsonInvalid", {
-          defaultValue: "JSON 无效",
-        })}: ${parsed.error ?? ""}`,
+  const showCanvas = (): void => {
+    // 未动过 JSON 时允许回到尚未填完的画布（包括空布局）。
+    if (jsonText !== null) {
+      if (!candidate) return;
+      setDraft(candidate);
+      setSelected(clamp(selected, 0, candidate.items.length - 1));
+      setJsonText(null);
+    }
+    setTab("canvas");
+    dialogRef.current?.focus({ preventScroll: true });
+  };
+
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLDivElement>): void => {
+    const target = event.target as HTMLElement;
+    if (event.key === "Tab") {
+      if (
+        event.defaultPrevented ||
+        event.ctrlKey ||
+        event.altKey ||
+        event.metaKey
+      )
+        return;
+      // 切换视图或校验失败时首尾控件会变；中间的 Tab 顺序交给浏览器。
+      const dialog = event.currentTarget;
+      const stops = Array.from(
+        dialog.querySelectorAll<HTMLElement>(
+          "button, input, textarea, select, [tabindex]",
+        ),
+      ).filter(
+        (el) =>
+          el.tabIndex >= 0 &&
+          !el.matches(":disabled") &&
+          el.getClientRects().length > 0,
       );
+      const first = stops[0];
+      const last = stops[stops.length - 1];
+      if (
+        !first ||
+        target === dialog ||
+        target === (event.shiftKey ? first : last)
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+        ((event.shiftKey ? last : first) ?? dialog).focus();
+      }
       return;
     }
-    setDraft({
-      ...parsed.layout,
-      width: canvasSize.width,
-      height: canvasSize.height,
-    });
-    setJsonError(null);
+    const action = layoutShortcut(
+      event.nativeEvent,
+      target.isContentEditable ||
+        !!target.closest('input, textarea, select, [role="textbox"]'),
+      tab === "canvas" && !drag && !!selectedItem,
+    );
+    if (!action) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (action === "close") {
+      onClose();
+    } else if (action === "delete") {
+      removeItem(selected);
+      dialogRef.current?.focus({ preventScroll: true });
+    } else if (selectedItem) {
+      const box = translateLayoutBox(
+        selectedItem.box,
+        canvasSize,
+        action.dx,
+        action.dy,
+      );
+      if (box !== selectedItem.box) updateItem(selected, { box });
+    }
   };
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
+      onKeyDown={handleKeyDown}
       className="ai-drawing-layout-overlay"
       role="dialog"
       aria-modal="true"
@@ -462,6 +496,8 @@ export const DrawingLayoutEditor = ({
       })}
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) {
+          // 避免鼠标默认聚焦覆盖关闭时恢复的焦点。
+          event.preventDefault();
           onClose();
         }
       }}
@@ -478,7 +514,8 @@ export const DrawingLayoutEditor = ({
             <button
               type="button"
               className={tab === "canvas" ? "is-active" : ""}
-              onClick={() => setTab("canvas")}
+              onClick={showCanvas}
+              disabled={jsonText !== null && !candidate}
             >
               {t("rightPanel.aiDrawing.layout.canvasTab", {
                 defaultValue: "画布",
@@ -499,6 +536,8 @@ export const DrawingLayoutEditor = ({
             <div className="ai-drawing-layout-canvas-wrap" ref={wrapRef}>
               <div
                 ref={canvasRef}
+                tabIndex={0}
+                aria-label={drawingLabels[locale].shortcuts}
                 className="ai-drawing-layout-canvas"
                 style={
                   fit
@@ -511,6 +550,8 @@ export const DrawingLayoutEditor = ({
                 onPointerCancel={handlePointerUp}
               >
                 {draft.items.map((item, index) => {
+                  if (item.enabled === false || !item.box.every(Number.isFinite))
+                    return null;
                   const [x1, y1, x2, y2] = item.box;
                   const left = (x1 / canvasSize.width) * 100;
                   const top = (y1 / canvasSize.height) * 100;
@@ -562,33 +603,34 @@ export const DrawingLayoutEditor = ({
           ) : (
             <div className="ai-drawing-layout-json">
               <textarea
-                value={jsonText}
+                value={jsonText ?? drawingJson(draft, 2)}
                 spellCheck={false}
                 onChange={(event) => setJsonText(event.target.value)}
+                aria-invalid={!!validation}
                 aria-label="layout json"
               />
               <div className="ai-drawing-layout-json-actions">
-                <button type="button" onClick={applyJson}>
+                <button
+                  type="button"
+                  disabled={!candidate}
+                  onClick={showCanvas}
+                >
                   {t("rightPanel.aiDrawing.layout.jsonApply", {
                     defaultValue: "应用 JSON",
                   })}
                 </button>
-                {jsonError ? (
-                  <span className="ai-drawing-layout-json-error">
-                    {jsonError}
-                  </span>
-                ) : null}
               </div>
             </div>
           )}
 
-          <div className="ai-drawing-layout-side">
+          <div className="ai-drawing-layout-side" hidden={tab === "json"}>
             <div className="ai-drawing-layout-list">
               {draft.items.map((item, index) => (
                 <button
                   type="button"
                   key={index}
                   className={index === selected ? "is-active" : ""}
+                  aria-invalid={index === invalidIndex}
                   onClick={() => setSelected(index)}
                 >
                   <span className="ai-drawing-layout-list-index">
@@ -600,6 +642,9 @@ export const DrawingLayoutEditor = ({
                     })}
                   </span>
                   <span className="ai-drawing-layout-list-caption">
+                    {item.enabled === false
+                      ? `${t("rightPanel.aiDrawing.layout.excluded")} · `
+                      : null}
                     {item.caption?.trim() ||
                       item.text?.trim().replace(/\n/g, " ") ||
                       "—"}
@@ -608,7 +653,16 @@ export const DrawingLayoutEditor = ({
               ))}
             </div>
             <div className="ai-drawing-layout-list-actions">
-              <button type="button" onClick={addItem}>
+              <button
+                type="button"
+                disabled={atLimit}
+                title={
+                  atLimit
+                    ? t("rightPanel.aiDrawing.layout.itemLimit")
+                    : undefined
+                }
+                onClick={addItem}
+              >
                 <Plus size={12} strokeWidth={1.8} />
                 <span>
                   {t("rightPanel.aiDrawing.layout.addItem", {
@@ -632,6 +686,24 @@ export const DrawingLayoutEditor = ({
 
             {selectedItem ? (
               <div className="ai-drawing-layout-fields">
+                <label>
+                  <span>{t("rightPanel.aiDrawing.layout.participation")}</span>
+                  <select
+                    value={selectedItem.enabled === false ? "off" : "on"}
+                    onChange={(event) =>
+                      updateItem(selected, {
+                        enabled: event.target.value === "on",
+                      })
+                    }
+                  >
+                    <option value="on">
+                      {t("rightPanel.aiDrawing.layout.included")}
+                    </option>
+                    <option value="off">
+                      {t("rightPanel.aiDrawing.layout.excluded")}
+                    </option>
+                  </select>
+                </label>
                 <label>
                   <span>
                     {t("rightPanel.aiDrawing.layout.fieldLabel", {
@@ -662,6 +734,12 @@ export const DrawingLayoutEditor = ({
                     })}
                   </span>
                   <textarea
+                    name="caption"
+                    aria-required="true"
+                    aria-invalid={
+                      invalidIndex === selected &&
+                      validation?.code === "captionRequired"
+                    }
                     value={selectedItem.caption ?? ""}
                     onChange={(event) =>
                       updateItem(selected, { caption: event.target.value })
@@ -692,6 +770,12 @@ export const DrawingLayoutEditor = ({
                       </button>
                     </span>
                     <textarea
+                      name="text"
+                      aria-required="true"
+                      aria-invalid={
+                        invalidIndex === selected &&
+                        validation?.code === "textRequired"
+                      }
                       value={selectedItem.text ?? ""}
                       onChange={(event) =>
                         updateItem(selected, { text: event.target.value })
@@ -710,19 +794,21 @@ export const DrawingLayoutEditor = ({
                       <input
                         key={axis}
                         type="number"
-                        value={selectedItem.box[axis]}
+                        aria-label={["x1", "y1", "x2", "y2"][axis]}
+                        aria-invalid={
+                          !Number.isSafeInteger(selectedItem.box[axis])
+                        }
+                        value={
+                          Number.isFinite(selectedItem.box[axis])
+                            ? selectedItem.box[axis]
+                            : ""
+                        }
                         onChange={(event) => {
-                          const value = Number(event.target.value);
-                          if (!Number.isFinite(value)) {
-                            return;
-                          }
-                          const box = [...selectedItem.box] as [
-                            number,
-                            number,
-                            number,
-                            number,
+                          // 空值和小数交给校验提示，不能悄悄替换成 0 或取整。
+                          const box: ComfyLayoutItem["box"] = [
+                            ...selectedItem.box,
                           ];
-                          box[axis] = Math.round(value);
+                          box[axis] = event.target.valueAsNumber;
                           updateItem(selected, { box });
                         }}
                       />
@@ -734,10 +820,17 @@ export const DrawingLayoutEditor = ({
           </div>
         </div>
 
+        {tab === "canvas" && (
+          <span className="ai-drawing-layout-shortcuts">
+            {drawingLabels[locale].shortcuts}
+          </span>
+        )}
         <div className="ai-drawing-layout-footer">
           {validation ? (
-            <span className="ai-drawing-layout-error">
-              {errorText(validation)}
+            <span className="ai-drawing-layout-error" role="status">
+              {validation.code === "json"
+                ? `${t("rightPanel.aiDrawing.layout.jsonInvalid", { defaultValue: "JSON 无效" })}: ${validation.detail ?? ""}`
+                : errorText(validation)}
             </span>
           ) : (
             <span className="ai-drawing-layout-ok">
@@ -755,10 +848,10 @@ export const DrawingLayoutEditor = ({
             <button
               type="button"
               className="is-primary"
-              disabled={validation !== null}
-              onClick={() =>
-                onApply(normalizeForApply(draft, canvasSize), canvasSize)
-              }
+              disabled={!candidate}
+              onClick={() => {
+                if (candidate) onApply(candidate, canvasSize);
+              }}
             >
               {t("rightPanel.aiDrawing.layout.apply", {
                 defaultValue: "应用",
@@ -770,13 +863,3 @@ export const DrawingLayoutEditor = ({
     </div>
   );
 };
-
-/** 应用时补上画布尺寸：后端会用它同步布局板与 latent。 */
-const normalizeForApply = (
-  layout: ComfyLayout,
-  size: CanvasSize,
-): ComfyLayout => ({
-  width: size.width,
-  height: size.height,
-  items: layout.items,
-});

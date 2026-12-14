@@ -123,9 +123,10 @@ struct LinkIndex {
 
 /// 把画布工作流转成 API 格式，并从连线结构里推导 paramMap。
 pub fn convert_ui_to_api(ui: &Value, object_info_text: &str) -> Result<ConvertedWorkflow> {
-    let defs: IndexMap<String, NodeDef> = serde_json::from_str(object_info_text).map_err(|error| {
-        Error::from_reason(format!("Invalid ComfyUI /object_info payload: {error}"))
-    })?;
+    let defs: IndexMap<String, NodeDef> =
+        serde_json::from_str(object_info_text).map_err(|error| {
+            Error::from_reason(format!("Invalid ComfyUI /object_info payload: {error}"))
+        })?;
     // 显示名 / name → 真实类名。旧版工作流的 `node.type` 存的是显示名。
     let mut aliases: HashMap<String, String> = HashMap::new();
     for (class, def) in &defs {
@@ -137,10 +138,11 @@ pub fn convert_ui_to_api(ui: &Value, object_info_text: &str) -> Result<Converted
         }
     }
 
-    let nodes = ui
-        .get("nodes")
-        .and_then(Value::as_array)
-        .ok_or_else(|| Error::from_reason("Invalid workflow: missing `nodes` array (is this a UI-format workflow?)"))?;
+    let nodes = ui.get("nodes").and_then(Value::as_array).ok_or_else(|| {
+        Error::from_reason(
+            "Invalid workflow: missing `nodes` array (is this a UI-format workflow?)",
+        )
+    })?;
     let empty_links: Vec<Value> = Vec::new();
     let links = ui
         .get("links")
@@ -160,7 +162,11 @@ pub fn convert_ui_to_api(ui: &Value, object_info_text: &str) -> Result<Converted
         let Some(id) = node.get("id").and_then(Value::as_i64) else {
             continue;
         };
-        let raw_type = node.get("type").and_then(Value::as_str).unwrap_or("").trim();
+        let raw_type = node
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
         if raw_type.is_empty() || CLIENT_ONLY_NODES.contains(&raw_type) {
             continue;
         }
@@ -259,11 +265,20 @@ pub fn convert_ui_to_api(ui: &Value, object_info_text: &str) -> Result<Converted
         ));
     }
 
-    let (param_map, derive_warnings) = derive_param_map(&api);
+    let workflow = Value::Object(api);
+    // 转换时已经解析过节点声明，复用输出标记，不再反序列化整份 object_info。
+    let mut output_info = Map::new();
+    for node in summaries.iter().filter(|node| node.output_node) {
+        output_info.insert(node.class_type.clone(), json!({"output_node": true}));
+    }
+    let scope =
+        super::profile::WorkflowScope::new(&workflow, Some(&Value::Object(output_info)), None);
+    let (param_map, derive_warnings) =
+        derive_param_map(scope.graph.as_object().expect("API graph is an object"));
     warnings.extend(derive_warnings);
 
     Ok(ConvertedWorkflow {
-        workflow: Value::Object(api),
+        workflow,
         param_map,
         warnings,
         nodes: summaries,
@@ -293,7 +308,10 @@ fn build_link_index(links: &[Value]) -> LinkIndex {
                     let target = arr[3].as_i64().unwrap_or_default();
                     let tslot = arr[4].as_i64().unwrap_or_default();
                     index.by_id.insert(id, (origin, oslot));
-                    index.by_target.entry((target, tslot)).or_insert((origin, oslot));
+                    index
+                        .by_target
+                        .entry((target, tslot))
+                        .or_insert((origin, oslot));
                 }
             }
             continue;
@@ -315,7 +333,10 @@ fn build_link_index(links: &[Value]) -> LinkIndex {
             link.get("target_id").and_then(Value::as_i64),
             link.get("target_slot").and_then(Value::as_i64),
         ) {
-            index.by_target.entry((target, tslot)).or_insert((origin, oslot));
+            index
+                .by_target
+                .entry((target, tslot))
+                .or_insert((origin, oslot));
         }
     }
     index
@@ -335,7 +356,9 @@ fn index_nodes(nodes: &[Value]) -> HashMap<i64, &Value> {
 fn is_widget(decl: &Value) -> bool {
     match decl.get(0) {
         Some(Value::Array(_)) => true,
-        Some(Value::String(kind)) => matches!(kind.as_str(), "INT" | "FLOAT" | "STRING" | "BOOLEAN"),
+        Some(Value::String(kind)) => {
+            matches!(kind.as_str(), "INT" | "FLOAT" | "STRING" | "BOOLEAN")
+        }
         _ => false,
     }
 }
@@ -600,38 +623,34 @@ fn first_upstream(
     Ok(None)
 }
 
+pub(super) const AMBIGUOUS_SAMPLERS: &str =
+    "Multiple sampler stages: ambiguous inputs are not auto-bound; choose each stage explicitly in paramMap.";
+
+pub(super) fn sampler_nodes(api: &Map<String, Value>) -> Vec<(&String, &Value)> {
+    api.iter()
+        .filter(|(_, node)| {
+            let class = node["class_type"].as_str().unwrap_or_default();
+            let has = |name: &str| node["inputs"].get(name).is_some();
+            class == "KSampler"
+                || class == "KSamplerAdvanced"
+                || class == "SamplerCustom"
+                || (class.contains("KSampler") && (has("steps") || has("positive")))
+                || (has("positive") && has("negative") && (has("latent_image") || has("latent")))
+        })
+        .collect()
+}
+
 /// 从 API 图里推导语义参数落点（零配置的关键）。
 fn derive_param_map(api: &Map<String, Value>) -> (BTreeMap<String, String>, Vec<String>) {
     let mut map = BTreeMap::new();
     let mut warnings = Vec::new();
 
-    let sampler = api
-        .iter()
-        .find(|(_, node)| {
-            node.get("class_type")
-                .and_then(Value::as_str)
-                .map(|class| class == "KSampler")
-                .unwrap_or(false)
-        })
-        // 结构识别：采样器 = 同时吃 positive / negative / latent_image 的节点。
-        // 不写死类名，自定义采样器（FLS_SamplerV4 之类）同样适用。
-        .or_else(|| {
-            api.iter().find(|(_, node)| {
-                let Some(inputs) = node.get("inputs").and_then(Value::as_object) else {
-                    return false;
-                };
-                let has = |name: &str| inputs.contains_key(name);
-                has("positive") && has("negative") && (has("latent_image") || has("latent"))
-            })
-        })
-        .or_else(|| {
-            api.iter().find(|(_, node)| {
-                node.get("class_type")
-                    .and_then(Value::as_str)
-                    .map(|class| class.contains("KSampler") || class == "SamplerCustom")
-                    .unwrap_or(false)
-            })
-        });
+    let samplers = sampler_nodes(api);
+    if samplers.len() > 1 {
+        warnings.push(AMBIGUOUS_SAMPLERS.to_owned());
+    }
+    // 不以节点 ID 或遍历次序猜主阶段。多个阶段共用同一条件输入时仍可推导文本。
+    let sampler = samplers.first().copied();
 
     // 没有采样器时不要提前返回：放大/修复/背景处理类工作流仍然需要
     // `image` 与尺寸映射。只有 prompt/negative/seed 依赖采样器。
@@ -654,6 +673,12 @@ fn derive_param_map(api: &Map<String, Value>) -> (BTreeMap<String, String>, Vec<
         } else {
             "negative"
         };
+        if samplers
+            .iter()
+            .any(|(_, node)| node["inputs"][slot] != sampler_node["inputs"][slot])
+        {
+            continue;
+        }
         let Some(mut origin_id) = sampler_node
             .get("inputs")
             .and_then(|inputs| inputs.get(slot))
@@ -723,12 +748,12 @@ fn derive_param_map(api: &Map<String, Value>) -> (BTreeMap<String, String>, Vec<
         }
     }
 
-    if let (Some(sampler_id), Some(sampler_node)) = (sampler_id, sampler_node) {
+    if let (1, Some(sampler_id), Some(sampler_node)) = (samplers.len(), sampler_id, sampler_node) {
         for key in ["seed", "noise_seed"] {
             if sampler_node
                 .get("inputs")
                 .and_then(|inputs| inputs.get(key))
-                .is_some()
+                .is_some_and(writable_literal)
             {
                 map.insert("seed".to_string(), format!("{sampler_id}.{key}"));
                 break;
@@ -740,7 +765,7 @@ fn derive_param_map(api: &Map<String, Value>) -> (BTreeMap<String, String>, Vec<
             if sampler_node
                 .get("inputs")
                 .and_then(|inputs| inputs.get(key))
-                .is_some()
+                .is_some_and(writable_literal)
             {
                 map.insert(key.to_string(), format!("{sampler_id}.{key}"));
             }
@@ -757,8 +782,12 @@ fn derive_param_map(api: &Map<String, Value>) -> (BTreeMap<String, String>, Vec<
         class.starts_with("empty") && class.contains("latent")
     }) {
         let inputs = latent_node.get("inputs");
-        if inputs.and_then(|i| i.get("width")).is_some()
-            && inputs.and_then(|i| i.get("height")).is_some()
+        if inputs
+            .and_then(|i| i.get("width"))
+            .is_some_and(writable_literal)
+            && inputs
+                .and_then(|i| i.get("height"))
+                .is_some_and(writable_literal)
         {
             map.insert("width".to_string(), format!("{latent_id}.width"));
             map.insert("height".to_string(), format!("{latent_id}.height"));
@@ -812,7 +841,10 @@ fn derive_param_map(api: &Map<String, Value>) -> (BTreeMap<String, String>, Vec<
                 .get("class_type")
                 .and_then(Value::as_str)
                 .unwrap_or("unknown");
-            if !target_class.contains("LoadImage") {
+            // 陌生节点即使名字包含 LoadImage 也不自动分配角色。
+            if !super::workflow::builtin_image_loader(target_class)
+                || !target_node["inputs"]["image"].is_string()
+            {
                 warnings.push(format!(
                     "`{node_id}.{key}` links to {target} ({target_class}), not a LoadImage; map the reference image explicitly"
                 ));
@@ -841,7 +873,10 @@ fn derive_param_map(api: &Map<String, Value>) -> (BTreeMap<String, String>, Vec<
             .filter(|(_, node)| {
                 node.get("class_type")
                     .and_then(Value::as_str)
-                    .map(|class| class.contains("LoadImage"))
+                    .map(|class| {
+                        super::workflow::builtin_image_loader(class)
+                            && node["inputs"]["image"].is_string()
+                    })
                     .unwrap_or(false)
             })
             .map(|(id, _)| (id.parse::<i64>().unwrap_or(i64::MAX), id.clone()))
@@ -853,6 +888,10 @@ fn derive_param_map(api: &Map<String, Value>) -> (BTreeMap<String, String>, Vec<
     }
 
     (map, warnings)
+}
+
+fn writable_literal(value: &Value) -> bool {
+    !value.is_null() && super::profile::link_source(value).is_none()
 }
 
 /// 第 `position` 张参考图的语义名：`image`、`image2`、`image3`…
@@ -879,7 +918,10 @@ fn negative_text_field(api: &Map<String, Value>, node_id: &str) -> Option<String
 /// 只用于测试对照，因此仅在测试构建中编译。
 #[cfg(test)]
 pub fn param_map_for_graph(graph: &Value) -> BTreeMap<String, String> {
-    match graph.as_object() {
+    match super::profile::WorkflowScope::new(graph, None, None)
+        .graph
+        .as_object()
+    {
         Some(nodes) => derive_param_map(nodes).0,
         None => BTreeMap::new(),
     }
@@ -893,7 +935,15 @@ pub fn param_map_for_graph(graph: &Value) -> BTreeMap<String, String> {
 ///
 /// 全部按输入名发现，不含任何写死的节点 id。
 pub fn semantic_param_map(graph: &Value) -> BTreeMap<String, Vec<String>> {
-    let Some(nodes) = graph.as_object() else {
+    let scope = super::profile::WorkflowScope::new(graph, None, None);
+    scoped_param_map(&scope)
+}
+
+/// taskContract.outputs.nodeIds 与自定义输出节点由调用方通过 WorkflowScope 传入。
+pub fn scoped_param_map(
+    scope: &super::profile::WorkflowScope<'_>,
+) -> BTreeMap<String, Vec<String>> {
+    let Some(nodes) = scope.graph.as_object() else {
         return BTreeMap::new();
     };
     let mut map: BTreeMap<String, Vec<String>> = derive_param_map(nodes)
@@ -905,7 +955,7 @@ pub fn semantic_param_map(graph: &Value) -> BTreeMap<String, Vec<String>> {
     let board = nodes.iter().find(|(_, node)| {
         node.get("inputs")
             .and_then(|inputs| inputs.get("layout"))
-            .is_some()
+            .is_some_and(writable_literal)
     });
     let Some((board_id, board_node)) = board else {
         return map;
@@ -913,12 +963,18 @@ pub fn semantic_param_map(graph: &Value) -> BTreeMap<String, Vec<String>> {
     let inputs = board_node.get("inputs");
     map.insert("layout".to_string(), vec![format!("{board_id}.layout")]);
     for name in ["strict", "character_boxes"] {
-        if inputs.and_then(|values| values.get(name)).is_some() {
+        if inputs
+            .and_then(|values| values.get(name))
+            .is_some_and(writable_literal)
+        {
             map.insert(name.to_string(), vec![format!("{board_id}.{name}")]);
         }
     }
     for name in ["width", "height"] {
-        if inputs.and_then(|values| values.get(name)).is_none() {
+        if !inputs
+            .and_then(|values| values.get(name))
+            .is_some_and(writable_literal)
+        {
             continue;
         }
         let path = format!("{board_id}.{name}");
@@ -1171,7 +1227,7 @@ mod tests {
     /// 现代画布格式：links 带 link_id，inputs 是对象，控件值在 widgets_values。
     const UI_MODERN: &str = r#"{
       "last_node_id": 12,
-      "last_link_id": 8,
+      "last_link_id": 9,
       "nodes": [
         { "id": 4, "type": "CheckpointLoaderSimple", "widgets_values": ["model.safetensors"], "inputs": [] },
         { "id": 6, "type": "CLIPTextEncode", "widgets_values": ["a photo of a cat"], "inputs": [{"name":"clip","link":2}] },
@@ -1187,7 +1243,7 @@ mod tests {
         { "id": 10, "type": "Reroute", "inputs": [{"name":"","link":7}], "widgets_values": [] },
         { "id": 11, "type": "PrimitiveNode", "widgets_values": [42], "inputs": [] },
         { "id": 8, "type": "VAEDecode", "inputs": [{"name":"samples","link":8},{"name":"vae","link":null}] },
-        { "id": 9, "type": "SaveImage", "widgets_values": ["ComfyUI"], "inputs": [{"name":"images","link":null}] },
+        { "id": 9, "type": "SaveImage", "widgets_values": ["ComfyUI"], "inputs": [{"name":"images","link":9}] },
         { "id": 12, "type": "Note", "widgets_values": ["说明文字"], "inputs": [] }
       ],
       "links": [
@@ -1198,7 +1254,8 @@ mod tests {
         [5, 7, 0, 3, 2, "CONDITIONING"],
         [6, 5, 0, 3, 3, "LATENT"],
         [7, 3, 0, 10, 0, "LATENT"],
-        [8, 10, 0, 8, 0, "LATENT"]
+        [8, 10, 0, 8, 0, "LATENT"],
+        [9, 8, 0, 9, 0, "IMAGE"]
       ]
     }"#;
 
@@ -1267,7 +1324,10 @@ mod tests {
     fn resolves_links_reroute_and_primitive_nodes() {
         let converted = convert(UI_MODERN);
         assert_eq!(converted.workflow["3"]["inputs"]["model"], json!(["4", 0]));
-        assert_eq!(converted.workflow["8"]["inputs"]["samples"], json!(["3", 0]));
+        assert_eq!(
+            converted.workflow["8"]["inputs"]["samples"],
+            json!(["3", 0])
+        );
         assert!(converted.workflow.get("10").is_none());
         assert!(converted.workflow.get("11").is_none());
         assert!(converted.workflow.get("12").is_none());
@@ -1276,11 +1336,26 @@ mod tests {
     #[test]
     fn derives_param_map_from_graph() {
         let converted = convert(UI_MODERN);
-        assert_eq!(converted.param_map.get("prompt").map(String::as_str), Some("6.text"));
-        assert_eq!(converted.param_map.get("negative").map(String::as_str), Some("7.text"));
-        assert_eq!(converted.param_map.get("seed").map(String::as_str), Some("3.seed"));
-        assert_eq!(converted.param_map.get("width").map(String::as_str), Some("5.width"));
-        assert_eq!(converted.param_map.get("height").map(String::as_str), Some("5.height"));
+        assert_eq!(
+            converted.param_map.get("prompt").map(String::as_str),
+            Some("6.text")
+        );
+        assert_eq!(
+            converted.param_map.get("negative").map(String::as_str),
+            Some("7.text")
+        );
+        assert_eq!(
+            converted.param_map.get("seed").map(String::as_str),
+            Some("3.seed")
+        );
+        assert_eq!(
+            converted.param_map.get("width").map(String::as_str),
+            Some("5.width")
+        );
+        assert_eq!(
+            converted.param_map.get("height").map(String::as_str),
+            Some("5.height")
+        );
         assert!(!converted.param_map.contains_key("image"));
     }
 
@@ -1331,7 +1406,10 @@ mod tests {
     fn converts_legacy_display_name_format() {
         let converted = convert(UI_LEGACY);
         // 显示名必须解析回真实类名
-        assert_eq!(converted.workflow["1"]["class_type"], json!("CheckpointLoaderSimple"));
+        assert_eq!(
+            converted.workflow["1"]["class_type"],
+            json!("CheckpointLoaderSimple")
+        );
         assert_eq!(converted.workflow["6"]["class_type"], json!("VAEDecode"));
         assert_eq!(converted.workflow["7"]["class_type"], json!("SaveImage"));
         // properties 作为控件值来源
@@ -1340,10 +1418,22 @@ mod tests {
         assert_eq!(converted.workflow["4"]["inputs"]["height"], json!(512));
         // 旧版 links（无 id）按 (target, tslot) 解析
         assert_eq!(converted.workflow["5"]["inputs"]["model"], json!(["1", 0]));
-        assert_eq!(converted.workflow["6"]["inputs"]["samples"], json!(["5", 0]));
-        assert_eq!(converted.param_map.get("prompt").map(String::as_str), Some("2.text"));
-        assert_eq!(converted.param_map.get("negative").map(String::as_str), Some("3.text"));
-        assert_eq!(converted.param_map.get("seed").map(String::as_str), Some("5.seed"));
+        assert_eq!(
+            converted.workflow["6"]["inputs"]["samples"],
+            json!(["5", 0])
+        );
+        assert_eq!(
+            converted.param_map.get("prompt").map(String::as_str),
+            Some("2.text")
+        );
+        assert_eq!(
+            converted.param_map.get("negative").map(String::as_str),
+            Some("3.text")
+        );
+        assert_eq!(
+            converted.param_map.get("seed").map(String::as_str),
+            Some("5.seed")
+        );
     }
 
     #[test]
@@ -1351,7 +1441,10 @@ mod tests {
         let mut ui: Value = serde_json::from_str(UI_MODERN).unwrap();
         ui["nodes"][4]["mode"] = json!(4);
         let error = convert_ui_to_api(&ui, OBJECT_INFO).unwrap_err();
-        assert!(error.to_string().contains("bypassed"), "unexpected: {error}");
+        assert!(
+            error.to_string().contains("bypassed"),
+            "unexpected: {error}"
+        );
     }
 
     /// 实机回归：本机 ComfyUI v0.43 导出的真实工作流（SD1.5 + LoRA，8 节点）。
@@ -1377,13 +1470,19 @@ mod tests {
         assert_eq!(sampler["scheduler"], json!("normal"));
 
         // LoRA / Latent / 编码器节点都在，并且连线被正确解析
-        assert_eq!(converted.workflow["6"]["class_type"], json!("CLIPTextEncode"));
+        assert_eq!(
+            converted.workflow["6"]["class_type"],
+            json!("CLIPTextEncode")
+        );
         // 该工作流里的 LoRA 选择为空（widgets_values = [null, 1, 1]），
         // 转换器必须保留键并给出可读告警，而不是静默丢弃。
         assert!(converted.workflow["10"]["inputs"]
             .get("lora_name")
             .is_some());
-        assert_eq!(converted.workflow["10"]["inputs"]["strength_model"], json!(1));
+        assert_eq!(
+            converted.workflow["10"]["inputs"]["strength_model"],
+            json!(1)
+        );
         assert!(converted
             .warnings
             .iter()
@@ -1398,12 +1497,27 @@ mod tests {
             .param_map
             .get("negative")
             .expect("negative mapped");
-        assert!(prompt.ends_with(".text"), "unexpected prompt path: {prompt}");
-        assert!(negative.ends_with(".text"), "unexpected negative path: {negative}");
+        assert!(
+            prompt.ends_with(".text"),
+            "unexpected prompt path: {prompt}"
+        );
+        assert!(
+            negative.ends_with(".text"),
+            "unexpected negative path: {negative}"
+        );
         assert_ne!(prompt, negative);
-        assert_eq!(converted.param_map.get("seed").map(String::as_str), Some("3.seed"));
-        assert_eq!(converted.param_map.get("width").map(String::as_str), Some("5.width"));
-        assert_eq!(converted.param_map.get("height").map(String::as_str), Some("5.height"));
+        assert_eq!(
+            converted.param_map.get("seed").map(String::as_str),
+            Some("3.seed")
+        );
+        assert_eq!(
+            converted.param_map.get("width").map(String::as_str),
+            Some("5.width")
+        );
+        assert_eq!(
+            converted.param_map.get("height").map(String::as_str),
+            Some("5.height")
+        );
     }
 
     /// 工作流自描述：模型只需要知道「这个工作流能调什么」，不需要额外的查询工具。
@@ -1565,6 +1679,30 @@ mod tests {
             !map.contains_key("prompt"),
             "no sampler -> no prompt slot: {map:?}"
         );
+    }
+
+    #[test]
+    fn semantic_map_follows_final_outputs_and_skips_wiring() {
+        let graph = json!({
+            "1": {"class_type":"LoadImage", "inputs":{"image":"unused.png"}},
+            "2": {"class_type":"KSampler", "inputs":{"seed":1, "steps":20}},
+            "3": {"class_type":"LoadImage", "inputs":{"image":"preview.png"}},
+            "4": {"class_type":"PreviewImage", "inputs":{"images":["3",0]}},
+            "5": {"class_type":"LoadImage", "inputs":{"image":"final.png"}},
+            "6": {"class_type":"KSampler", "inputs":{"seed":2, "steps":["7",0], "cfg":1, "images.image_1":["5",0]}},
+            "7": {"class_type":"PrimitiveInt", "inputs":{"value":20}},
+            "8": {"class_type":"SaveImage", "inputs":{"images":["6",0]}}
+        });
+        let map = semantic_param_map(&graph);
+        assert_eq!(map["seed"], ["6.seed"]);
+        assert_eq!(map["image"], ["5.image"]);
+        assert!(!map.contains_key("image2"));
+        assert!(!map.contains_key("steps"));
+        let task = json!({"outputs":{"nodeIds":["4"]}});
+        let scope = super::super::profile::WorkflowScope::new(&graph, None, Some(&task));
+        let preview = scoped_param_map(&scope);
+        assert_eq!(preview["image"], ["3.image"]);
+        assert!(!preview.contains_key("seed"));
     }
 
     /// 标准 KSampler 的 steps / cfg 必须自动发现，零配置也能用。

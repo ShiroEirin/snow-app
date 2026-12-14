@@ -650,22 +650,28 @@ export const registerConversationHandlers = (native: NativeBridge): void => {
   );
   ipcMain.handle(
     "chat-conversations:delete",
-    async (_event, conversationId: unknown, deleteMemories: unknown) => {
+    async (
+      _event,
+      conversationId: unknown,
+      deleteMemories: unknown,
+      deleteImages: unknown,
+    ) => {
       if (typeof conversationId !== "string" || !conversationId.trim()) {
         throw new Error("Conversation ID is required to delete");
       }
       const shouldDeleteMemories = deleteMemories === true;
-
+      const shouldDeleteImages = deleteImages === true;
+      await native.deleteConversation(
+        conversationId.trim(),
+        shouldDeleteMemories,
+        shouldDeleteImages,
+      );
       snowLog.warn({
         module: "ipc/conversation",
         func: "delete",
         message: "Conversation deleted",
-        context: `conversation=${conversationId.trim()}; deleteMemories=${shouldDeleteMemories}`,
+        context: `conversation=${conversationId.trim()}; deleteMemories=${shouldDeleteMemories}; deleteImages=${shouldDeleteImages}`,
       });
-      await native.deleteConversation(
-        conversationId.trim(),
-        shouldDeleteMemories,
-      );
       if (shouldDeleteMemories) {
         broadcastMemoriesChanged();
       }
@@ -678,6 +684,7 @@ export const registerConversationHandlers = (native: NativeBridge): void => {
       conversationIds: unknown,
       deleteMemories: unknown,
       progressStreamId: unknown,
+      deleteImages: unknown,
     ) => {
       if (!Array.isArray(conversationIds)) {
         throw new Error("Conversation IDs are required to batch delete");
@@ -690,15 +697,10 @@ export const registerConversationHandlers = (native: NativeBridge): void => {
         return;
       }
       const shouldDeleteMemories = deleteMemories === true;
+      const shouldDeleteImages = deleteImages === true;
       const streamId =
         typeof progressStreamId === "string" ? progressStreamId.trim() : "";
 
-      snowLog.warn({
-        module: "ipc/conversation",
-        func: "batch-delete",
-        message: "Conversations deleted",
-        context: `count=${safeIds.length}; deleteMemories=${shouldDeleteMemories}`,
-      });
       await native.deleteConversations(
         safeIds,
         shouldDeleteMemories,
@@ -710,7 +712,14 @@ export const registerConversationHandlers = (native: NativeBridge): void => {
               });
             }
           : undefined,
+        shouldDeleteImages,
       );
+      snowLog.warn({
+        module: "ipc/conversation",
+        func: "batch-delete",
+        message: "Conversations deleted",
+        context: `count=${safeIds.length}; deleteMemories=${shouldDeleteMemories}; deleteImages=${shouldDeleteImages}`,
+      });
       if (shouldDeleteMemories) {
         broadcastMemoriesChanged();
       }

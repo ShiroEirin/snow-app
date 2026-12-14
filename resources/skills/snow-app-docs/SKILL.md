@@ -22,12 +22,12 @@ description: >-
   troubleshoot any of these areas. It covers the config built-in service
   (config-manage, action = list/get/set/delete/logs; scopes: settings/snowcfg/proxy/app/
   custom-headers/system-prompt/theme/language/permissions/lsp-config/buddy/
-  subAgents/hooks/skills/logs/imagegen/personalization/apiProfiles/
+  subAgents/hooks/skills/imagegen/personalization/apiProfiles/
   customHeaderSchemes/mcpServers/requestLogging/scheduledTasks/toolApproval/
   usage/appSettings/privacy/codebase/keyboardShortcuts/workspace/plugins/
   customCommands/streamCursor/memos), including
   project-scoped mcpServers/sensitiveCommands/subAgents/hooks/skills/customCommands/memos
-  via `projectId`, the read-only logs scope, imagegen multi-channel settings,
+  via `projectId`, read-only `action=logs` queries, imagegen multi-channel settings,
   masked secrets, and app-control-openSettings (21 settings pages).
 enable: true
 allowed-tools:
@@ -153,8 +153,9 @@ allowed-tools:
   → `2-使用指南/24-插件开发与安装.md#11`
 - **图像生成**：`imagegen` 域（`{channels:[...]}` 全量替换或 `{<channelId>: {...}}`
   按 id 合并，未提供字段保留原值；顶层 `maxConcurrentImages` 1-8/`timeoutSecs`
-  60-3600；渠道需 `enabled`+`apiKey`+`model` 齐备，全未配置时 `imagegen-generate`
-  隐藏；apiKey 脱敏）。→ `9-图像生成.md`
+  60-3600；渠道需启用（`enabled`）并有可用模型（`model` 或 `models` 中已启用的子模型）。
+  本地 ComfyUI 无需 `apiKey`，其他渠道需要；读取时密钥脱敏。没有可用渠道时
+  隐藏 `imagegen-generate`）。→ `9-图像生成.md`
 - **全局规则**：`personalization` 域 `key=role`（`~/.snow/ROLE.md` 纯文本非
   JSON；get 全文/set 整体替换/delete 需确认，写后下一对话生效）。
   → `19-个性化主题与快捷键.md`
@@ -172,9 +173,13 @@ allowed-tools:
 - **App 生效配置（DB 域）**：`mcpServers`（App 实际生效的 MCP 服务器 + 工具级启停，
   `projectId` 区分全局/项目；写入用 `source=manual`，不会被 Snow CLI 同步删除）、
   `requestLogging`（`key=settings`，开启必须带过期时间，到期自动复位）、`toolApproval`
-  （项目级工具免确认白名单；全局仍走 `permissions` 域）、`scheduledTasks`（仅
-  `config-manage action=set key="new"` 新建任务，契约见 list 返回的 `createGuidance`；改/删/暂停在
-  UI）与只读域 `usage`。
+  （项目级工具免确认白名单；全局仍走 `permissions` 域）与只读域 `usage`。
+- **定时任务（DB 域）**：`config-manage action=list scope=scheduledTasks` 返回
+  `createGuidance` 和 `manageGuidance`。`action=set key="new"` 新建；仅可管理当前项目或全局任务。
+  `action=set key=<taskId>` 更新字段，或用 `value={paused:true}` / `value={paused:false}` 暂停或恢复周期任务。
+  单独传 `value={action:"runNow"}` 立即运行（已在运行时拒绝），或 `value={action:"cancelRun"}` 取消运行中工作流的后续节点
+  （不终止正在执行的节点，不适用于单提示词任务）。删除任务及运行历史须先用 `askUserQuestion`
+  获得明确同意，再用 `action=delete key=<taskId> confirmed=true`。
   → `3-参考手册/2-内置工具参考.md`
 - **集中开关 / 索引 / 隐私 / 快捷键 / 工作区（DB 域）**：`appSettings`（`liteMode`、
   `autoFormat`、`toolCorrection`、`terminal`、`proxyBrowser`、`imageLibraryDir`、
@@ -193,8 +198,9 @@ allowed-tools:
   `config` 的 `proxy` scope 不支持该字段，不要直接
   编辑 `proxy-config.json` 维护运行时拦截规则。→ `4-配置代理与网络.md`、
   `3-参考手册/2-内置工具参考.md`
-- **日志（只读）**：`logs` 域（list 列文件、get 读尾部 `limit` 默认 200 最大
-  2000、delete 仅接受精确文件名）。→ `20-用量统计与系统日志.md`
+- **日志（只读）**：`config-manage action=logs` 查询 Snow App 的 `app_logs`，不使用 `scope`，
+  不读写 Snow CLI 日志文件。默认 `logScope=all`，仅查当前会话用 `logScope=current`；`limit` 默认 50，最大 100。
+  → `20-用量统计与系统日志.md`
 
 **安全约束（所有域通用）**：`config-manage` 仅读写白名单域，写前类型/结构校验 +
 自动备份到 `~/.snow/.config-backups/`（成功写入后清理）；`apiKey`/`visionApiKey`/
@@ -202,7 +208,7 @@ allowed-tools:
 `action=list`/`get`/`logs` 默认免审批，`action=set`/`delete` 需审批，「始终允许」写入
 项目级免审批列表的是 `config-manage:set` / `config-manage:delete`；**`action=delete`
 必须先经 `user-interaction` 的 `askUserQuestion` 获得用户明确同意，再带
-`confirmed: true` 调用**（`imagegen` 清空全部渠道、`skills` 卸载、`logs` 删文件）。
+`confirmed: true` 调用**（`imagegen` 清空全部渠道、`skills` 卸载、`scheduledTasks` 删除任务及运行历史）。
 
 **打开设置页**：`app-control-openSettings page=<id>`——21 个页面 id 及
 "agent 可配置 vs UI-only"标注见 `3-参考手册/2-内置工具参考.md#app-control`

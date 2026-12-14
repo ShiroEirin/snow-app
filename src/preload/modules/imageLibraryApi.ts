@@ -5,11 +5,6 @@ import type {
   ImageLibraryRecord,
   LegacyNativeImageMigrationResult,
 } from "../types/imageLibrary";
-import type { ConversationDeleteProgress } from "../types/chat";
-import {
-  createDeleteProgressStreamId,
-  subscribeDeleteProgress,
-} from "./deleteProgressStream";
 
 /** 图像管理系统（Image Library）API。 */
 export const imageLibraryApi = {
@@ -49,27 +44,9 @@ export const imageLibraryApi = {
   saveImageSources: (sources: string[]): Promise<number> =>
     ipcRenderer.invoke("images:save-sources", sources),
 
-  /** 统计指定会话中引用的图库图片数量（删除会话确认框用） */
+  /** 仅统计所选会话确定生成、且未被其他会话或任务引用的图库图片。 */
   countConversationImages: (conversationIds: string[]): Promise<number> =>
     ipcRenderer.invoke("images:conversation-images-count", conversationIds),
-
-  /** 级联删除指定会话中引用的图库图片（删除会话时选择不保留图片） */
-  deleteConversationImages: (
-    conversationIds: string[],
-    onProgress?: (progress: ConversationDeleteProgress) => void,
-  ): Promise<number> => {
-    if (!onProgress) {
-      return ipcRenderer.invoke(
-        "images:delete-conversation-images",
-        conversationIds,
-      );
-    }
-    const streamId = createDeleteProgressStreamId();
-    const unsubscribe = subscribeDeleteProgress(streamId, onProgress);
-    return ipcRenderer
-      .invoke("images:delete-conversation-images", conversationIds, streamId)
-      .finally(unsubscribe);
-  },
 
   /** 准备图库迁移：校验目标目录并写入迁移日志；返回待迁移图片数量（0 表示无需迁移） */
   prepareImageLibraryMigration: (targetDir: string): Promise<number> =>

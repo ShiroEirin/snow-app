@@ -265,8 +265,17 @@ pub fn register_tool_execution(tool_execution_id: &str) -> CancellationToken {
     create_and_register(&format!("{TOOL_EXECUTION_PREFIX}{tool_execution_id}"))
 }
 
-/// Trigger cancellation for a tool execution and remove its token from the
-/// registry.  Returns `true` if a token was found and cancelled.
+/// Register another handle for the same operation. In particular, a queued image
+/// task must observe a stop issued via the tool handle before admission finished.
+pub fn register_tool_execution_alias(tool_execution_id: &str, token: &CancellationToken) {
+    let key = format!("{TOOL_EXECUTION_PREFIX}{tool_execution_id}");
+    register_stream(&key, token.clone());
+    if with_pre_cancelled(|set| set.remove(&key)) {
+        token.cancel();
+    }
+}
+
+/// Trigger cancellation for a tool execution. The handle lives until unregister.
 pub fn cancel_tool_execution(tool_execution_id: &str) -> bool {
     cancel_tool_execution_with_reason(tool_execution_id, "user")
 }

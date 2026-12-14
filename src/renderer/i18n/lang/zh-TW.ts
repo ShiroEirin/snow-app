@@ -731,10 +731,10 @@ export const zhTW = {
   "sidebar.chatDeleteConfirm": "確定要刪除此對話嗎？",
   "sidebar.chatDeleteConfirmTitle": "確認刪除",
   "sidebar.chatDeleteImagesOption":
-    "同時刪除該對話生成的 {{count}} 張圖片（從圖片庫移除）",
+    "從圖片庫刪除該對話獨有的 {{count}} 張生成圖（共用或歸屬不明的圖片會保留）",
   "sidebar.chatDeleteImagesOptionBatch":
-    "同時刪除所選對話生成的 {{count}} 張圖片（從圖片庫移除）",
-  "sidebar.chatDeleteImagesNote": "不勾選則生成的圖片保留在圖片庫中。",
+    "從圖片庫刪除所選對話獨有的 {{count}} 張生成圖（共用或歸屬不明的圖片會保留）",
+  "sidebar.chatDeleteImagesNote": "不勾選則保留圖片庫中的所有圖片。",
   "sidebar.chatDeleteMemoriesOption":
     "同時刪除該對話保存的 {{count}} 條專案記憶",
   "sidebar.chatDeleteMemoriesOptionBatch":
@@ -2596,7 +2596,7 @@ export const zhTW = {
     "確定刪除這張圖片嗎？會話中的對應圖片也會一併移除。",
   "settings.imageLibraryMigrateTitle": "遷移圖片",
   "settings.imageLibraryMigrateConfirm":
-    "圖片庫中的圖片將遷移到：{{dir}}。遷移完成前不會刪除原圖片，中途取消或失敗會自動回滾。",
+    "複製圖庫至 {{dir}}，驗證成功後切換目錄。原檔會保留並繼續占用舊磁碟空間；不會覆寫內容不同的同名檔案。取消或失敗時只回收可確認安全的新副本。",
   "settings.imageLibraryMigrateStart": "開始遷移",
   "settings.imageLibraryMigrateProgress": "正在遷移圖片 {{current}}/{{total}}",
   "settings.imageLibraryMigrateRollingBack": "正在回滾…",
@@ -6248,9 +6248,10 @@ export const zhTW = {
   "rightPanel.aiDrawing.layout.addItem": "新增條目",
   "rightPanel.aiDrawing.layout.removeItem": "刪除條目",
   "rightPanel.aiDrawing.layout.fieldLabel": "類型",
-  "rightPanel.aiDrawing.layout.fieldCaption": "描述",
-  "rightPanel.aiDrawing.layout.fieldText": "文字內容",
-  "rightPanel.aiDrawing.layout.fieldBox": "座標 [x1, y1, x2, y2]",
+  "rightPanel.aiDrawing.layout.fieldCaption": "描述 caption（必填）",
+  "rightPanel.aiDrawing.layout.fieldText": "文字內容 text（必填）",
+  "rightPanel.aiDrawing.layout.fieldBox": "像素角點 [x1, y1, x2, y2]",
+  "rightPanel.aiDrawing.layout.itemLimit": "最多 16 個條目，請先刪除一個再新增",
   "rightPanel.aiDrawing.layout.vertical": "直排",
   "rightPanel.aiDrawing.layout.valid": "佈局有效",
   "rightPanel.aiDrawing.layout.cancel": "取消",
@@ -6260,17 +6261,41 @@ export const zhTW = {
   "rightPanel.aiDrawing.layout.label.object": "物件",
   "rightPanel.aiDrawing.layout.label.text": "文字",
   "rightPanel.aiDrawing.layout.label.character": "角色",
-  "rightPanel.aiDrawing.layout.err.empty": "至少需要一個條目",
+  "rightPanel.aiDrawing.layout.err.badLayout":
+    "佈局必須是含有 items 陣列的物件",
+  "rightPanel.aiDrawing.layout.err.badSize":
+    "畫布 width 和 height 必須為正整數",
+  "rightPanel.aiDrawing.layout.err.badLayoutCaption":
+    "佈局頂層的 caption 必須是字串",
+  "rightPanel.aiDrawing.layout.err.mixedLayout":
+    "請從佈局頂層移除 bbox、bbox_coord_space 和 bbox_format，只用條目中的像素 box",
+  "rightPanel.aiDrawing.layout.err.empty": "items 至少需要 1 個條目",
+  "rightPanel.aiDrawing.layout.participation": "生成狀態",
+  "rightPanel.aiDrawing.layout.included": "參與生成",
+  "rightPanel.aiDrawing.layout.excluded": "已停用",
+  "rightPanel.aiDrawing.layout.err.noEnabled": "至少需要一個參與生成的項目",
+  "rightPanel.aiDrawing.layout.err.badEnabled": "第 {{index}} 個項目的 enabled 必須是布林值",
+  "rightPanel.aiDrawing.layout.err.tooMany":
+    "items 最多允許 16 個條目，請移除多餘條目",
+  "rightPanel.aiDrawing.layout.err.badItem": "第 {{index}} 個條目必須是物件",
+  "rightPanel.aiDrawing.layout.err.badLabel":
+    "第 {{index}} 個條目：label 只能是 object、text 或 character",
+  "rightPanel.aiDrawing.layout.err.mixedItem":
+    "第 {{index}} 個條目：請移除 bbox、bbox_coord_space 和 bbox_format，只用像素 box",
   "rightPanel.aiDrawing.layout.err.badBox":
-    "第 {{index}} 個條目的座標必須是 4 個整數",
+    "第 {{index}} 個條目：box 必須是 4 個整數像素角點值 [x1, y1, x2, y2]",
   "rightPanel.aiDrawing.layout.err.boxOrder":
-    "第 {{index}} 個條目：左上角必須小於右下角",
+    "第 {{index}} 個條目：box 必須符合 0 ≤ x1 < x2 且 0 ≤ y1 < y2",
   "rightPanel.aiDrawing.layout.err.boxBounds":
-    "第 {{index}} 個條目的框超出畫布",
+    "第 {{index}} 個條目：box 超出畫布，請檢查畫布尺寸和右下角座標",
+  "rightPanel.aiDrawing.layout.err.boxTooSmall":
+    "第 {{index}} 個條目：box 的寬和高都不能小於 8 px",
+  "rightPanel.aiDrawing.layout.err.captionRequired":
+    "第 {{index}} 個條目：描述 caption 必須是非空字串，文字框也要填寫",
+  "rightPanel.aiDrawing.layout.err.badText":
+    "第 {{index}} 個條目：text 必須是字串",
   "rightPanel.aiDrawing.layout.err.textRequired":
-    "第 {{index}} 個條目是文字類型，必須填寫內容",
-  "rightPanel.aiDrawing.layout.err.captionOrText":
-    "第 {{index}} 個條目需要描述或文字內容",
+    "第 {{index}} 個條目：文字框還需填寫文字內容 text（非空字串）",
   "rightPanel.aiDrawing.layout.err.unknown": "佈局無效",
   "rightPanel.aiDrawing.streamOffCount": "數量大於 1 時不支援串流預覽",
   "rightPanel.aiDrawing.streamOffRef": "圖生圖不支援串流預覽",

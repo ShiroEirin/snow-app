@@ -6,6 +6,7 @@ import {
   IMAGE_GEN_MAX_CONCURRENT_RANGE,
   IMAGE_GEN_TIMEOUT_RANGE,
 } from "./constants";
+import { safeNumbers, unsafeNumberMessage } from "./profileValues";
 import type {
   ImageGenAgentControls,
   ImageGenAgentExposure,
@@ -132,14 +133,14 @@ export const formatJsonObject = (value: unknown): string => {
 
 /** 高级 JSON 字段的解析结果：value 为 undefined 表示「留空 = 不声明」。 */
 export type AdvancedJsonParseResult<T> =
-  | { ok: true; value: T | undefined }
-  | { ok: false; error: string };
+  { ok: true; value: T | undefined } | { ok: false; error: string };
 
 const TASK_CONTRACT_OPERATIONS: readonly ImageGenTaskOperation[] = [
   "t2i",
   "i2i",
   "upscale",
   "edit",
+  "process",
 ];
 
 const AGENT_EXPOSURES: readonly ImageGenAgentExposure[] = [
@@ -149,7 +150,12 @@ const AGENT_EXPOSURES: readonly ImageGenAgentExposure[] = [
 ];
 
 /** 与 Rust `ensure_reference_roles` 的 role 枚举保持一致。 */
-const TASK_CONTRACT_INPUT_ROLES = ["base", "mask", "control", "reference"] as const;
+const TASK_CONTRACT_INPUT_ROLES = [
+  "base",
+  "mask",
+  "control",
+  "reference",
+] as const;
 
 /** 当前 image provider 只接受图片输出。 */
 const TASK_CONTRACT_OUTPUT_ADAPTERS = ["image"] as const;
@@ -216,11 +222,9 @@ const validateTaskContract = (
   }
   if (
     value.operation !== undefined &&
-    !TASK_CONTRACT_OPERATIONS.includes(
-      value.operation as ImageGenTaskOperation,
-    )
+    !TASK_CONTRACT_OPERATIONS.includes(value.operation as ImageGenTaskOperation)
   ) {
-    return 'taskContract.operation 只能是 "t2i" | "i2i" | "upscale" | "edit"';
+    return `taskContract.operation: ${TASK_CONTRACT_OPERATIONS.join(" | ")}`;
   }
   if (value.inputs !== undefined) {
     if (!isRecord(value.inputs)) {
@@ -289,6 +293,8 @@ export const parseAgentControlsJson = (
   if (!hasKeys(parsed)) {
     return { ok: true, value: undefined };
   }
+  if (!safeNumbers(parsed))
+    return { ok: false, error: `agentControls: ${unsafeNumberMessage}` };
   const problem = validateAgentControls(parsed as Record<string, unknown>);
   if (problem) {
     return { ok: false, error: problem };
@@ -321,13 +327,14 @@ export const parseTaskContractJson = (
   if (!isRecord(parsed)) {
     return {
       ok: false,
-      error:
-        "taskContract 必须是 JSON object，不能是数组、字符串、数字或 null",
+      error: "taskContract 必须是 JSON object，不能是数组、字符串、数字或 null",
     };
   }
   if (!hasKeys(parsed)) {
     return { ok: true, value: undefined };
   }
+  if (!safeNumbers(parsed))
+    return { ok: false, error: `taskContract: ${unsafeNumberMessage}` };
   const problem = validateTaskContract(parsed as Record<string, unknown>);
   if (problem) {
     return { ok: false, error: problem };
@@ -596,11 +603,33 @@ export const withContractReadiness = (
   if (!isRecord(parsed)) {
     return contractJson ?? "";
   }
+  // 契约含 u64 种子或嵌套大整数时不能重编码。原生契约尚无 readiness 时直接附加，
+  // 已有同名字段则保留原始文本，不产生重复键。
+  if (!safeNumbers(parsed)) {
+    if (Object.hasOwn(parsed, "readiness")) return raw;
+    return `${raw.slice(0, -1)},"readiness":${JSON.stringify(readiness)}}`;
+  }
   return JSON.stringify({ ...parsed, readiness });
 };
 
 /** 表单 -> 存储 JSON 字符串（channels 数组 + 最大并发生成数 + 执行模式）。 */
-export const toImageGenSettingsJson = (form: ImageGenSettingsForm): string =>
+export const toImageGenSettingsJson = (form: ImageGenSettingsForm): string => {
+  // 并发、超时、启停等即时保存也会写回整份设置，不允许把历史大整数悄悄舍入。
+  for (const channel of form.channels) {
+    if (channel.provider !== "comfyui") continue;
+    for (const item of channel.models ?? []) {
+      if (!safeNumbers(item.taskContract))
+        throw new Error(`${item.model} · taskContract: ${unsafeNumberMessage}`);
+      if (!safeNumbers(item.agentControls))
+        throw new Error(
+          `${item.model} · agentControls: ${unsafeNumberMessage}`,
+        );
+    }
+  }
+  return serializeImageGenSettings(form);
+};
+
+const serializeImageGenSettings = (form: ImageGenSettingsForm): string =>
   JSON.stringify({
     channels: form.channels.map((channel) => ({
       id: channel.id.trim(),

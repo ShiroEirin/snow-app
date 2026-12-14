@@ -31,20 +31,30 @@ fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ImageLibraryRecord> {
         duration_ms: row.get(14)?,
         poster_path: row.get(15)?,
         conversation_id: row.get(16)?,
+        profile_label: row.get(17)?,
+        profile_revision: row.get(18)?,
+        has_workflow_snapshot: row.get(19)?,
     })
 }
 
-/// 列出全部图片（按创建时间倒序）。
+// 列表和单图使用同一投影，工作流指纹只保留在库内。
+const IMAGE_SELECT: &str = "SELECT id, relative_path, file_name, mime_type, size_bytes, width, height,
+                                  prompt, model, provider, created_at, album_id,
+                                  media_kind, source_kind, duration_ms, poster_path, conversation_id,
+                                  profile_label, profile_revision,
+                                  EXISTS(SELECT 1 FROM image_workflow_links l
+                                    JOIN image_workflow_snapshots s ON s.id = l.snapshot_id
+                                    WHERE l.image_id = image_library.id
+                                      AND l.relative_path = image_library.relative_path)
+                             FROM image_library";
+
+/// 列出全部媒体（按创建时间倒序）。
 pub fn list_images(database_path: &Path) -> Result<Vec<ImageLibraryRecord>> {
     database::open_connection(database_path)
         .and_then(|connection| {
-            let mut statement = connection.prepare(
-                "SELECT id, relative_path, file_name, mime_type, size_bytes, width, height,
-                        prompt, model, provider, created_at, album_id,
-                        media_kind, source_kind, duration_ms, poster_path, conversation_id
-                   FROM image_library
-                  ORDER BY created_at DESC, id DESC",
-            )?;
+            let mut statement = connection.prepare(&format!(
+                "{IMAGE_SELECT} ORDER BY created_at DESC, id DESC"
+            ))?;
             let rows = statement.query_map([], map_row)?;
             rows.collect()
         })
@@ -349,6 +359,7 @@ pub fn read_image_file(relative_path: &str) -> Result<Option<String>> {
 /// 删除图片：事务内先重写引用该图片的会话消息，再删除索引行；
 /// 最后物理删除文件。任一步失败则回滚（不留下半删状态）。
 pub fn delete_image(database_path: &Path, id: &str) -> Result<()> {
+    let _guard = super::migration::mutation_guard()?;
     let mut connection = database::open_connection(database_path)
         .map_err(|error| database::database_error(database_path, "open for image delete", error))?;
 
@@ -381,7 +392,9 @@ pub fn delete_image(database_path: &Path, id: &str) -> Result<()> {
     tx.commit()
         .map_err(|error| database::database_error(database_path, "commit image delete", error))?;
 
-    // 3) 物理删除文件（索引已删，失败仅产生孤儿文件，不阻断）
+    // 3) 提交后再回收快照缓存；失败留待下次重试。
+    super::snapshot::cleanup_cache(&mut connection, database_path);
+    // 4) 物理删除文件（索引已删，失败仅产生孤儿文件，不阻断）
     let (root, file_path) = if let Some(inner) = relative_path.strip_prefix("upload/") {
         let upload_root = match database_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             Some(parent) => parent.join("upload"),
@@ -389,7 +402,7 @@ pub fn delete_image(database_path: &Path, id: &str) -> Result<()> {
         };
         (upload_root.clone(), upload_root.join(inner))
     } else {
-        let root = snow_storage::media_library::image_library_root_for(database_path)?;
+        let root = super::migration::configured_root(database_path)?;
         let file_path = library_file_path(&root, &relative_path);
         (root, file_path)
     };
@@ -462,20 +475,12 @@ fn detect_supported_image_mime(
 }
 
 /// 按 id 查询图片记录。
-fn find_image(
+pub(super) fn find_image(
     connection: &rusqlite::Connection,
     id: &str,
 ) -> rusqlite::Result<Option<ImageLibraryRecord>> {
     connection
-        .query_row(
-            "SELECT id, relative_path, file_name, mime_type, size_bytes, width, height,
-                    prompt, model, provider, created_at, album_id,
-                    media_kind, source_kind, duration_ms, poster_path, conversation_id
-               FROM image_library
-              WHERE id = ?1",
-            params![id],
-            map_row,
-        )
+        .query_row(&format!("{IMAGE_SELECT} WHERE id = ?1"), params![id], map_row)
         .optional()
 }
 
@@ -505,6 +510,7 @@ pub fn import_image_files(
     database_path: &Path,
     file_paths: &[String],
 ) -> Result<Vec<ImageLibraryRecord>> {
+    let _guard = super::migration::mutation_guard()?;
     let root = snow_storage::media_library::image_library_root_for(database_path)?;
     let date_dir = chrono::Local::now().format("%Y-%m-%d").to_string();
     let target_dir = root.join(&date_dir);
@@ -841,176 +847,32 @@ fn rewrite_messages_referencing(
     Ok(updated)
 }
 
-/// 从文本中提取所有图库相对路径引用：
-/// - JSON 字段 `"path":"image/..."`（生成结果 content 块）
-/// - 历史标签 `@@image:image/...@@`
-fn extract_image_paths(text: &str, paths: &mut Vec<String>) {
-    let json_path = regex::Regex::new(r#""path"\s*:\s*"(image/[^"]+)""#).unwrap();
-    let tag = regex::Regex::new(r"@@image:(image/[^@]+)@@").unwrap();
-    for capture in json_path.captures_iter(text) {
-        if let Some(value) = capture.get(1) {
-            let path = value.as_str().to_string();
-            if !paths.contains(&path) {
-                paths.push(path);
-            }
-        }
-    }
-    for capture in tag.captures_iter(text) {
-        if let Some(value) = capture.get(1) {
-            let path = value.as_str().to_string();
-            if !paths.contains(&path) {
-                paths.push(path);
-            }
-        }
-    }
-}
+#[path = "conversation_images.rs"]
+mod conversation_images;
+pub use self::conversation_images::count_conversation_images;
 
-/// 收集指定会话中引用的图库图片路径（去重）。
-fn collect_paths_for_conversations(
-    connection: &rusqlite::Connection,
-    conversation_ids: &[String],
-) -> rusqlite::Result<Vec<String>> {
-    let mut paths: Vec<String> = Vec::new();
-    for conversation_id in conversation_ids {
-        let mut statement = connection.prepare(
-            "SELECT content, raw_json, content_blocks_json
-               FROM chat_messages
-              WHERE conversation_id = ?1",
-        )?;
-        let rows = statement.query_map(params![conversation_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?;
-        for row in rows {
-            let (content, raw_json, content_blocks_json) = row?;
-            extract_image_paths(&content, &mut paths);
-            if let Some(raw) = raw_json {
-                extract_image_paths(&raw, &mut paths);
-            }
-            extract_image_paths(&content_blocks_json, &mut paths);
-        }
-    }
-    Ok(paths)
-}
-
-/// 统计指定会话中引用的图库图片数量（去重后按索引存在性计数）。
-pub fn count_conversation_images(database_path: &Path, conversation_ids: &[String]) -> Result<i64> {
-    let connection = database::open_connection(database_path)
-        .map_err(|error| database::database_error(database_path, "open for image count", error))?;
-    let paths =
-        collect_paths_for_conversations(&connection, conversation_ids).map_err(|error| {
-            database::database_error(database_path, "scan conversation images", error)
-        })?;
-    let mut count = 0i64;
-    for path in &paths {
-        let exists: bool = connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM image_library WHERE relative_path = ?1)",
-                params![path],
-                |row| row.get(0),
-            )
-            .map_err(|error| database::database_error(database_path, "check image index", error))?;
-        if exists {
-            count += 1;
-        }
-    }
-    Ok(count)
-}
-
-/// 级联删除指定会话中引用的图库图片（物理文件 + 索引行）。
-/// 会话本身即将被删除，无需重写消息。返回删除的图片数量。
-pub fn delete_conversation_images(
+/// 只有会话删除事务可以级联图库。迁移锁先于写事务获取，持有至文件清理结束。
+pub fn delete_conversations_with_images(
     database_path: &Path,
     conversation_ids: &[String],
-) -> Result<i64> {
+    delete_memories: bool,
+    on_progress: Option<&dyn Fn(&str, usize, usize)>,
+) -> Result<()> {
+    let _guard = super::migration::mutation_guard()?;
+    conversation_images::delete(database_path, conversation_ids, delete_memories, on_progress)
+}
+
+/// 旧门面没有会话事务，不能证明删除成功。兼容旧调用但绝不单独删图。
+pub fn delete_conversation_images(database_path: &Path, conversation_ids: &[String]) -> Result<i64> {
     delete_conversation_images_with_progress(database_path, conversation_ids, None)
 }
 
-/// 同 [delete_conversation_images]，按真实处理的图片数量逐张上报进度。
 pub fn delete_conversation_images_with_progress(
-    database_path: &Path,
-    conversation_ids: &[String],
-    on_progress: Option<&dyn Fn(&str, usize, usize)>,
+    _database_path: &Path,
+    _conversation_ids: &[String],
+    _on_progress: Option<&dyn Fn(&str, usize, usize)>,
 ) -> Result<i64> {
-    let mut connection = database::open_connection(database_path).map_err(|error| {
-        database::database_error(database_path, "open for image cascade", error)
-    })?;
-    let paths =
-        collect_paths_for_conversations(&connection, conversation_ids).map_err(|error| {
-            database::database_error(database_path, "scan conversation images", error)
-        })?;
-
-    // 索引行处理与物理文件删除各算一份真实工作量。
-    let mut total = paths.len();
-    let mut done = 0usize;
-    let report = |on_progress: Option<&dyn Fn(&str, usize, usize)>,
-                  done: usize,
-                  total: usize| {
-        if let Some(sink) = on_progress {
-            sink("images", done, total);
-        }
-    };
-    report(on_progress, done, total);
-
-    let tx = connection.transaction().map_err(|error| {
-        database::database_error(database_path, "begin image cascade tx", error)
-    })?;
-
-    let mut removed_files: Vec<String> = Vec::new();
-    for path in &paths {
-        let file_name: Option<String> = tx
-            .query_row(
-                "SELECT file_name FROM image_library WHERE relative_path = ?1",
-                params![path],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|error| {
-                database::database_error(database_path, "query image record", error)
-            })?;
-        if file_name.is_some() {
-            tx.execute(
-                "DELETE FROM image_library WHERE relative_path = ?1",
-                params![path],
-            )
-            .map_err(|error| database::database_error(database_path, "delete image index", error))?;
-            removed_files.push(path.clone());
-        }
-        done += 1;
-        report(on_progress, done, total);
-    }
-
-    tx.commit()
-        .map_err(|error| database::database_error(database_path, "commit image cascade", error))?;
-
-    // 物理删除文件（失败仅产生孤儿文件，不阻断会话删除）
-    total += removed_files.len();
-    report(on_progress, done, total);
-    let root = image_library_root()?;
-    for path in &removed_files {
-        let file_path = library_file_path(&root, path);
-        if let Ok(canonical_root) = root.canonicalize() {
-            if let Ok(canonical_file) = file_path.canonicalize() {
-                if canonical_file.starts_with(&canonical_root) {
-                    let _ = fs::remove_file(&canonical_file);
-                }
-            }
-        }
-        done += 1;
-        report(on_progress, done, total);
-    }
-
-    if !removed_files.is_empty() {
-        eprintln!(
-            "[image-library] cascade deleted {} image(s) for {} conversation(s)",
-            removed_files.len(),
-            conversation_ids.len()
-        );
-    }
-    Ok(removed_files.len() as i64)
+    Ok(0)
 }
 
 /// 从消息 content（`[Tool: name#callId]\n<result JSON>` 分段格式）中移除
@@ -1142,7 +1004,7 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn strip_image_ref_removes_native_snapshot_output_and_collect_finds_it() {
+    fn strip_image_ref_removes_native_output_but_unknown_owner_is_not_counted() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -1195,8 +1057,9 @@ mod tests {
         )
         .unwrap();
 
+        // 即使快照中有该路径，旧索引缺少生成来源和归属也不得级联删除。
         let count = count_conversation_images(&db, &["c1".to_string()]).unwrap();
-        assert_eq!(count, 1);
+        assert_eq!(count, 0);
 
         drop(conn);
 

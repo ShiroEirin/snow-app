@@ -80,6 +80,15 @@
 - [ComfyUI 原生支持方案](comfyui-native-support-plan.md)：DS 实施用的图片工作流参数策略、任务家族边界与验收标准。
 - 任何产品功能变更都必须同步更新对应中英文文档、覆盖矩阵与本索引，并运行 `npm run check:docs`。
 
+## 问题记录、提案与 PR / Issues, proposals and pull requests
+
+- 问题记录：[WorkTree 未创建时的会话与回滚](issues/2026-10-27-worktree-fail-closed-and-rollback-boundary.md)、[旧格式子代理派发阻断回滚](issues/2026-11-01-rollback-unresolved-legacy-dispatch.md)、[输入法上屏时用户消息搜索面板消失](issues/2026-11-01-user-message-search-ime-dismiss.md)。
+- [上游提案草稿清单](issues/proposals/README.md) · [VCP 调研纪要（内部）](issues/proposals/RESEARCH-NOTES.md)
+  - 会话与上下文：[压缩后校验关键标识符](issues/proposals/issue-01-compaction-anchor-fidelity.md)、[会话历史串行写入](issues/proposals/issue-02-history-write-authority.md)、[压缩前剪枝与提交保护](issues/proposals/issue-03-pre-compaction-pruning.md)。
+  - 工具与运行时：[工具清单分级披露](issues/proposals/issue-04-tiered-tool-catalog.md)、[延迟返回工具结果](issues/proposals/issue-05-deferred-tool-result.md)、[统一运行生命周期](issues/proposals/issue-06-run-lifecycle.md)、[工具调用记录](issues/proposals/issue-07-tool-call-ledger.md)。
+  - 授权与检索：[参数级审批与路径归一化](issues/proposals/issue-08-param-approval.md)、[多路检索去重与扩召回](issues/proposals/issue-09-retrieval-dedupe.md)。
+- PR 说明：[用户消息搜索面板修复](pr/user-message-search-pr.md)、[问界主题](pr/wenjie-theme-pr.md)。
+
 ## 给 AI Agent 的说明
 
 本目录同时服务于 Snow App 内置的 **snow-app-docs** 技能。当你需要配置

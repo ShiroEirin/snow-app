@@ -16,6 +16,11 @@ export type DrawingLibraryRecord = {
   mimeType: string;
   prompt: string;
   createdAt: string;
+  provider?: string;
+  snapshotId?: string | null;
+  profileLabel?: string | null;
+  profileRevision?: number | null;
+  hasWorkflowSnapshot?: boolean;
 };
 
 /**

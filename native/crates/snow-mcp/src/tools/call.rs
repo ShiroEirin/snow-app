@@ -162,7 +162,12 @@ pub async fn call_mcp_tool(
     sub_agent_allowed_tools: Option<Vec<String>>,
     conversation_id: Option<String>,
     model_request_id: Option<String>,
+    workbench: bool,
 ) -> napi::Result<String> {
+    // Only the dedicated host entry can opt in. Never infer authority from args or a repaired name.
+    if workbench && (tool_full_name != "imagegen-generate" || sub_agent_allowed_tools.is_some()) {
+        return Err(Error::from_reason("Invalid ComfyUI workbench invocation"));
+    }
     // Sanitize: AI may copy "[Tool: server-tool#callId]" from conversation
     // history or leak internal XML tags into the tool name. Normalize
     // before any matching or whitelist check.
@@ -720,7 +725,9 @@ pub async fn call_mcp_tool(
         // ComfyUI 长任务（30–90s）需要可中止：注册取消令牌并把 id 交给 provider 轮询。
         let (cancel_id, _cancel_token) = register_remote_tool_execution(&on_chunk);
         args["__snowComfyCancelId"] = serde_json::json!(cancel_id);
-        let outcome = ImageGenService::new().execute_generate(&args, on_chunk).await;
+        let outcome = ImageGenService::new()
+            .execute_generate(&args, on_chunk, workbench)
+            .await;
         crate::api::cancel::unregister_tool_execution(&cancel_id);
         outcome.tool_feedback(is_sub_agent_call)?
     } else if tool_full_name == "imagegen-image-describe" {

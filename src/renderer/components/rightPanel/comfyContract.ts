@@ -1,18 +1,26 @@
 /**
  * 绘图工作台的 ComfyUI 实时契约。
  *
- * 工作台与 Agent 读**同一个入口**：`comfyui-describe` 内置工具（解析顺序、
- * paramMap、agentControls、taskContract 与 `imagegen-generate` 执行路径共用）。
- * 不再读设置页保存的 `paramsSchema` 快照 —— 快照会过期，而且 4 个模型项实际
- * 都没有快照，工作台此前只能退回「只有正面词 + 1 张参考图」的保守基线。
- *
+ * 绑定工作流使用本地完整描述，不能用 Agent 裁剪过的可写摘要替代表单契约。
+ * 仅没有文件绑定的旧模型使用原 MCP 读取方式。
  * 本模块做三件事：取契约、把契约翻译成工作台控件描述、把「提交侧的确定性
  * 规则」（缓存键 / 种子 / 工作流白名单）收成纯函数。控件可写性、范围、推荐值
  * 全部来自契约（范围已是「节点边界 ∩ agentControls」），这里不加自己的规则；
  * 纯函数部分则刻意不碰 React，便于用 `npm run check:drawing` 直接断言。
  */
 
+import { drawingJson, parseDrawingJson } from "./drawingJson.ts";
 import type { ModelCapabilities } from "./modelCapabilities";
+import type { ImageGenTaskContract } from "../sidebar/imagegenSettings/types";
+type Profile = NonNullable<ImageGenTaskContract["profile"]>;
+type Schema = Record<string, unknown> & {
+  type?: string;
+  minimum?: number;
+  maximum?: number;
+  multipleOf?: number;
+  enum?: unknown[];
+  "x-layoutStructure"?: string;
+};
 
 /** 契约里的一个语义输入（只读子集，字段与 Rust `ContractInput` 一致）。 */
 export type ComfyContractInput = {
@@ -20,40 +28,43 @@ export type ComfyContractInput = {
   valueType: string;
   exposure: string;
   exposed: boolean;
+  workbenchEditable?: boolean;
+  agentWritable?: boolean;
+  templateValue?: unknown;
+  presetValue?: unknown;
+  effectiveDefault?: unknown;
+  defaultSource?: "template" | "preset";
+  role?: string;
   resolvedFrom?: string;
   description?: string;
   recommended?: string | null;
   example?: unknown;
-  schema?: {
-    type?: string;
-    minimum?: number;
-    maximum?: number;
-    multipleOf?: number;
-    enum?: unknown[];
-    /** 结构化布局（MOSS 布局板）：只有带这个标记的输入才进布局编辑器。 */
-    "x-layoutStructure"?: string;
-    properties?: Record<string, unknown>;
-    required?: unknown[];
-  } | null;
+  schema?: Schema | null;
 };
-
-/** `comfyui-describe` 返回的契约。 */
 export type ComfyContract = {
   inputs: ComfyContractInput[];
   warnings: string[];
+  workflowHash?: string;
+  executionHash?: string;
 };
 
-/** 工作台可渲染的单个标量控件（数值输入或枚举下拉）。 */
+/** 只从可写契约推导控件。预设提供展示提示，不能扩大权限或更改参数类型。 */
 export type ComfyScalarControl = {
   name: string;
-  kind: "integer" | "number" | "enum";
-  /** basic = 参数栏；advanced = 高级参数面板。 */
+  kind:
+    "integer" | "number" | "enum" | "string" | "boolean" | "array" | "object";
+  schema: Schema;
+  label: string;
+  group?: string;
+  widget?: string;
+  source: "preset" | "template";
+  agentWritable?: boolean;
+  resolvedFrom?: string;
   exposure: "basic" | "advanced";
   min?: number;
   max?: number;
   step?: number;
   options?: string[];
-  /** 模板当前值（作为占位符展示「留空即沿用」的实际值）。 */
   templateValue?: string;
   recommended?: string;
   description?: string;
@@ -61,6 +72,11 @@ export type ComfyScalarControl = {
 
 /** 契约翻译出的工作台能力。 */
 export type ComfyWorkbenchControls = {
+  writable: ReadonlyMap<string, ComfyContractInput>;
+  /** 展示策略和写权限分开；隐藏字段不产生表单覆盖。 */
+  visible: ReadonlyMap<string, ComfyContractInput>;
+  imageSlots: number;
+  roles: string[];
   /** 能力覆盖（并入 `ModelCapabilities`，与执行侧同源）。 */
   capabilities: Partial<ModelCapabilities>;
   /** width / height 都可写：显示尺寸选择。 */
@@ -80,6 +96,7 @@ export type ComfyWorkbenchControls = {
 
 /** 布局条目：`box` 是 `[x1, y1, x2, y2]`（左上、右下），不是 `[x, y, w, h]`。 */
 export type ComfyLayoutItem = {
+  enabled?: boolean;
   label: "object" | "text" | "character";
   caption?: string;
   text?: string;
@@ -100,14 +117,36 @@ export type ComfyLayoutControl = {
   structure: string;
 };
 
-/** 布局校验失败的原因（由界面翻译，纯函数不碰 i18n）。 */
+export const MOSS_MAX_ITEMS = 16;
+export const MOSS_MIN_BOX = 8;
+
+/** 布局校验失败的原因（条目下标从零开始，由界面翻译）。 */
 export type ComfyLayoutError =
-  | { code: "empty" }
-  | { code: "badBox"; index: number }
-  | { code: "boxOrder"; index: number }
-  | { code: "boxBounds"; index: number }
-  | { code: "textRequired"; index: number }
-  | { code: "captionOrText"; index: number };
+  | {
+      code:
+        | "badLayout"
+        | "badSize"
+        | "badLayoutCaption"
+        | "mixedLayout"
+        | "empty"
+        | "noEnabled"
+        | "tooMany";
+    }
+  | {
+      code:
+        | "badItem"
+        | "badEnabled"
+        | "badLabel"
+        | "mixedItem"
+        | "badBox"
+        | "boxOrder"
+        | "boxBounds"
+        | "boxTooSmall"
+        | "captionRequired"
+        | "badText"
+        | "textRequired";
+      index: number;
+    };
 
 /** 由顶层参数或专用控件承载的语义：不进通用标量列表。 */
 const DEDICATED_SEMANTICS = new Set([
@@ -135,7 +174,7 @@ const findDescribePayload = (
   }
   if (typeof value === "string") {
     try {
-      return findDescribePayload(JSON.parse(value), depth + 1);
+      return findDescribePayload(parseDrawingJson(value), depth + 1);
     } catch {
       return null;
     }
@@ -143,6 +182,7 @@ const findDescribePayload = (
   if (!isRecord(value)) {
     return null;
   }
+  if (Array.isArray(value.inputs)) return { contract: value };
   if (isRecord(value.contract)) {
     return value;
   }
@@ -162,6 +202,12 @@ const findDescribePayload = (
 /** 解析 describe 返回文本；拿不到合法契约时返回 null（调用方退回保守基线）。 */
 export const parseComfyContract = (raw: string): ComfyContract | null => {
   const payload = findDescribePayload(raw);
+  if (
+    payload?.draftErrors ||
+    payload?.profileStale === true ||
+    payload?.ok === false
+  )
+    return null;
   const contract = payload?.contract;
   if (!isRecord(contract) || !Array.isArray(contract.inputs)) {
     return null;
@@ -176,6 +222,25 @@ export const parseComfyContract = (raw: string): ComfyContract | null => {
       valueType: typeof item.valueType === "string" ? item.valueType : "",
       exposure: typeof item.exposure === "string" ? item.exposure : "locked",
       exposed: item.exposed === true,
+      workbenchEditable:
+        item.workbenchEditable === undefined
+          ? undefined
+          : item.workbenchEditable === true,
+      agentWritable:
+        typeof item.agentWritable === "boolean"
+          ? item.agentWritable
+          : undefined,
+      role:
+        typeof item.role === "string"
+          ? item.role.trim() || undefined
+          : undefined,
+      templateValue: item.templateValue,
+      presetValue: item.presetValue,
+      effectiveDefault: item.effectiveDefault,
+      defaultSource:
+        item.defaultSource === "preset" || item.defaultSource === "template"
+          ? item.defaultSource
+          : undefined,
       resolvedFrom:
         typeof item.resolvedFrom === "string" ? item.resolvedFrom : undefined,
       description:
@@ -193,345 +258,615 @@ export const parseComfyContract = (raw: string): ComfyContract | null => {
         (warning): warning is string => typeof warning === "string",
       )
     : [];
-  return { inputs, warnings };
-};
-
-/**
- * 读取一个 (渠道, 模型) 的实时契约。
- *
- * 走 `comfyui-describe`：与 Agent 看到的是同一份推导结果。失败（ComfyUI 未启动、
- * 工作流缺失）返回 null，而不是抛错 —— 工作台照常可用，只是退回保守能力。
- */
-export const fetchComfyContract = async (
-  channelId: string,
-  model: string,
-): Promise<ComfyContract | null> => {
-  try {
-    const raw = await window.snow.callMcpTool(
-      "comfyui-describe",
-      JSON.stringify({ server: channelId, model }),
-    );
-    const parsed = parseComfyContract(raw);
-    if (!parsed) {
-      // 描述能调通但载荷解析不出 contract：把原始返回留下来，否则界面只能
-      // 显示「读不到」，真正原因（包装形状 / 报错文本）会彻底消失。
-      void window.snow.writeLog?.("WARN", {
-        module: "drawing/comfyContract",
-        function: "fetchComfyContract",
-        message: "describe returned no contract",
-        input: `${channelId} | ${model}`,
-        output:
-          typeof raw === "string"
-            ? raw.slice(0, 2000)
-            : String(raw).slice(0, 2000),
-      });
-    }
-    return parsed;
-  } catch (error) {
-    // ComfyUI 未启动 / 工具未注册 / IPC 拒绝都会走到这里。此前静默返回
-    // null，工作台只能退化成「留空沿用工作流」，用户与日志都看不到原因。
-    void window.snow.writeLog?.("WARN", {
-      module: "drawing/comfyContract",
-      function: "fetchComfyContract",
-      message: "describe call failed",
-      input: `${channelId} | ${model}`,
-      output: error instanceof Error ? error.message : String(error),
-    });
+  const execution = payload?.executionHash ?? contract.executionHash;
+  const hash = payload?.workflowHash ?? contract.workflowHash;
+  if (
+    payload?.workflowHash !== undefined &&
+    contract.workflowHash !== undefined &&
+    payload.workflowHash !== contract.workflowHash
+  )
     return null;
-  }
-};
-
-/** 可写 = 语义仍暴露且策略未锁定（与 Rust `exposed = exposure != Locked` 一致）。 */
-const isWritable = (input: ComfyContractInput | undefined): boolean =>
-  !!input && input.exposed && input.exposure !== "locked";
-
-const finiteNumber = (value: unknown): number | undefined =>
-  typeof value === "number" && Number.isFinite(value) ? value : undefined;
-
-const templateText = (value: unknown): string | undefined => {
-  if (typeof value === "string") {
-    return value;
-  }
-  if (typeof value === "number" || typeof value === "boolean") {
-    return String(value);
-  }
-  return undefined;
-};
-
-/** 把一个契约输入翻译成标量控件；结构化 / 自由文本输入返回 null（交给 Agent）。 */
-const toScalarControl = (
-  input: ComfyContractInput,
-): ComfyScalarControl | null => {
-  const schema = input.schema ?? {};
-  const exposure = input.exposure === "basic" ? "basic" : "advanced";
-  const common = {
-    name: input.name,
-    exposure,
-    templateValue: templateText(input.example),
-    recommended: input.recommended ?? undefined,
-    description: input.description,
-  } as const;
-  const options = Array.isArray(schema.enum)
-    ? schema.enum.filter((item): item is string => typeof item === "string")
-    : [];
-  if (options.length > 0) {
-    return { ...common, kind: "enum", options };
-  }
-  const type = schema.type ?? input.valueType;
-  if (type !== "integer" && type !== "number") {
-    return null;
-  }
   return {
-    ...common,
-    kind: type,
-    min: finiteNumber(schema.minimum),
-    max: finiteNumber(schema.maximum),
-    step: finiteNumber(schema.multipleOf) ?? (type === "integer" ? 1 : 0.1),
+    inputs,
+    warnings,
+    executionHash: typeof execution === "string" ? execution : undefined,
+    workflowHash: typeof hash === "string" ? hash : undefined,
   };
 };
 
-/**
- * 契约 → 工作台控件。
- *
- * 参考图上限：多个 image 槽位只有全部由 paramMap / taskContract 显式落点时
- * 才放开到槽位数；否则执行侧 `ensure_reference_roles` 只接受 1 张。
- */
+/** 无 profile 保留旧协议；新预设必须有相符的实时指纹，绝不回退为旧请求。 */
+export function workflowBinding(
+  contract: ComfyContract | null,
+  profile?: Profile,
+) {
+  const workflowHash = contract?.workflowHash;
+  if (!profile)
+    return {
+      blocked: false,
+      args: workflowHash ? { workflowHash } : {},
+    } as const;
+  if (
+    !workflowHash?.trim() ||
+    workflowHash !== profile.workflowHash ||
+    !Number.isSafeInteger(profile.revision) ||
+    profile.revision < 0
+  ) {
+    return { blocked: true, args: {} } as const;
+  }
+  return {
+    blocked: false,
+    args: { workflowHash, profileRevision: profile.revision },
+  } as const;
+}
+
+/** 显式绑定的本地工作流不能降级成 Agent 摘要，失败只允许手动刷新。 */
+export const fetchComfyContract = async (
+  channelId: string,
+  model: string,
+  binding?: {
+    workflow: string;
+    baseUrl?: string;
+    paramMap?: string;
+    agentControls?: unknown;
+    taskContract?: ImageGenTaskContract;
+  },
+): Promise<ComfyContract | null> => {
+  try {
+    const raw = binding?.workflow
+      ? await window.snow.describeComfyuiWorkflow(
+          binding.workflow,
+          binding.baseUrl,
+          binding.paramMap,
+          drawingJson(binding.agentControls),
+          drawingJson(binding.taskContract),
+        )
+      : await window.snow.callMcpTool(
+          "comfyui-describe",
+          JSON.stringify({ server: channelId, model }),
+        );
+    const parsed = parseComfyContract(raw);
+    if (parsed) return parsed;
+  } catch {
+    /* 不把原始默认值或路径记入日志。 */
+  }
+  void window.snow.writeLog?.("WARN", {
+    module: "drawing/comfyContract",
+    function: "fetchComfyContract",
+    message: "Workflow description unavailable",
+    input: `${channelId} | ${model}`,
+  });
+  return null;
+};
+
+// 后端的明确拒绝不可由本地 UI 覆盖；旧契约才从 editable / 原暴露推导。
+function isWritable(input: ComfyContractInput, profile?: Profile) {
+  const editable = profile?.ui?.[input.name]?.editable;
+  if (editable === false) return false;
+  return (
+    input.workbenchEditable ??
+    editable ??
+    (input.exposed &&
+      (input.exposure === "basic" || input.exposure === "advanced"))
+  );
+}
+const has = (obj: object | undefined, name: string) =>
+  !!obj && Object.prototype.hasOwnProperty.call(obj, name);
+const numeric = (value: unknown) =>
+  typeof value === "number" && Number.isFinite(value) ? value : undefined;
+
+export function workflowDefault(input?: ComfyContractInput, profile?: Profile) {
+  if (!input) return { source: "template" as const, value: undefined };
+  const source =
+    input.defaultSource ??
+    (input.presetValue != null || has(profile?.defaults, input.name)
+      ? "preset"
+      : "template");
+  const value =
+    input.effectiveDefault ??
+    (source === "preset"
+      ? (input.presetValue ?? profile?.defaults?.[input.name])
+      : undefined) ??
+    input.templateValue ??
+    input.schema?.default ??
+    input.example;
+  return { source, value };
+}
+
+// 混合枚举中字符串 "0" 与数字 0 不得共用同一个表单值。
+function enumToken(value: unknown, options: unknown[]): string {
+  return typeof value === "string" &&
+    value.trim() &&
+    options.every((x) => typeof x === "string" && !!x.trim())
+    ? value
+    : drawingJson(value);
+}
+function toScalarControl(
+  input: ComfyContractInput,
+  profile?: Profile,
+): ComfyScalarControl | null {
+  const ui = profile?.ui?.[input.name];
+  const schema = input.schema ?? {};
+  const options = Array.isArray(schema.enum)
+    ? schema.enum.map((value) => enumToken(value, schema.enum!))
+    : undefined;
+  const kind = options ? "enum" : (schema.type ?? input.valueType);
+  if (
+    kind !== "integer" &&
+    kind !== "number" &&
+    kind !== "boolean" &&
+    kind !== "string" &&
+    kind !== "object" &&
+    kind !== "array" &&
+    kind !== "enum"
+  )
+    return null;
+  if (kind === "enum" && !options?.length) return null;
+  const { source, value } = workflowDefault(input, profile);
+  const step = numeric(ui?.step);
+  return {
+    name: input.name,
+    kind,
+    schema,
+    options,
+    exposure: input.exposure === "basic" ? "basic" : "advanced",
+    label: ui?.label?.trim() || input.name,
+    group: ui?.group?.trim(),
+    widget: ui?.widget,
+    source,
+    agentWritable: input.agentWritable,
+    resolvedFrom: input.resolvedFrom,
+    min: numeric(schema.minimum),
+    max: numeric(schema.maximum),
+    step:
+      step && step > 0
+        ? step
+        : (numeric(schema.multipleOf) ?? (kind === "integer" ? 1 : undefined)),
+    templateValue: typeof value === "string" ? value : drawingJson(value),
+    recommended: input.recommended ?? undefined,
+    description: input.description,
+  };
+}
+
 export const deriveComfyWorkbenchControls = (
   contract: ComfyContract,
+  task?: ImageGenTaskContract,
 ): ComfyWorkbenchControls => {
-  const byName = new Map(contract.inputs.map((input) => [input.name, input]));
-  let imageSlots = 0;
-  let explicitImageSlots = true;
+  const profile = task?.profile;
+  const writable = new Map<string, ComfyContractInput>();
+  const blocked = new Set(["__proto__", "prototype", "constructor"]);
+  for (const input of contract.inputs) {
+    if (!isWritable(input, profile) || writable.has(input.name))
+      blocked.add(input.name);
+    else writable.set(input.name, input);
+  }
+  for (const name of blocked) writable.delete(name);
+  const visible = new Map(
+    [...writable].filter(([name]) => !profile?.ui?.[name]?.hidden),
+  );
+  const imageSlots = contract.inputs.filter(
+    (input) => /^image\d*$/.test(input.name) || input.valueType === "image",
+  ).length;
   const scalars: ComfyScalarControl[] = [];
   let layout: ComfyLayoutControl | null = null;
-  for (const input of contract.inputs) {
-    if (!isWritable(input)) {
+  for (const input of visible.values()) {
+    if (
+      DEDICATED_SEMANTICS.has(input.name) ||
+      /^image\d*$/.test(input.name) ||
+      input.valueType === "image"
+    )
+      continue;
+    if (input.schema?.["x-layoutStructure"] === "moss") {
+      layout ??= {
+        name: input.name,
+        structure: "moss",
+        exposure: input.exposure === "basic" ? "basic" : "advanced",
+        description: input.description,
+      };
       continue;
     }
-    if (input.name === "image" || /^image\d+$/.test(input.name)) {
-      imageSlots += 1;
-      if (input.resolvedFrom !== "paramMap") {
-        explicitImageSlots = false;
-      }
-      continue;
-    }
-    if (DEDICATED_SEMANTICS.has(input.name)) {
-      continue;
-    }
-    // 结构化输入（当前只有 MOSS 布局板）走专用编辑器，绝不塞进数值输入框。
-    const structure = input.schema?.["x-layoutStructure"];
-    if (typeof structure === "string" && structure.trim() !== "") {
-      if (!layout) {
-        layout = {
-          name: input.name,
-          exposure: input.exposure === "basic" ? "basic" : "advanced",
-          description: input.description,
-          structure: structure.trim(),
-        };
-      }
-      continue;
-    }
-    const control = toScalarControl(input);
-    if (control) {
-      scalars.push(control);
-    }
+    const control = toScalarControl(input, profile);
+    if (control) scalars.push(control);
   }
-  const maxReferenceImages =
-    imageSlots === 0 ? 0 : explicitImageSlots ? imageSlots : 1;
-  const negative = byName.get("negative");
+  // 图片按 image / image2 / ... 注入；不能跨过锁定的槽位，也不能按字典序重排。
+  const roles: string[] = [];
+  // 显式角色的张数是硬约束；不能再开放契约里额外探测到的模板图片。
+  const slotLimit = presetReferenceCount(task) || writable.size;
+  let explicit = true;
+  for (let i = 1; i <= slotLimit; i++) {
+    const key = i === 1 ? "image" : `image${i}`;
+    const slot = visible.get(key);
+    if (!slot) break;
+    const mapping = task?.inputs?.[key];
+    explicit &&=
+      !!slot.role ||
+      slot.resolvedFrom === "paramMap" ||
+      !!mapping?.nodePath?.trim();
+    if (i > 1 && !explicit) {
+      roles.length = 1;
+      break;
+    }
+    roles.push(
+      slot.role ??
+        mapping?.role ??
+        (isImageProcess(task) ? "base" : "reference"),
+    );
+  }
+  const negative = workflowDefault(visible.get("negative"), profile).value;
   return {
+    writable,
+    visible,
+    imageSlots,
+    roles,
     capabilities: {
-      supportsSeed: isWritable(byName.get("seed")),
-      supportsReference: maxReferenceImages > 0,
-      maxReferenceImages,
+      supportsSeed: visible.has("seed"),
+      supportsReference: roles.length > 0,
+      maxReferenceImages: roles.length,
     },
-    sizeWritable:
-      isWritable(byName.get("width")) && isWritable(byName.get("height")),
-    negativeWritable: isWritable(negative),
-    negativeTemplate: templateText(negative?.example) ?? "",
+    sizeWritable: visible.has("width") && visible.has("height"),
+    negativeWritable: visible.has("negative"),
+    negativeTemplate: typeof negative === "string" ? negative : "",
     scalars,
     layout,
   };
 };
 
-/**
- * 校验当前布局（与后端越界检查同一组规则，提交前先拦下）。
- *
- * `size` 是画布逻辑尺寸：给了就必须所有框都落在画布内；不给就只校验次序与
- * 必填项（后端仍会按真实画布复查）。
- */
-export const validateLayout = (
-  layout: ComfyLayout,
-  size?: { width: number; height: number } | null,
-): ComfyLayoutError | null => {
-  if (!Array.isArray(layout.items) || layout.items.length === 0) {
-    return { code: "empty" };
-  }
-  for (let index = 0; index < layout.items.length; index += 1) {
-    const item = layout.items[index];
-    const box = item?.box;
-    if (
-      !Array.isArray(box) ||
-      box.length !== 4 ||
-      !box.every((value) => Number.isInteger(value))
-    ) {
-      return { code: "badBox", index };
-    }
-    const [x1, y1, x2, y2] = box;
-    if (x1 < 0 || y1 < 0 || x1 >= x2 || y1 >= y2) {
-      return { code: "boxOrder", index };
-    }
-    if (size && (x2 > size.width || y2 > size.height)) {
-      return { code: "boxBounds", index };
-    }
-    if (item.label === "text" && !(item.text ?? "").trim()) {
-      return { code: "textRequired", index };
-    }
-    if (!(item.caption ?? "").trim() && !(item.text ?? "").trim()) {
-      return { code: "captionOrText", index };
-    }
-  }
-  return null;
-};
+type LayoutSize = { width: number; height: number };
+const hasBbox = (value: object) =>
+  has(value, "bbox") ||
+  has(value, "bbox_coord_space") ||
+  has(value, "bbox_format");
+const validDimension = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 
-/**
- * 按画布尺寸变化**等比缩放**所有框。
- *
- * 后端 `sync_layout_size` 只把 `layout.width/height` 改成新尺寸，**不缩放 box**；
- * 不缩放的话改尺寸后越界检查会直接拒绝提交。这里负责这一步，保证界面所见即所求。
- */
+function boxIssue(
+  box: unknown,
+  index: number,
+  size: LayoutSize,
+  checkMinimum: boolean,
+): ComfyLayoutError | null {
+  if (
+    !Array.isArray(box) ||
+    box.length !== 4 ||
+    !box.every(Number.isSafeInteger)
+  )
+    return { code: "badBox", index };
+  const [x1, y1, x2, y2] = box;
+  if (x1 < 0 || y1 < 0 || x1 >= x2 || y1 >= y2)
+    return { code: "boxOrder", index };
+  if (x2 > size.width || y2 > size.height) return { code: "boxBounds", index };
+  if (checkMinimum && (x2 - x1 < MOSS_MIN_BOX || y2 - y1 < MOSS_MIN_BOX))
+    return { code: "boxTooSmall", index };
+  return null;
+}
+
+/** 仅用于 MOSS。读取旧草稿只要求能安全编辑；应用和提交必须满足完整契约。 */
+function checkMossLayout(
+  layout: unknown,
+  mode: "read" | "submit",
+  size?: LayoutSize | null,
+): ComfyLayoutError | null {
+  const strict = mode === "submit";
+  if (!isRecord(layout)) return { code: "badLayout" };
+  if (hasBbox(layout) && (strict || !Array.isArray(layout.items)))
+    return { code: "mixedLayout" };
+  if (!Array.isArray(layout.items)) return { code: "badLayout" };
+  if (strict && !layout.items.length) return { code: "empty" };
+  if (strict && layout.items.length > MOSS_MAX_ITEMS)
+    return { code: "tooMany" };
+  if (layout.caption !== undefined && typeof layout.caption !== "string")
+    return { code: "badLayoutCaption" };
+  const { width, height } = layout;
+  if (
+    (width !== undefined && !validDimension(width)) ||
+    (height !== undefined && !validDimension(height)) ||
+    (size && (!validDimension(size.width) || !validDimension(size.height)))
+  )
+    return { code: "badSize" };
+  // 历史记录缺尺寸才借用画布；提交时原始坐标和当前画布都不能越界。
+  const limit = (declared: number | undefined, current?: number) =>
+    strict
+      ? Math.min(declared ?? Infinity, current ?? Infinity)
+      : (declared ?? current ?? Infinity);
+  const bounds = {
+    width: limit(width, size?.width),
+    height: limit(height, size?.height),
+  };
+  for (const [index, item] of layout.items.entries()) {
+    if (!isRecord(item)) return { code: "badItem", index };
+    if (hasBbox(item) && (strict || !Array.isArray(item.box)))
+      return { code: "mixedItem", index };
+    if (item.enabled !== undefined && typeof item.enabled !== "boolean")
+      return { code: "badEnabled", index };
+    const { label = "object", caption, text } = item;
+    if (label !== "object" && label !== "text" && label !== "character")
+      return { code: "badLabel", index };
+    const issue = boxIssue(item.box, index, bounds, strict);
+    if (issue) return issue;
+    if (
+      (strict || caption !== undefined) &&
+      (typeof caption !== "string" || (strict && !caption.trim()))
+    )
+      return { code: "captionRequired", index };
+    if (
+      strict &&
+      label === "text" &&
+      (typeof text !== "string" || !text.trim())
+    )
+      return { code: "textRequired", index };
+    if (text !== undefined && typeof text !== "string")
+      return { code: label === "text" ? "textRequired" : "badText", index };
+  }
+  if (strict && layout.items.every((item) => item.enabled === false))
+    return { code: "noEnabled" };
+  return null;
+}
+
+export const validateLayout = (layout: ComfyLayout, size?: LayoutSize | null) =>
+  checkMossLayout(layout, "submit", size);
+
+/** 后端只同步宽高。源框不合法时保留原稿供修正，不能靠放大、取整或裁切掩盖错误。 */
 export const scaleLayout = (
   layout: ComfyLayout,
-  from: { width: number; height: number },
-  to: { width: number; height: number },
+  from: LayoutSize,
+  to: LayoutSize,
 ): ComfyLayout => {
-  const safeFrom = {
-    width: from.width > 0 ? from.width : 1,
-    height: from.height > 0 ? from.height : 1,
-  };
-  const clamp = (value: number, max: number) =>
-    Math.max(0, Math.min(max, Math.round(value)));
+  if (
+    ![from.width, from.height, to.width, to.height].every(validDimension) ||
+    (layout.width !== undefined && layout.width !== from.width) ||
+    (layout.height !== undefined && layout.height !== from.height) ||
+    layout.items.some((item, index) => boxIssue(item?.box, index, from, true))
+  )
+    return layout;
   return {
+    ...layout,
     width: to.width,
     height: to.height,
-    items: layout.items.map((item) => {
+    items: layout.items.map((item): ComfyLayoutItem => {
       const [x1, y1, x2, y2] = item.box;
-      const nx1 = clamp((x1 * to.width) / safeFrom.width, to.width - 1);
-      const ny1 = clamp((y1 * to.height) / safeFrom.height, to.height - 1);
-      const nx2 = clamp((x2 * to.width) / safeFrom.width, to.width);
-      const ny2 = clamp((y2 * to.height) / safeFrom.height, to.height);
       return {
         ...item,
-        box: [nx1, ny1, Math.max(nx1 + 1, nx2), Math.max(ny1 + 1, ny2)] as [
-          number,
-          number,
-          number,
-          number,
+        box: [
+          Math.round((x1 * to.width) / from.width),
+          Math.round((y1 * to.height) / from.height),
+          Math.round((x2 * to.width) / from.width),
+          Math.round((y2 * to.height) / from.height),
         ],
       };
     }),
   };
 };
 
-/** JSON 视图 → 布局对象（非法结构一律拒绝，不做猜测式修补）。 */
-export const parseLayoutJson = (
+/** 保留旧布局的扩展字段和原文；可读不等于可提交。 */
+export function parseLayoutJson(
   text: string,
-): { layout?: ComfyLayout; error?: string } => {
+  fallbackSize?: LayoutSize,
+):
+  | { layout: ComfyLayout; error?: never }
+  | {
+      layout?: never;
+      error: ComfyLayoutError | { code: "json"; detail: string };
+    } {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(text);
+    parsed = parseDrawingJson(text);
   } catch (error) {
-    return { error: error instanceof Error ? error.message : String(error) };
+    const detail = error instanceof Error ? error.message : String(error);
+    return { error: { code: "json", detail } };
   }
-  if (!isRecord(parsed) || !Array.isArray(parsed.items)) {
-    return { error: "layout must be an object with an items array" };
-  }
-  const items: ComfyLayoutItem[] = [];
-  for (const raw of parsed.items) {
-    if (!isRecord(raw)) {
-      return { error: "each layout item must be an object" };
-    }
-    const box = raw.box;
-    if (
-      !Array.isArray(box) ||
-      box.length !== 4 ||
-      !box.every((value) => typeof value === "number")
-    ) {
-      return { error: "each layout item needs box: [x1, y1, x2, y2]" };
-    }
-    const label = raw.label;
-    if (label !== "object" && label !== "text" && label !== "character") {
-      return { error: "label must be object, text or character" };
-    }
-    items.push({
-      label,
-      caption: typeof raw.caption === "string" ? raw.caption : undefined,
-      text: typeof raw.text === "string" ? raw.text : undefined,
-      box: box as [number, number, number, number],
-    });
-  }
-  const layout: ComfyLayout = { items };
-  if (typeof parsed.width === "number") {
-    layout.width = parsed.width;
-  }
-  if (typeof parsed.height === "number") {
-    layout.height = parsed.height;
-  }
-  return { layout };
-};
+  const error = checkMossLayout(parsed, "read", fallbackSize);
+  if (error) return { error };
+  const layout = parsed as ComfyLayout;
+  return {
+    layout: {
+      ...layout,
+      items: layout.items.map((item) => ({
+        ...item,
+        label: item.label ?? "object",
+      })),
+    },
+  };
+}
 
 /** 布局校验错误 → i18n key（界面自己补 defaultValue 与 index）。 */
 export const layoutErrorI18nKey = (error: ComfyLayoutError): string =>
   `rightPanel.aiDrawing.layout.err.${error.code}`;
 
-/** 提交前把布局规整成后端 schema 要求的外形（丢弃空的可选字段）。 */
+/** 校验后只省略未定义的可选字段，保留原文、空白和扩展字段。 */
 export const normalizeLayoutForSubmit = (layout: ComfyLayout): ComfyLayout => ({
-  ...(layout.width ? { width: layout.width } : {}),
-  ...(layout.height ? { height: layout.height } : {}),
-  items: layout.items.map((item) => ({
-    label: item.label,
-    ...(item.caption?.trim() ? { caption: item.caption } : {}),
-    ...(item.text?.trim() ? { text: item.text } : {}),
-    box: item.box,
-  })),
+  ...layout,
+  items: layout.items.map(({ text, ...item }) =>
+    text === undefined ? item : { ...item, text },
+  ),
 });
 
-/** 提交给 `params` 的一个语义值（标量或结构化布局）。 */
-export type ComfyParamValue = string | number | ComfyLayout;
+export type ComfyParamValue =
+  string | number | bigint | boolean | unknown[] | Record<string, unknown>;
 
-/**
- * 校验并转换一个标量控件的输入值。
- *
- * 返回 `{ value }` 表示可提交；`{ error }` 表示越界 / 非法（提交前拦截，
- * 文案与执行侧同一组边界）；空字符串返回 `{}`（不传 = 沿用模板）。
- */
+/** 只转换表单最外层；JSON 内部不把 "false"、"0" 等字符串强转。 */
+export function matchesComfySchema(
+  value: unknown,
+  schema: Schema = {},
+): boolean {
+  if (Array.isArray(schema.enum) && !schema.enum.includes(value)) return false;
+  if (has(schema, "const") && schema.const !== value) return false;
+  if (typeof value === "bigint") {
+    if (schema.type && !["integer", "number", "enum"].includes(schema.type))
+      return false;
+    const { minimum, maximum, multipleOf, exclusiveMinimum, exclusiveMaximum } =
+      schema;
+    return (
+      value >= -(1n << 63n) &&
+      value < 1n << 64n &&
+      (minimum === undefined || value >= minimum) &&
+      (maximum === undefined || value <= maximum) &&
+      ((typeof exclusiveMinimum !== "number" &&
+        typeof exclusiveMinimum !== "bigint") ||
+        value > exclusiveMinimum) &&
+      ((typeof exclusiveMaximum !== "number" &&
+        typeof exclusiveMaximum !== "bigint") ||
+        value < exclusiveMaximum) &&
+      (multipleOf === undefined ||
+        (Number.isSafeInteger(multipleOf) &&
+          multipleOf > 0 &&
+          value % BigInt(multipleOf) === 0n))
+    );
+  }
+  if (
+    schema.type === "integer"
+      ? !Number.isSafeInteger(value)
+      : schema.type &&
+        schema.type !== "enum" &&
+        schema.type !==
+          (value === null
+            ? "null"
+            : Array.isArray(value)
+              ? "array"
+              : typeof value)
+  )
+    return false;
+  if (typeof value === "number") {
+    if (
+      !Number.isFinite(value) ||
+      (Number.isInteger(value) && !Number.isSafeInteger(value))
+    )
+      return false;
+    if (
+      (schema.minimum !== undefined && value < schema.minimum) ||
+      (schema.maximum !== undefined && value > schema.maximum)
+    )
+      return false;
+    if (
+      (typeof schema.exclusiveMinimum === "number" &&
+        value <= schema.exclusiveMinimum) ||
+      (typeof schema.exclusiveMaximum === "number" &&
+        value >= schema.exclusiveMaximum)
+    )
+      return false;
+    if (schema.multipleOf !== undefined) {
+      const q = value / schema.multipleOf;
+      if (
+        !(schema.multipleOf > 0) ||
+        !Number.isFinite(q) ||
+        Math.abs(q - Math.round(q)) > Number.EPSILON * Math.abs(q) * 2
+      )
+        return false;
+    }
+  }
+  if (typeof value === "string") {
+    const length = Array.from(value).length;
+    if (
+      length < (numeric(schema.minLength) ?? 0) ||
+      length > (numeric(schema.maxLength) ?? Infinity)
+    )
+      return false;
+    if (typeof schema.pattern === "string") {
+      try {
+        if (!new RegExp(schema.pattern, "u").test(value)) return false;
+      } catch {
+        return false;
+      }
+    }
+  }
+  if (Array.isArray(value)) {
+    if (
+      value.length < (numeric(schema.minItems) ?? 0) ||
+      value.length > (numeric(schema.maxItems) ?? Infinity)
+    )
+      return false;
+    if (
+      schema.uniqueItems &&
+      new Set(value.map((x) => drawingJson(x))).size !== value.length
+    )
+      return false;
+    return value.every((item, i) => {
+      const rule = Array.isArray(schema.items)
+        ? (schema.items[i] ?? schema.additionalItems)
+        : schema.items;
+      return (
+        rule !== false && matchesComfySchema(item, isRecord(rule) ? rule : {})
+      );
+    });
+  }
+  if (isRecord(value)) {
+    const props = isRecord(schema.properties) ? schema.properties : {};
+    if (
+      Array.isArray(schema.required) &&
+      schema.required.some((key) => typeof key !== "string" || !has(value, key))
+    )
+      return false;
+    const keys = Object.keys(value);
+    if (
+      keys.length < (numeric(schema.minProperties) ?? 0) ||
+      keys.length > (numeric(schema.maxProperties) ?? Infinity)
+    )
+      return false;
+    return keys.every((key) => {
+      const rule = has(props, key) ? props[key] : schema.additionalProperties;
+      return (
+        rule !== false &&
+        matchesComfySchema(value[key], isRecord(rule) ? rule : {})
+      );
+    });
+  }
+  return true;
+}
+
 export const coerceScalarValue = (
   control: ComfyScalarControl,
   raw: string,
-): { value?: string | number; error?: string } => {
+): { value?: ComfyParamValue; error?: string } => {
   const text = raw.trim();
-  if (text === "") {
-    return {};
+  if (!text) return {};
+  const error = `${control.name}: ${control.kind}`;
+  let value: unknown;
+  const schema = control.schema ?? {};
+  switch (control.kind) {
+    case "enum": {
+      const index = control.options?.indexOf(raw) ?? -1;
+      if (index < 0) return { error: `${control.name} 不在可选值内` };
+      value = schema.enum ? schema.enum[index] : raw;
+      break;
+    }
+    case "boolean":
+      if (text !== "true" && text !== "false") return { error };
+      value = text === "true";
+      break;
+    case "array":
+    case "object":
+      try {
+        value = parseDrawingJson(text);
+      } catch {
+        return { error };
+      }
+      if (control.kind === "array" ? !Array.isArray(value) : !isRecord(value))
+        return { error };
+      break;
+    case "string":
+      value = raw;
+      break;
+    default:
+      if (!/^-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(text))
+        return { error };
+      value = Number(text);
+      if (!Number.isSafeInteger(value) && /^-?\d+$/.test(text))
+        value = BigInt(text);
+      if (
+        control.kind === "integer" &&
+        typeof value !== "bigint" &&
+        !Number.isSafeInteger(value)
+      )
+        return { error };
   }
-  if (control.kind === "enum") {
-    return control.options?.includes(text)
-      ? { value: text }
-      : { error: `${control.name} 不在可选值内` };
-  }
-  const number = Number(text);
-  if (!Number.isFinite(number)) {
-    return { error: `${control.name} 不是数字` };
-  }
-  if (control.kind === "integer" && !Number.isInteger(number)) {
-    return { error: `${control.name} 必须是整数` };
-  }
-  if (control.min !== undefined && number < control.min) {
-    return { error: `${control.name} 不能小于 ${control.min}` };
-  }
-  if (control.max !== undefined && number > control.max) {
-    return { error: `${control.name} 不能大于 ${control.max}` };
-  }
-  return { value: number };
+  if (
+    value == null ||
+    !matchesComfySchema(value, {
+      minimum: control.min,
+      maximum: control.max,
+      ...schema,
+    })
+  )
+    return { error };
+  return { value: value as ComfyParamValue };
 };
 
 /**
@@ -577,6 +912,18 @@ export const coerceSeedValue = (
  * - 工作流模式留空 → 显式注入随机种子（见 `randomWorkflowSeed` 的说明）；
  * - 契约未就绪 → 不注入任何推测性种子，只提交用户明确填的值。
  */
+export function workflowSeedValue(raw: string): {
+  value?: number | bigint;
+  error?: string;
+} {
+  const text = raw.trim();
+  if (/^\d+$/.test(text)) {
+    const value = BigInt(text);
+    if (value > Number.MAX_SAFE_INTEGER && value < 1n << 64n) return { value };
+  }
+  return coerceSeedValue(raw);
+}
+
 export const resolveRequestSeed = (
   raw: string,
   options: {
@@ -586,25 +933,113 @@ export const resolveRequestSeed = (
     workflowDriven: boolean;
     /** 当前工作流契约是否已就绪（含 paramMap / agentControls 求交）。 */
     contractReady: boolean;
+    /** 预设留空必须沿用默认值，不能像旧工作流一样自动写随机种子。 */
+    usePresetDefault?: boolean;
   },
-): { seed?: number; error?: string } => {
+): { seed?: number | bigint; error?: string } => {
   const text = raw.trim();
   const allowed = options.supportsSeed !== false;
   if (text !== "") {
     if (!allowed) {
       return {};
     }
-    const coerced = coerceSeedValue(text);
+    const coerced =
+      options.workflowDriven && options.contractReady
+        ? workflowSeedValue(text)
+        : coerceSeedValue(text);
     if (coerced.error) {
       return { error: coerced.error };
     }
     return coerced.value === undefined ? {} : { seed: coerced.value };
   }
-  if (allowed && options.workflowDriven && options.contractReady) {
+  if (
+    allowed &&
+    options.workflowDriven &&
+    options.contractReady &&
+    !options.usePresetDefault
+  ) {
     return { seed: randomWorkflowSeed() };
   }
   return {};
 };
+
+/** 仅显式声明的图槽要求精确数量，不能用可写槽数替代（锁定后会缩短）。 */
+export function presetReferenceCount(task?: ImageGenTaskContract) {
+  return Object.keys(task?.inputs ?? {}).filter((name) =>
+    /^image\d*$/.test(name),
+  ).length;
+}
+
+export function isImageProcess(task?: ImageGenTaskContract) {
+  return task?.operation === "upscale" || task?.operation === "process";
+}
+
+export function workflowInputIssue({
+  blocked,
+  upscale,
+  promptWritable,
+  referenceCount,
+  referenceSpan = referenceCount,
+  ready,
+  task,
+  writableRoles,
+  imageSlots,
+}: {
+  imageSlots?: number;
+  blocked: boolean;
+  upscale: boolean;
+  promptWritable: boolean;
+  referenceCount: number;
+  /** 最后一个已占槽位的编号。快照是连续列表，编辑中的草稿不一定连续。 */
+  referenceSpan?: number;
+  ready: boolean;
+  task?: ImageGenTaskContract;
+  writableRoles?: readonly string[];
+}):
+  | "unavailable"
+  | "needsImage"
+  | "needsReference"
+  | "exactReferences"
+  | "referenceGap"
+  | "locked"
+  | null {
+  // 与原生 Execution::resolve 一致：旧契约显式声明的角色也不能回退到模板图。
+  const required = presetReferenceCount(task);
+  for (let i = 1; i <= required; i++) {
+    if (!has(task?.inputs, i === 1 ? "image" : `image${i}`))
+      return "unavailable";
+  }
+  const process = upscale || isImageProcess(task);
+  const needsImage =
+    process ||
+    (!!task && (imageSlots ?? writableRoles?.length ?? 0) > 0) ||
+    task?.operation === "edit" ||
+    task?.operation === "i2i";
+  if (blocked || ((needsImage || required || task?.profile) && !ready))
+    return "unavailable";
+  if (
+    writableRoles &&
+    writableRoles.length < Math.max(required, needsImage ? 1 : 0)
+  )
+    return "unavailable";
+  // 即便旧工作流只要求至少一张图，位置协议也无法表达中间缺口。
+  if (referenceSpan !== referenceCount) return "referenceGap";
+  if (required && referenceCount !== required) return "exactReferences";
+  if (needsImage && !referenceCount)
+    return upscale ? "needsImage" : "needsReference";
+  return process || promptWritable ? null : "locked";
+}
+
+/** 图库单张引用只有追加成功才可回填提示词；迟到的旧草稿回调不改动界面。 */
+export function galleryReferenceAction(result: {
+  added: number;
+  duplicate: boolean;
+  overLimit: boolean;
+}) {
+  if (result.added > 0) return "added";
+  if (result.overLimit) return "full";
+  return result.duplicate ? "duplicate" : "ignore";
+}
 
 /** 影响 ComfyUI 契约的配置切片（契约缓存键的输入）。 */
 export type ComfyContractKeyParts = {
@@ -641,7 +1076,7 @@ const firstNonBlank = (...values: Array<string | undefined>): string => {
  * 指向另一台机器上的另一套节点。
  */
 export const comfyContractCacheKey = (parts: ComfyContractKeyParts): string =>
-  JSON.stringify([
+  drawingJson([
     parts.entryKey,
     (parts.baseUrl ?? "").trim(),
     firstNonBlank(parts.itemWorkflow, parts.channelWorkflow),
@@ -677,6 +1112,7 @@ export const buildWorkflowParams = (
 } => {
   const params: Record<string, ComfyParamValue> = {};
   for (const control of controls.scalars) {
+    if (!has(values, control.name)) continue;
     const coerced = coerceScalarValue(control, values[control.name] ?? "");
     if (coerced.error) {
       return { params: {}, error: coerced.error };
@@ -685,8 +1121,8 @@ export const buildWorkflowParams = (
       params[control.name] = coerced.value;
     }
   }
-  if (controls.layout && options?.layout) {
-    const invalid = validateLayout(options.layout, options.layoutSize ?? null);
+  if (controls.layout?.structure === "moss" && options?.layout != null) {
+    const invalid = validateLayout(options.layout, options.layoutSize);
     if (invalid) {
       return { params: {}, layoutError: invalid };
     }
@@ -717,11 +1153,16 @@ export const workflowRequestAllowedKeys = (options: {
         "size",
         "negativePrompt",
         "params",
+        "workflowHash",
+        "executionHash",
+        "profileRevision",
+        "workflowChannelId",
+        "workflowProfileId",
       ]
     : ["prompt", "provider", "model", "seed", "mode"];
 
 /**
- * 取消后的清理结果（后端 `(cleanup: ...)` 文案 → 四态）。
+ * 取消后的清理结果（优先 cleanupOutcome，兼容旧版 cleanup 文案）。
  *
  * 后端只做「尽力清理」：排队中的任务能删，运行中的任务只有在引擎支持
  * `/api/jobs/{id}/cancel` 时才停得掉。界面上必须如实区分这几种情况，
@@ -730,25 +1171,158 @@ export const workflowRequestAllowedKeys = (options: {
 export type CancelCleanupOutcome =
   | "interrupted"
   | "removedFromQueue"
+  | "notSubmitted"
   | "alreadyFinished"
   | "engineStillRunning"
   | "unknown";
 
+/** 优先使用明确终态；老版本的「不在队列」并不能证明已完成。 */
 export const classifyCancelCleanup = (
   message: string,
+  outcome?: unknown,
 ): CancelCleanupOutcome => {
+  switch (outcome) {
+    case "interrupted":
+    case "removedFromQueue":
+    case "notSubmitted":
+    case "alreadyFinished":
+    case "engineStillRunning":
+    case "unknown":
+      return outcome;
+  }
   const text = message.toLowerCase();
-  if (text.includes("interrupted")) {
-    return "interrupted";
-  }
-  if (text.includes("removed from queue")) {
-    return "removedFromQueue";
-  }
-  if (text.includes("already finished") || text.includes("not in queue")) {
+  if (
+    text.includes("before submit") ||
+    text.includes("current request not submitted") ||
+    text.includes("waiting for a concurrency slot")
+  )
+    return "notSubmitted";
+  if (text.includes("engine still running")) return "engineStillRunning";
+  if (text.includes("unknown") || text.includes("not in queue"))
+    return "unknown";
+  if (text.includes("removed from queue")) return "removedFromQueue";
+  if (
+    text.includes("already finished") ||
+    text.includes("engine history confirmed completion")
+  )
     return "alreadyFinished";
-  }
-  if (text.includes("engine still running")) {
-    return "engineStillRunning";
-  }
+  if (/\binterrupted\b/.test(text) && !text.includes("not interrupted"))
+    return "interrupted";
   return "unknown";
 };
+
+/** 点击停止不是终态。显式成功/失败优先，只有缺少终态的旧回执才按清理文案推断。 */
+export function cancellationResult(
+  raw: string,
+  requested: boolean,
+): CancelCleanupOutcome | null {
+  let payload: unknown;
+  let message = raw;
+  try {
+    // 某些旧回执在 JSON 后另附内联图片标签。
+    const tag = raw.indexOf("\n@@image:");
+    payload = JSON.parse(tag < 0 ? raw : raw.slice(0, tag));
+  } catch {
+    /* 旧版异常为纯文本 */
+  }
+  if (isRecord(payload)) {
+    const status = payload.status;
+    if (
+      status === "completed" ||
+      status === "success" ||
+      status === "failed" ||
+      status === "error"
+    )
+      return null;
+    message = [payload.contentPreview, payload.message, payload.error]
+      .filter((value) => typeof value === "string")
+      .join("\n");
+    if (
+      status === "cancelled" ||
+      status === "canceled" ||
+      payload.errorCode === "cancelled"
+    )
+      return classifyCancelCleanup(message, payload.cleanupOutcome);
+    if (
+      (Array.isArray(payload.content) &&
+        payload.content.some(
+          (block) => isRecord(block) && block.type === "image",
+        )) ||
+      (Array.isArray(payload.remoteUrls) && payload.remoteUrls.length) ||
+      (typeof payload.imageCount === "number" && payload.imageCount > 0)
+    )
+      return null;
+    if (typeof payload.cleanupOutcome === "string")
+      return classifyCancelCleanup(message, payload.cleanupOutcome);
+    if (payload.errorCode || (payload.isError === true && !message))
+      return null;
+  }
+  if (!requested) return null;
+  // 未携带任何信息的回执不能证明已停止；普通异常则继续走原来的错误卡片。
+  if (
+    !message.trim() ||
+    /\b(?:cancell?ed|cleanup|not in queue)\b/i.test(message) ||
+    /^(?:aborterror:.*|aborted|unknown|interrupted\b.*)$/i.test(message.trim())
+  )
+    return classifyCancelCleanup(message);
+  // “connection interrupted/aborted” 等网络错误不是引擎中止回执。
+  const outcome = classifyCancelCleanup(message);
+  return outcome === "unknown" || outcome === "interrupted" ? null : outcome;
+}
+
+export type PromptStamp = { draftKey: string; revision: number; text: string };
+
+/** 返回值与撤销都只能写回原版本。改后又改回、输入法还未触发 input 也算新编辑。 */
+export function promptUnchanged(
+  expected: PromptStamp,
+  current: PromptStamp,
+  composing: boolean,
+) {
+  return (
+    !composing &&
+    expected.draftKey === current.draftKey &&
+    expected.revision === current.revision &&
+    expected.text === current.text
+  );
+}
+
+/** 每次优化独占一个流。取消立即屏蔽迟到回填，IPC 只请求停止该流。 */
+export function createPromptOptimizationRun(
+  abortStream: (streamId: string) => Promise<boolean>,
+) {
+  const streamId = crypto.randomUUID();
+  const controller = new AbortController();
+  controller.signal.addEventListener(
+    "abort",
+    () => {
+      void abortStream(streamId).catch(() => undefined);
+    },
+    { once: true },
+  );
+  return { streamId, controller };
+}
+
+/** 每次提交持有自己的执行 ID；取消与 ID 可任意顺序到达。abort 回执不是任务终态。 */
+export function createDrawingRun(abort: (id: string) => Promise<unknown>) {
+  let id = "";
+  let requested = false;
+  let sent = false;
+  function flush() {
+    if (!requested || !id || sent) return;
+    sent = true;
+    void abort(id).catch(() => undefined);
+  }
+  return {
+    get cancelled() {
+      return requested;
+    },
+    cancel() {
+      requested = true;
+      flush();
+    },
+    execution(value: string) {
+      id ||= value.trim();
+      flush();
+    },
+  };
+}

@@ -3,12 +3,14 @@ import {
   Check,
   ChevronDown,
   Copy,
+  FileDown,
   Image as ImageIcon,
   Images,
   RefreshCw,
   Sparkles,
   Trash2,
 } from "lucide-react";
+import { drawingText } from "./drawingWorkbenchText";
 import { useI18n } from "../../i18n";
 import type { DrawingGalleryItem, DrawingLibraryRecord } from "./drawingTypes";
 
@@ -16,6 +18,10 @@ import type { DrawingGalleryItem, DrawingLibraryRecord } from "./drawingTypes";
 export type DrawingHistoryRecord = DrawingLibraryRecord;
 
 export type DrawingHistorySectionProps = {
+  readRun: (
+    imageId: string,
+    action: "view" | "restore" | "export",
+  ) => Promise<void>;
   historyCollapsed: boolean;
   setHistoryCollapsed: (fn: (prev: boolean) => boolean) => void;
   library: DrawingLibraryRecord[];
@@ -60,6 +66,7 @@ export type DrawingHistorySectionProps = {
 };
 
 export const DrawingHistorySection = memo(function DrawingHistorySection({
+  readRun,
   historyCollapsed,
   setHistoryCollapsed,
   library,
@@ -81,7 +88,7 @@ export const DrawingHistorySection = memo(function DrawingHistorySection({
   formatTime,
   renderLibraryImage,
 }: DrawingHistorySectionProps): React.JSX.Element {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
 
   /** 最近一次复制成功的图片 id（1.5s 后还原图标）。 */
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -214,7 +221,77 @@ export const DrawingHistorySection = memo(function DrawingHistorySection({
                         index,
                       ),
                   })}
-                  <div className="ai-drawing-library-actions">
+                  {record.profileLabel && record.profileRevision != null && (
+                    <span
+                      style={{
+                        position: "absolute",
+                        top: 4,
+                        left: 4,
+                        maxWidth: "calc(100% - 8px)",
+                        boxSizing: "border-box",
+                        display: "flex",
+                        gap: 4,
+                        padding: "2px 5px",
+                        borderRadius: 4,
+                        background: "rgba(0, 0, 0, 0.75)",
+                        color: "white",
+                        fontSize: 11,
+                        whiteSpace: "nowrap",
+                        pointerEvents: "none",
+                      }}
+                    >
+                      <span
+                        style={{ overflow: "hidden", textOverflow: "ellipsis" }}
+                      >
+                        {record.profileLabel}
+                      </span>
+                      <span>v{record.profileRevision}</span>
+                    </span>
+                  )}
+                  <div
+                    className="ai-drawing-library-actions"
+                    title={
+                      record.profileLabel && record.profileRevision != null
+                        ? `${record.profileLabel} v${record.profileRevision}`
+                        : undefined
+                    }
+                  >
+                    {record.hasWorkflowSnapshot === false &&
+                    record.provider?.toLowerCase() === "comfyui" ? (
+                      <small title={drawingText(locale, "noSnapshot")}>
+                        {drawingText(locale, "imageOnly")}
+                      </small>
+                    ) : record.hasWorkflowSnapshot ||
+                      record.profileRevision != null ||
+                      record.snapshotId ||
+                      record.provider?.toLowerCase() === "comfyui" ? (
+                      <div className="drawing-run-actions">
+                        <button
+                          type="button"
+                          onClick={() => void readRun(record.id, "restore")}
+                        >
+                          {drawingText(locale, "restoreDraft")}
+                        </button>
+                        <div
+                          style={{ display: "flex", gap: 2, maxWidth: "100%" }}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => void readRun(record.id, "view")}
+                          >
+                            {drawingText(locale, "originalRun")}
+                          </button>
+                          <button
+                            type="button"
+                            title={drawingText(locale, "exportWorkflow")}
+                            aria-label={drawingText(locale, "exportWorkflow")}
+                            onClick={() => void readRun(record.id, "export")}
+                          >
+                            <FileDown size={14} aria-hidden="true" />
+                          </button>
+                        </div>
+                      </div>
+                    ) : null}
                     <button
                       type="button"
                       className="ai-drawing-img-action"

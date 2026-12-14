@@ -1539,6 +1539,9 @@ export type ImageLibraryRecord = {
   createdAt: string;
   /** 所属相册 id；null = 未分类 */
   albumId: string | null;
+  profileLabel?: string | null;
+  profileRevision?: number | null;
+  hasWorkflowSnapshot?: boolean;
   /** 媒体类型：image | video | audio */
   mediaKind?: string;
   /** 来源类型：mcp_imagegen | native_imagegen | code_interpreter | imported | chat_upload */
@@ -2317,12 +2320,6 @@ export type ConversationDeleteProgress = {
   total: number;
 };
 
-/** 会话图片级联删除的真实进度（已处理/待处理图片数）。 */
-export type ConversationImageDeleteProgress = {
-  done: number;
-  total: number;
-};
-
 export type BrowserCommand = {
   operation: string;
   argsJson: string;
@@ -2763,6 +2760,20 @@ export type NativeBridge = ImageGenerationNativeApi & {
   initializeAppStorage: () => Promise<AppStorageInfo>;
   subAgentRunCommand: (commandJson: string) => Promise<string>;
 
+  /** 仅可信工作台 IPC 使用；普通 MCP 不接受来源标志。 */
+  callComfyWorkbench: NativeBridge["callMcpTool"];
+  readComfySnapshot: (imageId: string) => Promise<string>;
+  readComfySnapshotReferences: (
+    imageId: string,
+    snapshotId: string,
+  ) => Promise<string[]>;
+  /** 路径只来自主进程的保存对话框，原始图不返回 JS。 */
+  exportComfySnapshot: (imageId: string, destination: string) => Promise<void>;
+  readComfyLayoutTemplate: (
+    channelId: string,
+    model: string,
+    workflowHash: string,
+  ) => Promise<string>;
   /** ComfyUI 原生直连：列出 ComfyUI 自己保存的画布工作流（JSON 字符串数组）。 */
   listComfyuiWorkflows: (baseUrl: string) => Promise<string>;
   /** ComfyUI 服务探测：只请求 `/system_stats`，返回连接状态（JSON 字符串）。 */
@@ -3437,16 +3448,18 @@ export type NativeBridge = ImageGenerationNativeApi & {
     title: string,
     initialText?: string,
   ) => Promise<string>;
-  /** deleteMemories=true 时把该会话（含级联子会话）保存的项目记忆一并删除；默认保留。 */
+  /** 默认保留项目记忆与图库图片；勾选删图时只清理确定归属且未共享的生成图。 */
   deleteConversation: (
     conversationId: string,
     deleteMemories?: boolean,
+    deleteImages?: boolean,
   ) => Promise<void>;
-  /** deleteMemories=true 时把这些会话（含级联子会话）保存的项目记忆一并删除；默认保留。 */
+  /** 保留旧进度回调位置，图片清理在会话提交后上报。 */
   deleteConversations: (
     conversationIds: string[],
     deleteMemories?: boolean,
     onProgress?: (progress: ConversationDeleteProgress) => void,
+    deleteImages?: boolean,
   ) => Promise<void>;
   /** 归档会话：从运行库搬移到独立的归档冷数据库（含子代理级联），置顶会话不参与归档。 */
   archiveConversations: (conversationIds: string[]) => Promise<void>;
@@ -3826,10 +3839,7 @@ export type NativeBridge = ImageGenerationNativeApi & {
     skip: number,
     limit: number,
   ) => Promise<GitLogEntry[]>;
-  getGitCommitStat: (
-    repoPath: string,
-    hash: string,
-  ) => Promise<GitCommitStat>;
+  getGitCommitStat: (repoPath: string, hash: string) => Promise<GitCommitStat>;
   getGitCommitFiles: (
     repoPath: string,
     hash: string,
@@ -4359,11 +4369,6 @@ export type NativeBridge = ImageGenerationNativeApi & {
   browserSourceMapRelease: (prefix: string) => Promise<void>;
   deleteImageLibraryImage: (id: string) => Promise<void>;
   countConversationImages: (conversationIds: string[]) => Promise<number>;
-  /** 级联删除会话引用的图库图片，onProgress 按真实处理的图片数量推送进度。 */
-  deleteConversationImages: (
-    conversationIds: string[],
-    onProgress?: (progress: ConversationImageDeleteProgress) => void,
-  ) => Promise<number>;
   /** 准备图库迁移：校验目标目录并写入迁移日志；返回待迁移图片数量（0 表示无需迁移） */
   prepareImageLibraryMigration: (targetDir: string) => Promise<number>;
   /** 复制下一批图库文件并返回迁移进度 */

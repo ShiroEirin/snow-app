@@ -185,7 +185,8 @@ pub(crate) fn parse_mask(
 
 /// 按磁盘路径读取参考图（`{ "path": ... }` 引用块形式）。
 ///
-/// 支持两种形式：
+/// 支持三种形式：
+/// - `image/` 开头的已入库生成图，由图库索引和当前根目录解析；
 /// - 绝对磁盘路径（如 `C:/Users/xx/photo.png`、`/home/xx/photo.png`）：
 ///   直接读取，用于从任意目录引用用户本地图片；
 /// - `upload/` 目录内的相对路径（相对数据库文件所在目录）：读取会话上传
@@ -206,8 +207,13 @@ fn load_reference_image_from_path(
     let file_path = if Path::new(&normalized).is_absolute() {
         // 绝对磁盘路径：用户本地任意目录的图片，直接读取
         PathBuf::from(&normalized)
+    } else if normalized.starts_with("image/") {
+        snow_storage_services::services::image_library::generated_image_path(
+            database_path,
+            &normalized,
+        )?
     } else {
-        // 相对路径：仅允许 upload/ 目录内，拒绝路径穿越（..）
+        // 其它相对路径仅允许 upload/ 目录内，拒绝路径穿越（..）
         if !normalized.starts_with("upload/") || normalized.contains("..") {
             return Err(Error::new(
                 Status::InvalidArg,
@@ -302,7 +308,12 @@ pub(crate) fn ext_for_mime(mime_type: &str) -> String {
 }
 
 /// 通过 on_chunk 向渲染进程推送一张流式预览图。
-pub(crate) fn emit_partial(on_chunk: &BashStreamCallback, index: usize, mime_type: &str, b64: &str) {
+pub(crate) fn emit_partial(
+    on_chunk: &BashStreamCallback,
+    index: usize,
+    mime_type: &str,
+    b64: &str,
+) {
     let payload = json!({
         "type": "partial_image",
         "index": index,
@@ -331,7 +342,10 @@ mod tests {
             detect_image_mime(b"\x89PNG\r\n\x1a\nrest"),
             Some("image/png")
         );
-        assert_eq!(detect_image_mime(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("image/jpeg"));
+        assert_eq!(
+            detect_image_mime(&[0xFF, 0xD8, 0xFF, 0xE0]),
+            Some("image/jpeg")
+        );
         assert_eq!(detect_image_mime(b"GIF89a...."), Some("image/gif"));
         assert_eq!(
             detect_image_mime(b"RIFF\x00\x00\x00\x00WEBPVP8 "),
