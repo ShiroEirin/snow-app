@@ -1,6 +1,6 @@
 {
   "name": "snow-app",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "Snow App The best AI Agent client in the universe",
   "desktopName": "snow-app",
   "author": {
@@ -95,6 +95,7 @@
     "electron": "^37.10.3",
     "electron-builder": "^26.18.1",
     "electron-vite": "^4.0.0",
+    "esbuild": "^0.28.2",
     "prettier": "^3.9.6",
     "typescript": "^5.9.2",
     "vite": "^7.3.5"

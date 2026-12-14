@@ -1494,6 +1494,7 @@ export type ChatMessageRecord = {
   model: string;
   responseId: string;
   checkpointId: string;
+  contentBlocksJson: string;
   toolCallsJson: string;
   /** 按工具调用 id 索引的纠错状态 JSON（`{}` 表示没有纠错记录），用于
    *  重启后重建纠错树。 */
@@ -1538,6 +1539,16 @@ export type ImageLibraryRecord = {
   createdAt: string;
   /** 所属相册 id；null = 未分类 */
   albumId: string | null;
+  /** 媒体类型：image | video | audio */
+  mediaKind?: string;
+  /** 来源类型：mcp_imagegen | native_imagegen | code_interpreter | imported | chat_upload */
+  sourceKind?: string;
+  /** 音视频时长（毫秒） */
+  durationMs?: number | null;
+  /** 视频封面图相对路径 */
+  posterPath?: string | null;
+  /** 关联会话 id */
+  conversationId?: string | null;
 };
 
 /** 图库相册记录 */
@@ -1556,6 +1567,12 @@ export type ImageLibraryMigrationProgress = {
   copied: number;
   total: number;
   done: boolean;
+};
+
+/** 历史原生生图 base64 迁移结果 */
+export type LegacyNativeImageMigrationResult = {
+  migratedImages: number;
+  updatedMessages: number;
 };
 
 /** 可迁移的存储位置种类：checkpoint（检查点）| upload（上传图片） */
@@ -2030,6 +2047,8 @@ export type ResponsesApiRequest = {
   allowedToolsJson?: string;
   /** 会话级插件激活集合（`@@plugin` chip 的插件 id，JSON 数组）。 */
   pluginToolIdsJson?: string;
+  /** Per-request Responses native tools override JSON. */
+  responsesNativeToolsJson?: string;
 };
 
 export type TokenUsage = {
@@ -2057,6 +2076,8 @@ export type ResponsesApiResult = {
   failureReason?: string | null;
   /** 失败终态分类（仅 `status=error` 时存在）。 */
   failureKind?: ResponseFailureKind | (string & {}) | null;
+  /** Serialized `NativeToolEventsSnapshot` JSON for this turn (if any). */
+  nativeToolEventsJson?: string | null;
 };
 
 export type ManualToolExchangeRequest = {
@@ -2095,6 +2116,8 @@ export type ResponsesApiStreamChunk = {
   ttftMs: number;
   /** External-vision textify progress event (JSON string). See preload types. */
   visionStatus?: string;
+  /** Serialized `NativeToolEventsSnapshot` JSON emitted during streaming. */
+  nativeToolEventsJson?: string | null;
 };
 
 export type McpToolDefinition = {
@@ -2470,11 +2493,11 @@ export type GitLogEntry = {
   body?: string | null;
   refs: string;
   parents: string[];
-  /** 本次提交新增的行数（来自 git log --shortstat）。 */
+  /** 本次提交新增的行数（悬停时按需查询；首屏 log 不带 --shortstat，未查询前为 0）。 */
   additions: number;
-  /** 本次提交删除的行数（来自 git log --shortstat）。 */
+  /** 本次提交删除的行数（悬停时按需查询）。 */
   deletions: number;
-  /** 本次提交改动的文件数（来自 git log --shortstat）。 */
+  /** 本次提交改动的文件数（悬停时按需查询）。 */
   filesChanged: number;
   /** 是否已推送到远端：被任一远端跟踪分支（refs/remotes/*）包含。 */
   pushed: boolean;
@@ -2484,6 +2507,13 @@ export type GitLogEntry = {
 export type GitCommitFile = {
   path: string;
   status: string;
+};
+
+/** 单个提交的改动统计（悬停提交卡片时按需查询）。 */
+export type GitCommitStat = {
+  filesChanged: number;
+  additions: number;
+  deletions: number;
 };
 
 export type GitRepoInfo = {
@@ -3796,6 +3826,10 @@ export type NativeBridge = ImageGenerationNativeApi & {
     skip: number,
     limit: number,
   ) => Promise<GitLogEntry[]>;
+  getGitCommitStat: (
+    repoPath: string,
+    hash: string,
+  ) => Promise<GitCommitStat>;
   getGitCommitFiles: (
     repoPath: string,
     hash: string,
@@ -4275,8 +4309,10 @@ export type NativeBridge = ImageGenerationNativeApi & {
   ) => Promise<ImageAlbumRecord>;
   /** 相册拖拽排序：按给定顺序持久化 sort_order */
   reorderImageAlbums: (orderedIds: string[]) => Promise<void>;
-  /** 手动导入图片文件（复制进图库目录并写入索引），返回成功导入的记录 */
+  /** 手动导入媒体文件（复制进媒体库目录并写入索引），返回成功导入的记录 */
   importImageFiles: (filePaths: string[]) => Promise<ImageLibraryRecord[]>;
+  /** 扫描旧消息中 snow_native_tool_snapshot 的内嵌 base64 图片并落盘写入媒体库 */
+  migrateLegacyNativeImages: () => Promise<LegacyNativeImageMigrationResult>;
   readImageLibraryFile: (relativePath: string) => Promise<string | null>;
   /** HTML 渲染器：规范化并写入内容寻址预览缓存（已存在则跳过）。 */
   materializeHtmlPreview: (

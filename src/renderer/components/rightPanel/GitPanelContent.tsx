@@ -108,6 +108,29 @@ export function GitPanelContent({
 
   const repoPath = selectedRepoPath;
 
+  // 空仓库时的本地初始化入口：远程工作区没有本地 git，不展示该操作。
+  const [initRepoPending, setInitRepoPending] = useState(false);
+  const [initRepoError, setInitRepoError] = useState<string | null>(null);
+  const canInitRepo = !!workspacePath && !workspacePath.startsWith("ssh://");
+
+  const handleInitRepository = async (): Promise<void> => {
+    if (!workspacePath || initRepoPending) return;
+    setInitRepoPending(true);
+    setInitRepoError(null);
+    try {
+      await window.snow.initWorkspaceGitRepository(workspacePath);
+    } catch (error) {
+      setInitRepoError(
+        error instanceof Error ? error.message : t("git.initRepositoryFailed"),
+      );
+      setInitRepoPending(false);
+      return;
+    }
+    // 初始化成功后重新扫描，仓库被找到即自动切到正常面板。
+    await refreshRepos();
+    setInitRepoPending(false);
+  };
+
   // Git 状态摘要按身份记录：仓库切换后保留旧摘要直到新仓库回报，期间面板
   // 靠 onStatusLoadStateChange 的 pending 加切换遮罩，而不是清空成加载提示。
   const dataIdentity = `${identity}|${repoPath ?? ""}`;
@@ -127,6 +150,30 @@ export function GitPanelContent({
   const [statusPending, setStatusPending] = useState(false);
   const isProjectSwitching =
     repoPath != null && (statusPending || phase === "scanning");
+
+  // 变更/暂存区的状态查询是否收尾：按身份记录，切换仓库后立即回到未收尾。
+  // 提交图据此延后首屏 git log，让上方的变更区先独占磁盘、先出结果。
+  const [statusSettledRecord, setStatusSettledRecord] = useState<{
+    identity: string;
+    settled: boolean;
+  }>({ identity: dataIdentity, settled: false });
+  const handleStatusSettledChange = useCallback(
+    (settled: boolean): void => {
+      // 只认「已收尾」，且同一仓库一旦放行就不再撤销：status 会被文件 watcher
+      // 与远程轮询反复刷新（每次 isLoading 短暂为 true），若跟着抖动，提交图
+      // 会被反复清空重载，滚动位置、分页与选中提交都会丢。
+      if (!settled) return;
+      setStatusSettledRecord((prev) =>
+        prev.identity === dataIdentity && prev.settled
+          ? prev
+          : { identity: dataIdentity, settled: true },
+      );
+    },
+    [dataIdentity],
+  );
+  const graphEnabled =
+    statusSettledRecord.identity === dataIdentity &&
+    statusSettledRecord.settled;
 
   // 变更明细与提交图只在 Git tab 首次可见后挂载：工作区切换时若面板不可见，
   // 新仓库的明细推迟到用户打开面板再加载；已挂载后隐藏只暂停刷新，保留状态。
@@ -336,13 +383,33 @@ export function GitPanelContent({
           <div className="git-control">
             <div className="git-control-state">
               <span>{t("git.noReposFound")}</span>
-              <button
-                type="button"
-                className="git-control-state-btn"
-                onClick={() => void refreshRepos()}
-              >
-                {t("git.retry", { defaultValue: "Retry" })}
-              </button>
+              {initRepoError ? (
+                <span className="git-control-state-error" title={initRepoError}>
+                  {initRepoError}
+                </span>
+              ) : null}
+              <div className="git-control-state-actions">
+                {canInitRepo ? (
+                  <button
+                    type="button"
+                    className="git-control-state-btn is-primary"
+                    disabled={initRepoPending}
+                    onClick={() => void handleInitRepository()}
+                  >
+                    {initRepoPending
+                      ? t("git.initializingRepository")
+                      : t("git.initRepository")}
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  className="git-control-state-btn"
+                  disabled={initRepoPending}
+                  onClick={() => void refreshRepos()}
+                >
+                  {t("git.retry", { defaultValue: "Retry" })}
+                </button>
+              </div>
             </div>
           </div>
         ) : (
@@ -355,6 +422,7 @@ export function GitPanelContent({
             onFileSelect={handleFileSelect}
             onStatusSummaryChange={handleStatusSummaryChange}
             onStatusLoadStateChange={setStatusPending}
+            onStatusSettledChange={handleStatusSettledChange}
             onOpenFile={onOpenFile}
             onOpenTerminal={onOpenTerminal}
             onRediscoverRepos={refreshRepos}
@@ -408,6 +476,7 @@ export function GitPanelContent({
             repoPath={repoPath}
             directoryId={activeDirectory?.directoryId}
             branch={gitStatus?.currentBranch ?? null}
+            enabled={graphEnabled}
             onOpenInTab={onOpenInTab}
           />
         ) : (
