@@ -237,8 +237,6 @@ const PERSON_OPTIONS = [
   { value: "allow_adult", labelKey: "rightPanel.aiDrawing.personAllowAdult" },
 ];
 
-const HISTORY_PAGE_SIZE = 20;
-
 /**
  * 参考图数量兜底上限（未识别模型时使用；实际上限按模型能力
  * capabilities.maxReferenceImages 动态适配：gemini 3 系 14 / 2.5 系 3、
@@ -673,6 +671,9 @@ export function DrawingPanelContent({
   const [inputFidelity, setInputFidelity] = useState(
     persisted.inputFidelity ?? "",
   );
+  const [complexity, setComplexity] = useState("");
+  const [frameCount, setFrameCount] = useState(9);
+  const [frameDurationMs, setFrameDurationMs] = useState(200);
   const [thinkingLevel, setThinkingLevel] = useState(
     persisted.thinkingLevel ?? "",
   );
@@ -952,7 +953,6 @@ export function DrawingPanelContent({
 
   // 图库历史（存储的生成图片索引）
   const [library, setLibrary] = useState<DrawingLibraryRecord[]>([]);
-  const [visibleCount, setVisibleCount] = useState(HISTORY_PAGE_SIZE);
   /** 图库历史是否折叠（仅标题行；瞬态不持久化）。 */
   const [historyCollapsed, setHistoryCollapsed] = useState(false);
   /** 图库历史搜索词（按提示词过滤）。 */
@@ -1498,7 +1498,12 @@ export function DrawingPanelContent({
       args.n = count;
     }
     // 高级参数（OpenAI 系）：按模型能力逐项裁剪
-    if (capabilities?.supportsOutputFormat !== false && outputFormat) {
+    if (
+      capabilities?.supportsOutputFormat !== false &&
+      outputFormat &&
+      (outputFormat !== "gif" || capabilities?.supportsGif) &&
+      (outputFormat !== "svg" || capabilities?.supportsSvg)
+    ) {
       args.outputFormat = outputFormat;
     }
     if (capabilities?.supportsCompression !== false && outputCompression) {
@@ -1509,6 +1514,13 @@ export function DrawingPanelContent({
     }
     if (capabilities?.supportsFidelity !== false && inputFidelity) {
       args.inputFidelity = inputFidelity;
+    }
+    if (capabilities?.supportsComplexity && complexity) {
+      args.complexity = complexity;
+    }
+    if (args.outputFormat === "gif") {
+      args.frameCount = frameCount;
+      args.frameDurationMs = frameDurationMs;
     }
     // 高级参数（Gemini 系）
     if (thinkingLevel) {
@@ -1748,6 +1760,11 @@ export function DrawingPanelContent({
     outputCompression,
     background,
     inputFidelity,
+    complexity,
+    frameCount,
+    frameDurationMs,
+    ratio,
+    resolution,
     thinkingLevel,
     webSearch,
     imageSearch,
@@ -2069,6 +2086,9 @@ export function DrawingPanelContent({
             mimeType: record.mimeType,
             prompt: record.prompt,
             createdAt: record.createdAt,
+            width: record.width,
+            height: record.height,
+            model: record.model,
             provider: record.provider,
             snapshotId:
               "snapshotId" in record && typeof record.snapshotId === "string"
@@ -2124,13 +2144,6 @@ export function DrawingPanelContent({
     );
   }, [library, historyQuery]);
 
-  const visibleLibrary = filteredLibrary.slice(0, visibleCount);
-  const hasMoreLibrary = visibleCount < filteredLibrary.length;
-
-  const handleLoadMore = useCallback((): void => {
-    setVisibleCount((count) => count + HISTORY_PAGE_SIZE);
-  }, []);
-
   /** 点击删除：弹出确认框（避免误删，交互明确）。 */
   const handleDelete = useCallback(
     (record: Pick<DrawingLibraryRecord, "id" | "relativePath">): void => {
@@ -2175,6 +2188,13 @@ export function DrawingPanelContent({
     [loadLibrary, t, setRefImages, isComfyEntry],
   );
 
+  // 画廊、灯箱与跨面板引用使用同一条件；查看器的编辑能力不能替代工作流槽位。
+  const canUseAsReference =
+    !!selectedEntry &&
+    capabilities?.supportsReference === true &&
+    maxRefLimit > 0 &&
+    (!isComfyEntry || (!!comfyControls && !workflow.comfyContractLoading));
+
   /** 以图库历史图为参考（图生图）：追加到参考图列表并回填提示词。 */
   const handleUseAsReference = useCallback(
     (
@@ -2183,6 +2203,13 @@ export function DrawingPanelContent({
         "relativePath" | "mimeType" | "prompt"
       >,
     ) => {
+      if (!canUseAsReference) {
+        setImportNotice({
+          kind: "error",
+          text: t("rightPanel.aiDrawing.modelUnsupportedRef"),
+        });
+        return;
+      }
       const action = galleryReferenceAction(
         appendRefImages([
           { path: record.relativePath, mimeType: record.mimeType },
@@ -2207,7 +2234,15 @@ export function DrawingPanelContent({
         setPrompt(record.prompt);
       }
     },
-    [appendRefImages, locale, t, promptWritable, promptOptional, setPrompt],
+    [
+      canUseAsReference,
+      appendRefImages,
+      locale,
+      t,
+      promptWritable,
+      promptOptional,
+      setPrompt,
+    ],
   );
 
   // 订阅会立即消费懒挂载前的队列，等目标草稿和工作流槽位解析完再接收。
@@ -3081,6 +3116,7 @@ export function DrawingPanelContent({
             <WorkflowSize workflow={workflow} />
           ) : (
             <DrawingSizeControl
+              isActive={isActive}
               sizeRatioOptions={sizeRatioOptions}
               sizeTierOptions={sizeTierOptions}
               qualityOptions={qualityOptions}
@@ -3277,6 +3313,9 @@ export function DrawingPanelContent({
                           value: "jpeg",
                           label: t("rightPanel.aiDrawing.formatJpeg"),
                         },
+                        ...(capabilities?.supportsSvg
+                          ? [{ value: "svg", label: "SVG" }]
+                          : []),
                       ]}
                       onChange={setOutputFormat}
                       portal
@@ -3311,10 +3350,18 @@ export function DrawingPanelContent({
                     </span>
                     <CustomSelect
                       value={outputFormat}
-                      options={OPENAI_FORMAT_OPTIONS.map((option) => ({
-                        value: option.value,
-                        label: t(option.labelKey),
-                      }))}
+                      options={[
+                        ...OPENAI_FORMAT_OPTIONS.map((option) => ({
+                          value: option.value,
+                          label: t(option.labelKey),
+                        })),
+                        ...(capabilities?.supportsSvg
+                          ? [{ value: "svg", label: "SVG" }]
+                          : []),
+                        ...(capabilities?.supportsGif
+                          ? [{ value: "gif", label: "GIF" }]
+                          : []),
+                      ]}
                       onChange={setOutputFormat}
                       portal
                     />
@@ -3372,6 +3419,60 @@ export function DrawingPanelContent({
                       portal
                     />
                   </label>
+                ) : null}
+                {capabilities?.supportsComplexity ? (
+                  <label className="ai-drawing-param">
+                    <span className="ai-drawing-param-label">Complexity</span>
+                    <CustomSelect
+                      value={complexity}
+                      options={[
+                        { value: "", label: t("rightPanel.aiDrawing.qualityDefault") },
+                        { value: "low", label: t("rightPanel.aiDrawing.qualityLow") },
+                        { value: "medium", label: t("rightPanel.aiDrawing.qualityMedium") },
+                        { value: "high", label: t("rightPanel.aiDrawing.qualityHigh") },
+                      ]}
+                      onChange={setComplexity}
+                      portal
+                    />
+                  </label>
+                ) : null}
+                {capabilities?.supportsGif && outputFormat === "gif" ? (
+                  <>
+                    <label className="ai-drawing-param">
+                      <span className="ai-drawing-param-label">Frames (2-16)</span>
+                      <input
+                        type="number"
+                        min={2}
+                        max={16}
+                        value={frameCount}
+                        onChange={(e) =>
+                          setFrameCount(
+                            Math.min(16, Math.max(2, Number(e.target.value) || 9)),
+                          )
+                        }
+                        className="ai-drawing-seed-input"
+                      />
+                    </label>
+                    <label className="ai-drawing-param">
+                      <span className="ai-drawing-param-label">Frame ms</span>
+                      <input
+                        type="number"
+                        min={20}
+                        max={2000}
+                        step={20}
+                        value={frameDurationMs}
+                        onChange={(e) =>
+                          setFrameDurationMs(
+                            Math.min(
+                              2000,
+                              Math.max(20, Number(e.target.value) || 200),
+                            ),
+                          )
+                        }
+                        className="ai-drawing-seed-input"
+                      />
+                    </label>
+                  </>
                 ) : null}
               </>
             )}
@@ -3494,8 +3595,10 @@ export function DrawingPanelContent({
           </div>
         )}
 
-        {/* 本次生成结果（画布区：占据剩余空间，支持先渲染卡片形状再动态模拟渲染） */}
-        <div className="ai-drawing-section ai-drawing-canvas">
+        {/* 本次生成结果（画布区：空闲时自动收起，将主空间让给图库历史） */}
+        <div
+          className={`ai-drawing-section ai-drawing-canvas${showEmptyHint ? " ai-drawing-canvas--compact" : ""}`}
+        >
           {/* 参考图缩略图条：常驻画布区顶部（图生图入口 / 引用号 / 放大 / 移除） */}
           <DrawingRefStrip
             refImages={refImages}
@@ -3575,12 +3678,10 @@ export function DrawingPanelContent({
           setHistoryCollapsed={setHistoryCollapsed}
           library={library}
           filteredLibrary={filteredLibrary}
-          visibleLibrary={visibleLibrary}
+          canUseAsReference={canUseAsReference}
           historyQuery={historyQuery}
           setHistoryQuery={setHistoryQuery}
           loadLibrary={loadLibrary}
-          hasMoreLibrary={hasMoreLibrary}
-          handleLoadMore={handleLoadMore}
           handleUseAsReference={handleUseAsReference}
           onCopyImage={handleCopyHistoryImage}
           handleDelete={handleDelete}
@@ -3619,6 +3720,7 @@ export function DrawingPanelContent({
         lightboxStep={lightboxStep}
         saving={saving}
         handleSaveOne={handleSaveOne}
+        canUseAsReference={canUseAsReference}
         handleUseAsReference={handleUseAsReference}
         formatTime={formatTime}
         renderLibraryImage={({ path, src, alt }) => (

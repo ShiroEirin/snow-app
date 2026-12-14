@@ -30,8 +30,6 @@ pub mod sphere_layout;
 pub mod storage_exports;
 pub mod table;
 pub mod terminal;
-pub mod team_exports;
-pub mod team_service;
 pub mod updater;
 pub mod window_frame;
 
@@ -87,4 +85,3 @@ pub use snow_api::codebase_state_port;
 pub use snow_hooks as hooks;
 pub use snow_plugin::{community as plugin_community, market as plugin_market, ws as plugin_ws};
 pub use snow_remote as remote_control;
-pub use snow_team as team;
