@@ -1019,6 +1019,16 @@ export const en = {
   "chat.oauthQuota.window.shared": "Shared quota",
   "chat.oauthQuota.window.window": "Window",
   "chat.oauthQuota.window.other": "Other",
+  "chat.oauthQuota.balanceTitle": "Account balance",
+  "chat.oauthQuota.refreshBalance": "Check balance",
+  "chat.oauthQuota.expandBalance": "Expand balance",
+  "chat.oauthQuota.collapseBalance": "Collapse balance",
+  "chat.oauthQuota.emptyBalance": "No balance data available",
+  "chat.oauthQuota.failedBalance": "Balance check failed: {{value}}",
+  "chat.oauthQuota.balanceTotal": "Total balance",
+  "chat.oauthQuota.balanceToppedUp": "Top-up balance",
+  "chat.oauthQuota.balanceGranted": "Granted balance",
+  "chat.oauthQuota.balanceUnavailable": "Balance unavailable for API calls",
   "chat.manualModel": "Enter model manually",
   "chat.manualModelPlaceholder": "e.g. gpt-4.1",
   "chat.noModelsFound": "No models found",
@@ -2435,6 +2445,11 @@ export const en = {
   "sidebar.shortcutGuide": "Keyboard shortcuts",
   "sidebar.untitledChat": "Untitled",
   "sidebar.chatMessagesCount": "{{count}} message(s)",
+  "sidebar.forkPointFrom": "Forked from message {{count}}",
+  "sidebar.forkOriginDeleted": "Original conversation deleted",
+  "sidebar.forkBranch": "Branch conversation",
+  "sidebar.forkedAt": "Forked {{time}}",
+  "sidebar.forkBranchesCount": "{{count}} branch conversation(s)",
   "sidebar.loadChatsError": "Failed to load chats",
   "sidebar.noActiveDirectory": "No active directory",
   "settings.title": "Settings",
@@ -2734,8 +2749,16 @@ export const en = {
   "settings.imageLibraryModelAll": "All models",
   "settings.imageLibraryEmpty":
     "No images yet — generated images will appear here automatically",
+  "settings.imageLibraryEmptyAll":
+    "No media yet — generated or imported files will appear here automatically",
+  "settings.imageLibraryEmptyVideo":
+    "No videos yet — generated videos will appear here automatically",
+  "settings.imageLibraryEmptyAudio":
+    "No audio yet — generated audio will appear here automatically",
   "settings.imageLibraryDragImportHint":
     "You can also drop local images onto this page to import them into the gallery",
+  "settings.imageLibraryDragImportHintMedia":
+    "You can also drop local media files onto this page to import them",
   "settings.imageLibraryMoreActions": "More actions",
   "settings.imageLibraryDelete": "Delete",
   "settings.imageLibraryDeleteTitle": "Delete image",
@@ -2782,6 +2805,9 @@ export const en = {
   "settings.imageLibraryDetailsCollapse": "Collapse details",
   "settings.imageLibraryDetailsExpand": "Expand details",
   "settings.imageLibraryEmptyFiltered": "No matching images found",
+  "settings.imageLibraryEmptyFilteredAll": "No matching media found",
+  "settings.imageLibraryEmptyFilteredVideo": "No matching videos found",
+  "settings.imageLibraryEmptyFilteredAudio": "No matching audio found",
   "settings.imageLibraryEmptyFilteredHint":
     "Try adjusting your search or filters",
   "settings.imageLibraryClearFilters": "Clear filters",
@@ -8562,6 +8588,11 @@ export const en = {
   "projectTabs.openLibrary": "Open project library",
   "projectTabs.shortcutHint": "Ctrl+1-9 jump · Ctrl+Tab switch · Ctrl+W close",
   "projectTabs.closeLast": "Keep at least one work tab",
+  "projectTabs.closeOthers": "Close other tabs",
+  "projectTabs.closeToRight": "Close tabs to the right",
+  "projectTabs.closeToLeft": "Close tabs to the left",
+  "projectTabs.closeAll": "Close all tabs",
+  "projectTabs.contextMenu": "Project tab actions",
   "projectLibrary.title": "All projects",
   "projectLibrary.subtitle":
     "Manage every project, collection, tag and archive",

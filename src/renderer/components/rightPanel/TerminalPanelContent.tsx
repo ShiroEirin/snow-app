@@ -457,7 +457,6 @@ export const TerminalPanelContent = ({
     });
     term.loadAddon(webLinks);
 
-    // 缩放控制器：滚轮距离先累积、再按帧推进字号（逐帧一档，避免整屏跳变）。
     const fontZoom = createTerminalFontZoom(
       () => fontSizeRef.current,
       applyTerminalFontSize,
@@ -666,11 +665,16 @@ export const TerminalPanelContent = ({
           }
         });
 
-        // PTY resize 尾沿防抖:面板宽度过渡动画 / 拖拽分割条期间 fit 每帧
-        // 触发,连续 resize 会令 ConPTY 每次都全屏重绘,重绘与正在输出的
-        // 内容交错造成行重叠;只在尺寸停止变化后发送最终值。
-        term.onResize(({ cols, rows }) => {
-          if (exited || !ptyIdRef.current) {
+        const syncPtySize = () => {
+          if (!disposed && !exited && ptyIdRef.current === id) {
+            void window.snow.ptyResize(id, term.cols, term.rows);
+          }
+        };
+        // 仅 ConPTY 需要防抖，避免拖动期间反复全屏重绘。
+        const isWindows = /^win/i.test(navigator.platform);
+        term.onResize(() => {
+          if (!isWindows) {
+            syncPtySize();
             return;
           }
           if (ptyResizeTimerRef.current) {
@@ -678,11 +682,13 @@ export const TerminalPanelContent = ({
           }
           ptyResizeTimerRef.current = setTimeout(() => {
             ptyResizeTimerRef.current = null;
-            if (!disposed && !exited && ptyIdRef.current === id) {
-              void window.snow.ptyResize(id, cols, rows);
-            }
+            syncPtySize();
           }, 120);
         });
+        // 接管旧会话，或创建期间 fit 已改变行列数。
+        if (attachedPtyId || term.cols !== cols || term.rows !== rows) {
+          syncPtySize();
+        }
 
         term.onTitleChange((title) => {
           if (!disposed && onTitleChange) {
