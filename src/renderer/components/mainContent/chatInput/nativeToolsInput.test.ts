@@ -7,7 +7,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import ts from "typescript";
 
 const STUB_EXPORTS: Record<string, string> = {
-  i18n: `export const getActiveLocale = () => "en";`,
+  i18n: `
+    export const getActiveLocale = () => "en";
+    export const tGlobal = (_, options) => options.defaultValue;
+  `,
   fileIconHtml: `
     export const getFileTypeIconHtml = (name) => '<svg data-icon="' + name + '"></svg>';
     export const getCommitIconHtml = () => "<svg></svg>";
@@ -22,6 +25,7 @@ const STUB_EXPORTS: Record<string, string> = {
   `,
   thinkingIcons: `
     const Icon = () => null;
+    export const ThinkingPersistentIcon = Icon;
     export const ThinkingHighIcon = Icon;
     export const ThinkingLowIcon = Icon;
     export const ThinkingMaxIcon = Icon;
@@ -113,6 +117,30 @@ const apiSettingsUtils = await import(
 const autoSendOptions = await import("./autoSendOptions.ts");
 const configThinking = await import("./configThinking.ts");
 const fileTagUtils = await import("./fileTagUtils.ts");
+
+for (const [type, encode] of [
+  ["quote", fileTagUtils.encodeQuoteTag],
+  ["text-snippet", fileTagUtils.encodeTextSnippetTag],
+] as const) {
+  test(`${type} keeps diff markers and literal tags inside one chip`, () => {
+    const content = '中文\r\n@@ -1 +1 @@\n"@@image:example@@" \\u0040 @@@';
+    const tag = { content, summary: "摘要@@结束", charCount: content.length };
+    const chip = encode(tag);
+    const payload = chip.slice(`@@${type}:`.length, -2);
+    assert.ok(!payload.includes("@@"));
+    assert.deepEqual(JSON.parse(payload), tag);
+    assert.deepEqual(fileTagUtils.parseContentSegments(chip), [{ type, tag }]);
+    const draft = `before${chip}${chip}after`;
+    assert.deepEqual(fileTagUtils.splitDraftText(draft), {
+      text: "beforeafter",
+      chips: [chip, chip],
+    });
+    assert.equal(
+      fileTagUtils.replaceDraftText(draft, "new"),
+      `new\n${chip}\n${chip}`,
+    );
+  });
+}
 
 test("apiSettingsUtils serializes and deserializes responsesNativeTools and anthropicWebSearch", () => {
   const empty = apiSettingsUtils.emptyApiConfigForm(1, true);

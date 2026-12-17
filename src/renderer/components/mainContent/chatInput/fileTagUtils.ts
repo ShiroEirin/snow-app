@@ -431,16 +431,16 @@ export const encodeChangeTag = (tag: ChangeTag): string =>
     status: tag.status,
   })}@@`;
 
-/**
- * 将粘贴的大段文本编码为 text-snippet 标签。
- * 使用 JSON 序列化内容，避免 @@ 终止符被破坏。
- */
+// 前端和 Rust 均以首个 @@ 结束标签。只转义 JSON 内的分隔符，解析后还原原文。
+const encodeQuotedPayload = ({
+  content,
+  summary,
+  charCount,
+}: TextSnippetTag | QuoteTag): string =>
+  JSON.stringify({ content, summary, charCount }).replaceAll("@@", "\\u0040\\u0040");
+
 export const encodeTextSnippetTag = (tag: TextSnippetTag): string =>
-  `@@text-snippet:${JSON.stringify({
-    content: tag.content,
-    summary: tag.summary,
-    charCount: tag.charCount,
-  })}@@`;
+  `@@text-snippet:${encodeQuotedPayload(tag)}@@`;
 
 /**
  * UTF-8 字符串转 base64。btoa 只能处理 Latin-1 字符，中文等多字节
@@ -519,11 +519,7 @@ export const encodeSkillTag = (tag: SkillTag): string =>
  * 与 text-snippet 一致以 JSON 明文承载，AI 可直接读取被引用的原文。
  */
 export const encodeQuoteTag = (tag: QuoteTag): string =>
-  `@@quote:${JSON.stringify({
-    content: tag.content,
-    summary: tag.summary,
-    charCount: tag.charCount,
-  })}@@`;
+  `@@quote:${encodeQuotedPayload(tag)}@@`;
 
 /**
  * 将文件标注（审阅标注）编码为 annotation 标签。

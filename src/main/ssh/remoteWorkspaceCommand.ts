@@ -75,6 +75,8 @@ const REMOTE_READ_BINARY_DOCUMENT_EXTENSIONS = new Set([
   "pptx",
   "ppt",
 ]);
+// 与视觉文件读取上限一致，在 Base64 编码前限制 SFTP 读取量。
+const MAX_REMOTE_IMAGE_BYTES = 20 * 1024 * 1024;
 // 与 Rust 侧 MAX_OFFICE_FILE_BYTES 保持一致。
 const MAX_REMOTE_OFFICE_DOCUMENT_BYTES = 200 * 1024 * 1024;
 
@@ -311,7 +313,10 @@ const readRemoteFile = async (
         ? REMOTE_READ_IMAGE_MIME_TYPES[extension]
         : undefined;
       if (imageMimeType) {
-        const raw = await readSshFile(sessionId, remotePath, { signal });
+        const raw = await readSshFile(sessionId, remotePath, {
+          signal,
+          maxBytes: MAX_REMOTE_IMAGE_BYTES,
+        });
         if (raw.length === 0) {
           throw new Error(`Image file is empty: ${workspacePath}`);
         }
@@ -329,7 +334,10 @@ const readRemoteFile = async (
             `Office document is too large to parse: ${stats.size} bytes (limit: ${MAX_REMOTE_OFFICE_DOCUMENT_BYTES} bytes, path: ${workspacePath})`,
           );
         }
-        const raw = await readSshFile(sessionId, remotePath, { signal });
+        const raw = await readSshFile(sessionId, remotePath, {
+          signal,
+          maxBytes: MAX_REMOTE_OFFICE_DOCUMENT_BYTES,
+        });
         return {
           binaryDocument: {
             name: getRemoteReadFileName(remotePath),
