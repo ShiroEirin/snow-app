@@ -3312,7 +3312,15 @@ export const zhTW = {
   "settings.decisionModelBaseUrl": "Base URL",
   "settings.decisionModelBaseUrlMode": "Base URL 模式",
   "settings.decisionModelBaseUrlModeAuto": "自動",
-  "settings.decisionModelBaseUrlModeCustom": "自訂",
+  "settings.decisionModelBaseUrlModeCustom": "完整端點",
+  "settings.auxRequest": "自訂請求",
+  "settings.auxAuth": "驗證方式",
+  "settings.auxNoAuth": "無（不傳送 API 金鑰）",
+  "settings.auxHeaderPriority":
+    "同名標頭優先使用手動填寫的值，其次使用方案，最後使用預設驗證。",
+  "settings.auxHeaderInvalid": "請檢查標頭名稱、重複項目、保留欄位或無效字元。",
+  "settings.auxEndpointHint":
+    "完整端點會原樣使用 Base URL 和查詢參數，不再附加路徑。",
   "settings.decisionModelEndpointHint": "實際請求位址：{{url}}",
   "settings.decisionModelApiKey": "API Key",
   "settings.decisionModelToggle": "啟用或停用該決策模型",
@@ -4295,17 +4303,7 @@ export const zhTW = {
   "settings.generalSettingsClosePanel": "關閉通用設定",
   "settings.sessionSectionTitle": "會話",
   "settings.sessionSectionInfo":
-    "會話訊息快取的保活時長、會話上下文注入預算、檢查點啟停、檢查點快照保留時長與遠端檢查點掃描逾時。",
-  "settings.checkpointEnabledTitle": "檢查點",
-  "settings.checkpointEnabledInfo":
-    "會話開始時為工作目錄建立檔案快照，回滾時可據此還原被 AI 修改的檔案。預設啟用。",
-  "settings.checkpointEnabledLabel": "啟用檢查點",
-  "settings.checkpointDisabledHint":
-    "檢查點已關閉：新的會話不再建立檔案快照，回滾時只能還原會話訊息，無法還原 AI 修改過的檔案。",
-  "settings.checkpointDisableTitle": "關閉檢查點？",
-  "settings.checkpointDisableMessage":
-    "關閉後將不再為新的會話建立檔案快照。回滾時只能還原會話訊息，無法還原被 AI 修改過的檔案；已有檢查點仍可正常回滾。",
-  "settings.checkpointDisableConfirm": "仍然關閉",
+    "會話訊息快取的保活時長、會話上下文注入預算、檢查點快照保留時長與遠端檢查點掃描逾時。",
   "settings.checkpointRetentionTitle": "檢查點快照保留",
   "settings.checkpointRetentionInfo":
     "刪除會話時其快照會立即清理；應用程式啟動時會清理超過該天數且已無會話引用的快照內容，較新的內容保留為快取以加快終端命令。",
@@ -4976,6 +4974,9 @@ export const zhTW = {
   "plusMenu.contextFold": "分層增量壓縮",
   "plusMenu.contextFoldDescription":
     "較早的訊息摺疊為分層摘要，近期訊息原樣保留，原文可回溯",
+  "plusMenu.checkpoint": "檢查點",
+  "plusMenu.checkpointDescription":
+    "會話開始時為目前專案建立檔案快照，回滾時可還原被修改的檔案（依專案生效，預設啟用）",
   "plusMenu.yoloMode": "YOLO 模式",
   "plusMenu.yoloModeDescription": "不需逐次授權",
   "plusMenu.yoloModeEnabled": "已啟用，不需逐次授權",
@@ -6297,7 +6298,8 @@ export const zhTW = {
   "rightPanel.aiDrawing.layout.included": "參與生成",
   "rightPanel.aiDrawing.layout.excluded": "已停用",
   "rightPanel.aiDrawing.layout.err.noEnabled": "至少需要一個參與生成的項目",
-  "rightPanel.aiDrawing.layout.err.badEnabled": "第 {{index}} 個項目的 enabled 必須是布林值",
+  "rightPanel.aiDrawing.layout.err.badEnabled":
+    "第 {{index}} 個項目的 enabled 必須是布林值",
   "rightPanel.aiDrawing.layout.err.tooMany":
     "items 最多允許 16 個條目，請移除多餘條目",
   "rightPanel.aiDrawing.layout.err.badItem": "第 {{index}} 個條目必須是物件",

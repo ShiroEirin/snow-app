@@ -1301,7 +1301,7 @@ mod tests {
             tools,
             vec![
                 json!({"type": "web_search"}),
-                json!({"type": "image_generation"}),
+                json!({"type": "image_generation", "partial_images": 2}),
             ]
         );
     }

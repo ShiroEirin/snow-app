@@ -8290,6 +8290,20 @@ body.is-panel-resizing * {
   margin-bottom: 10px;
 }
 
+.auxiliary-request {
+  grid-column: 1 / -1;
+  min-width: 0;
+  padding-block: 8px;
+  border-top: 1px solid var(--border-light);
+}
+
+.auxiliary-request > summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
 .api-settings-form-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -35885,7 +35899,10 @@ body.is-right-pane-resizing-y * {
   min-width: 0;
   min-height: 0;
   height: 100%;
-  overflow: hidden;
+  /* 分屏/矮窗口高度不足时整块面板滚动，避免固定区块把下方内容裁掉 */
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   background: var(--bg-primary);
   container-type: inline-size;
 }
@@ -36180,8 +36197,8 @@ body.is-right-pane-resizing-y * {
 .task-manager-tab-content {
   display: flex;
   flex-direction: column;
-  flex: 1;
-  min-height: 0;
+  flex: 1 0 240px;
+  min-height: 240px;
   overflow: hidden;
 }
 
@@ -36481,6 +36498,7 @@ body.is-right-pane-resizing-y * {
 .task-manager-notice {
   margin: 4px 10px;
   font-size: 11px;
+  flex-shrink: 0;
 }
 
 .task-manager-table-wrap {
@@ -38116,6 +38134,42 @@ body.is-right-pane-resizing-y * {
   font-size: 11px;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.system-prompt-item-name-button {
+  display: inline-flex;
+  align-self: flex-start;
+  max-width: 100%;
+  min-width: 0;
+  padding: 0;
+  border: none;
+  background: none;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.system-prompt-item-name-button strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.system-prompt-item-name-button:hover strong {
+  color: var(--accent-color);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.system-prompt-item-name-button:focus-visible {
+  outline: 1px solid var(--accent-color);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
+.system-prompt-item-name-button:disabled {
+  cursor: default;
 }
 
 .system-prompt-item-actions {
@@ -46995,7 +47049,9 @@ img.plugin-icon.right-panel-tab-icon {
   flex-direction: column;
   height: 100%;
   min-height: 0;
-  overflow: hidden;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   background: var(--surface-island-muted, var(--bg-secondary));
   padding: 12px;
 }

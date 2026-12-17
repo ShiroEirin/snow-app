@@ -3311,7 +3311,15 @@ export const zhCN = {
   "settings.decisionModelBaseUrl": "Base URL",
   "settings.decisionModelBaseUrlMode": "Base URL 模式",
   "settings.decisionModelBaseUrlModeAuto": "自动",
-  "settings.decisionModelBaseUrlModeCustom": "自定义",
+  "settings.decisionModelBaseUrlModeCustom": "完整端点",
+  "settings.auxRequest": "自定义请求",
+  "settings.auxAuth": "鉴权方式",
+  "settings.auxNoAuth": "无（不发送 API Key）",
+  "settings.auxHeaderPriority":
+    "同名请求头以手动填写的值为准，其次使用方案，最后使用默认鉴权。",
+  "settings.auxHeaderInvalid": "请检查请求头名称、重复项、保留字段或无效字符。",
+  "settings.auxEndpointHint":
+    "完整端点会原样使用 Base URL 和查询参数，不再拼接路径。",
   "settings.decisionModelEndpointHint": "实际请求地址：{{url}}",
   "settings.decisionModelApiKey": "API Key",
   "settings.decisionModelToggle": "启用或停用该决策模型",
@@ -4292,17 +4300,7 @@ export const zhCN = {
   "settings.generalSettingsClosePanel": "关闭通用设置",
   "settings.sessionSectionTitle": "会话",
   "settings.sessionSectionInfo":
-    "会话消息缓存的保活时长、会话上下文注入预算、检查点启停、检查点快照保留时长与远程检查点扫描超时。",
-  "settings.checkpointEnabledTitle": "检查点",
-  "settings.checkpointEnabledInfo":
-    "会话开始时为工作目录创建文件快照，回滚时可据此复原被 AI 修改的文件。默认启用。",
-  "settings.checkpointEnabledLabel": "启用检查点",
-  "settings.checkpointDisabledHint":
-    "检查点已关闭：新的会话不再创建文件快照，回滚时只能恢复会话消息，无法复原 AI 修改过的文件。",
-  "settings.checkpointDisableTitle": "关闭检查点？",
-  "settings.checkpointDisableMessage":
-    "关闭后将不再为新的会话创建文件快照。回滚时只能恢复会话消息，无法复原被 AI 修改过的文件；已有检查点仍可正常回滚。",
-  "settings.checkpointDisableConfirm": "仍然关闭",
+    "会话消息缓存的保活时长、会话上下文注入预算、检查点快照保留时长与远程检查点扫描超时。",
   "settings.checkpointRetentionTitle": "检查点快照保留",
   "settings.checkpointRetentionInfo":
     "删除会话时其快照会立即清理；应用启动时会清理超过该天数且已无会话引用的快照内容，较新的内容保留为缓存以加快终端命令。",
@@ -5035,6 +5033,9 @@ export const zhCN = {
   "plusMenu.contextFold": "分层增量压缩",
   "plusMenu.contextFoldDescription":
     "较早的消息折叠为分层摘要，近期消息原样保留，原文可回溯",
+  "plusMenu.checkpoint": "检查点",
+  "plusMenu.checkpointDescription":
+    "会话开始时为当前项目创建文件快照，回滚时可复原被修改的文件（按项目生效，默认启用）",
   "plusMenu.yoloMode": "YOLO 模式",
   "plusMenu.yoloModeDescription": "无需逐次授权",
   "plusMenu.yoloModeEnabled": "已启用，无需逐次授权",
@@ -6510,7 +6511,8 @@ export const zhCN = {
   "rightPanel.aiDrawing.layout.included": "参与生成",
   "rightPanel.aiDrawing.layout.excluded": "已停用",
   "rightPanel.aiDrawing.layout.err.noEnabled": "至少需要一个参与生成的条目",
-  "rightPanel.aiDrawing.layout.err.badEnabled": "第 {{index}} 个条目的 enabled 必须是布尔值",
+  "rightPanel.aiDrawing.layout.err.badEnabled":
+    "第 {{index}} 个条目的 enabled 必须是布尔值",
   "rightPanel.aiDrawing.layout.err.tooMany":
     "items 最多允许 16 个条目，请移除多余条目",
   "rightPanel.aiDrawing.layout.err.badItem": "第 {{index}} 个条目必须是对象",
