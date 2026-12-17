@@ -5569,6 +5569,7 @@ export const zhTW = {
   "chatInput.chipDetailsStaged": "已暫存",
   "chatInput.chipDetailsUnstaged": "未暫存",
   "chatInput.conversationPreviewBadge": "引用上下文",
+  "chatInput.quoteBadge": "引用",
   "chatInput.conversationPreviewUntitled": "未命名會話",
   "chatInput.conversationPreviewLoading": "正在載入會話內容…",
   "chatInput.conversationPreviewFailed": "會話內容載入失敗",
@@ -7432,8 +7433,10 @@ export const zhTW = {
   "repoWiki.expandSidebar": "顯示目錄",
   "plugins.tabList": "外掛清單",
   "plugins.market.tab": "外掛市集",
-  "plugins.market.kindScript": "腳本",
+  "plugins.market.kindScript": "腳本外掛",
   "plugins.market.kindTool": "工具外掛",
+  "plugins.market.kindPanel": "面板外掛",
+  "plugins.market.kindOauth": "OAuth 外掛",
   "plugins.market.searchPlaceholder": "搜尋外掛…",
   "plugins.market.install": "安裝",
   "plugins.market.installing": "安裝中…",
@@ -7462,6 +7465,9 @@ export const zhTW = {
   "plugins.market.badgeVerified": "官方認證",
   "plugins.market.badgeVerifiedHint":
     "已由維護者人工審核並合併進官方外掛商店 snow-plugin-store；安裝前仍建議核對隱私宣告。",
+  "plugins.market.tabAll": "全部",
+  "plugins.market.tabAllHint":
+    "官方外掛市集的全部外掛：面板外掛、OAuth 外掛、工具外掛與腳本外掛（不含社群外掛）。",
   "plugins.market.tabCommunity": "社群外掛",
   "plugins.market.tabCommunityHint":
     "GitHub 上標記 snow-plugins 主題的第三方外掛倉庫：作者自行發布，未提交到官方外掛市場，未經審核。",

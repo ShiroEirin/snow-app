@@ -6019,6 +6019,7 @@ export const en = {
   "chatInput.chipDetailsStaged": "Staged",
   "chatInput.chipDetailsUnstaged": "Unstaged",
   "chatInput.conversationPreviewBadge": "Referenced context",
+  "chatInput.quoteBadge": "Quote",
   "chatInput.conversationPreviewUntitled": "Untitled conversation",
   "chatInput.conversationPreviewLoading": "Loading conversation content…",
   "chatInput.conversationPreviewFailed": "Failed to load conversation content",
@@ -7926,8 +7927,10 @@ export const en = {
   "repoWiki.expandSidebar": "Show catalog",
   "plugins.tabList": "Plugin list",
   "plugins.market.tab": "Plugin market",
-  "plugins.market.kindScript": "Script",
+  "plugins.market.kindScript": "Script plugin",
   "plugins.market.kindTool": "Tool plugin",
+  "plugins.market.kindPanel": "Panel plugin",
+  "plugins.market.kindOauth": "OAuth plugin",
   "plugins.market.searchPlaceholder": "Search plugins…",
   "plugins.market.install": "Install",
   "plugins.market.installing": "Installing…",
@@ -7956,6 +7959,9 @@ export const en = {
   "plugins.market.badgeVerified": "Verified",
   "plugins.market.badgeVerifiedHint":
     "Merged into the official plugin store snow-plugin-store after a manual review by the maintainers. Review the privacy declarations before installing.",
+  "plugins.market.tabAll": "All",
+  "plugins.market.tabAllHint":
+    "All plugins listed in the official plugin market: panel, OAuth, tool and script plugins (community repositories are not included).",
   "plugins.market.tabCommunity": "Community plugins",
   "plugins.market.tabCommunityHint":
     "Third-party plugin repositories on GitHub that carry the snow-plugins topic: published by their authors, not submitted to the official plugin market and not reviewed.",
