@@ -48,6 +48,16 @@ pub(super) fn check_route(args: &Value, channel: &ImageGenChannel) -> Result<()>
     check_identity(args, "workflowChannelId", Some(&channel.id))
 }
 
+pub(super) fn is_local_endpoint(url: &url::Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && match url.host() {
+            Some(url::Host::Domain("localhost")) => true,
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            _ => false,
+        }
+}
+
 /// 仅宿主确认工作台身份后调用。参数只用于核对路由，不可授予工作台权限。
 pub(super) fn check_workbench_route(
     args: &Value,
@@ -55,15 +65,7 @@ pub(super) fn check_workbench_route(
     item: Option<&ImageGenModelItem>,
     base_url: &str,
 ) -> Result<()> {
-    let local = url::Url::parse(base_url).is_ok_and(|url| {
-        matches!(url.scheme(), "http" | "https")
-            && match url.host() {
-                Some(url::Host::Domain("localhost")) => true,
-                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-                _ => false,
-            }
-    });
+    let local = url::Url::parse(base_url).is_ok_and(|url| is_local_endpoint(&url));
     let model = args
         .get("model")
         .and_then(Value::as_str)
